@@ -1,0 +1,632 @@
+package corov2
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+// mockFrame simulates a stackless LLVM coroutine activation whose handle points
+// to a step-function state machine.
+type mockFrame struct {
+	g      *G
+	frame  Frame
+	steps  []func(g *G, self *mockFrame) bool // return true if suspended, false if completed
+	pc     int
+	arenaP unsafe.Pointer
+}
+
+func runMockCoro(sched *Scheduler, steps ...func(g *G, self *mockFrame) bool) func(*G) unsafe.Pointer {
+	return func(g *G) unsafe.Pointer {
+		mf := &mockFrame{
+			g:      g,
+			steps:  steps,
+			arenaP: sched.AllocFrame(g, 64, 16),
+		}
+		mf.frame.Handle = unsafe.Pointer(mf)
+		return mf.step()
+	}
+}
+
+func (mf *mockFrame) step() unsafe.Pointer {
+	for mf.pc < len(mf.steps) {
+		fn := mf.steps[mf.pc]
+		mf.pc++
+		if fn(mf.g, mf) {
+			mf.g.PushSuspendFrame(&mf.frame)
+			return mf.frame.Handle
+		}
+	}
+	mf.g.Sched.FreeFrame(mf.g, mf.arenaP)
+	mf.arenaP = nil
+	mf.g.Completed = 1
+	return nil
+}
+
+func newTestScheduler(t *testing.T, maxProcs int) *Scheduler {
+	t.Helper()
+	return NewScheduler(maxProcs, Hooks{
+		Resume: func(handle unsafe.Pointer) {
+			mf := (*mockFrame)(handle)
+			mf.step()
+		},
+	})
+}
+
+func TestArenaLIFOAndGrowthAndZeroing(t *testing.T) {
+	var a Arena
+	ptrs := make([]unsafe.Pointer, 0, 128)
+	aligns := []uintptr{8, 16, 32, 64}
+	for i := 0; i < 128; i++ {
+		al := aligns[i%len(aligns)]
+		sz := uintptr(24 + (i%7)*16)
+		p := a.Alloc(sz, al, nil)
+		if uintptr(p)%al != 0 {
+			t.Fatalf("alloc %d: ptr %p not aligned to %d", i, p, al)
+		}
+		// Fill with non-zero pattern.
+		b := unsafe.Slice((*byte)(p), sz)
+		for j := range b {
+			b[j] = byte(0xA5 ^ i)
+		}
+		ptrs = append(ptrs, p)
+	}
+	if a.SlabCount < 2 {
+		t.Fatalf("expected slab growth, SlabCount=%d", a.SlabCount)
+	}
+
+	// LIFO free: verify zeroing and slab reclamation.
+	for i := len(ptrs) - 1; i >= 0; i-- {
+		a.Free(ptrs[i], nil)
+	}
+	if a.CurBytes != 0 {
+		t.Fatalf("CurBytes after full LIFO free = %d, want 0", a.CurBytes)
+	}
+	if a.SlabCount != 1 {
+		t.Fatalf("SlabCount after popping overflow slabs = %d, want 1 (base slab retained)", a.SlabCount)
+	}
+	// Verify next allocation receives zeroed memory.
+	p2 := a.Alloc(64, 16, nil)
+	for i, v := range unsafe.Slice((*byte)(p2), 64) {
+		if v != 0 {
+			t.Fatalf("byte %d not zeroed after free: got %#x", i, v)
+		}
+	}
+	a.Free(p2, nil)
+
+	// Non-LIFO free & oversized frame safety.
+	pA := a.Alloc(32, 8, nil)
+	pB := a.Alloc(32, 8, nil)
+	pBig := a.Alloc(DefaultMaxSlab*2, 64, nil)
+	if uintptr(pBig)%64 != 0 {
+		t.Fatalf("oversized frame not 64-byte aligned: %p", pBig)
+	}
+	a.Free(pA, nil) // out-of-order
+	a.Free(pBig, nil)
+	a.Free(pB, nil)
+	if a.CurBytes != 0 {
+		t.Fatalf("CurBytes after non-LIFO + oversized free = %d, want 0", a.CurBytes)
+	}
+
+	a.Reset(nil)
+	if a.SlabCount != 0 {
+		t.Fatalf("SlabCount after Reset = %d, want 0", a.SlabCount)
+	}
+}
+
+func TestSchedSyncAndAsyncSuspendSplice(t *testing.T) {
+	sched := newTestScheduler(t, 2)
+	var trace []string
+	var mu sync.Mutex
+	record := func(s string) {
+		mu.Lock()
+		trace = append(trace, s)
+		mu.Unlock()
+	}
+
+	descOuter := &FrameDesc{Name: "outer", File: "test.go"}
+	descInner := &FrameDesc{Name: "inner", File: "test.go"}
+
+	sched.Spawn(nil, runMockCoro(sched,
+		func(g *G, outer *mockFrame) bool {
+			outer.frame.Desc = descOuter
+			outer.frame.Line = 10
+			record("outer:start")
+			// Eagerly call inner frame; inner suspends via yield.
+			inner := &mockFrame{
+				g:      g,
+				arenaP: sched.AllocFrame(g, 48, 8),
+				steps: []func(*G, *mockFrame) bool{
+					func(g *G, self *mockFrame) bool {
+						self.frame.Desc = descInner
+						self.frame.Line = 20
+						record("inner:before-yield")
+						g.MarkYield()
+						return true
+					},
+					func(g *G, self *mockFrame) bool {
+						record("inner:resumed")
+						return false
+					},
+				},
+			}
+			inner.frame.Handle = unsafe.Pointer(inner)
+			if inner.step() != nil {
+				// Inner suspended -> outer suspends too!
+				return true
+			}
+			return false
+		},
+		func(g *G, outer *mockFrame) bool {
+			record("outer:resumed-after-inner")
+			return false
+		},
+	))
+
+	sched.RunUntilIdle()
+
+	want := []string{"outer:start", "inner:before-yield", "inner:resumed", "outer:resumed-after-inner"}
+	if len(trace) != len(want) {
+		t.Fatalf("trace=%v, want %v", trace, want)
+	}
+	for i := range want {
+		if trace[i] != want[i] {
+			t.Fatalf("trace[%d]=%q, want %q (full=%v)", i, trace[i], want[i], trace)
+		}
+	}
+}
+
+func TestSchedMultiPWorkStealingAndPreempt(t *testing.T) {
+	sched := newTestScheduler(t, 4)
+	const N = 2000
+	var completed int64
+
+	for i := 0; i < N; i++ {
+		sched.Spawn(nil, runMockCoro(sched,
+			func(g *G, _ *mockFrame) bool {
+				g.MarkYield()
+				return true
+			},
+			func(g *G, _ *mockFrame) bool {
+				if atomic.AddInt64(&completed, 1) == N/2 {
+					sched.PreemptAll()
+				}
+				return false
+			},
+		))
+	}
+
+	sched.RunUntilIdle()
+	if got := atomic.LoadInt64(&completed); got != N {
+		t.Fatalf("completed = %d, want %d", got, N)
+	}
+	if got := sched.LiveGoroutines(); got != 0 {
+		t.Fatalf("LiveGoroutines = %d, want 0", got)
+	}
+}
+
+func TestSchedParkReadyRaceStress(t *testing.T) {
+	// Repeatedly race Ready() from another goroutine against ArmPark() + unwind.
+	sched := newTestScheduler(t, 4)
+	const pairs = 1000
+	var done int64
+
+	for i := 0; i < pairs; i++ {
+		ch := NewChan(8, 0, nil)
+		val := int64(i + 1)
+		sched.Spawn(nil, func(g *G) unsafe.Pointer {
+			var w Waiter
+			var out int64
+			return runMockCoro(sched,
+				func(g *G, _ *mockFrame) bool {
+					if rOK, ok := ch.RecvStart(g, unsafe.Pointer(&out), &w); ok {
+						if !rOK || out != val {
+							t.Errorf("sync recv got (%v, %d), want (true, %d)", rOK, out, val)
+						}
+						return false
+					}
+					return true
+				},
+				func(g *G, _ *mockFrame) bool {
+					if w.Status != WaitPending && (!w.Status.RecvOK() || out != val) {
+						t.Errorf("async recv got (%v, %d), want (ok, %d)", w.Status, out, val)
+					}
+					atomic.AddInt64(&done, 1)
+					return false
+				},
+			)(g)
+		})
+		sched.Spawn(nil, func(g *G) unsafe.Pointer {
+			var w Waiter
+			v := val
+			return runMockCoro(sched,
+				func(g *G, _ *mockFrame) bool {
+					if ok, closed := ch.SendStart(g, unsafe.Pointer(&v), &w); ok {
+						if closed {
+							t.Errorf("unexpected closed send")
+						}
+						return false
+					}
+					return true
+				},
+				func(g *G, _ *mockFrame) bool {
+					if w.Status.PanicOnWake() {
+						t.Errorf("unexpected panic on wake")
+					}
+					return false
+				},
+			)(g)
+		})
+	}
+
+	sched.RunUntilIdle()
+	if got := atomic.LoadInt64(&done); got != pairs {
+		t.Fatalf("completed pairs = %d, want %d", got, pairs)
+	}
+}
+
+func TestChanBufferedCloseAndOrder(t *testing.T) {
+	sched := newTestScheduler(t, 4)
+	ch := NewChan(8, 4, nil)
+	const count = 200
+	var sum int64
+	var closedRecvSawFalse int32
+
+	// Producer sends 1..count then closes.
+	sched.Spawn(nil, func(g *G) unsafe.Pointer {
+		var w Waiter
+		i := int64(1)
+		var mf *mockFrame
+		mf = &mockFrame{
+			g:      g,
+			arenaP: sched.AllocFrame(g, 64, 8),
+			steps: []func(*G, *mockFrame) bool{
+				func(g *G, self *mockFrame) bool {
+					for i <= count {
+						v := i
+						ok, closed := ch.SendStart(g, unsafe.Pointer(&v), &w)
+						if closed {
+							t.Errorf("unexpected close during send")
+							return false
+						}
+						if !ok {
+							self.pc-- // re-enter after wake to advance i
+							i++
+							return true
+						}
+						i++
+					}
+					if ok, msg := ch.Close(g); !ok {
+						t.Errorf("Close failed: %s", msg)
+					}
+					return false
+				},
+			},
+		}
+		mf.frame.Handle = unsafe.Pointer(mf)
+		return mf.step()
+	})
+
+	// Consumer receives until closed.
+	sched.Spawn(nil, func(g *G) unsafe.Pointer {
+		var w Waiter
+		var v int64
+		var parked bool
+		var mf *mockFrame
+		mf = &mockFrame{
+			g:      g,
+			arenaP: sched.AllocFrame(g, 64, 8),
+			steps: []func(*G, *mockFrame) bool{
+				func(g *G, self *mockFrame) bool {
+					if parked {
+						parked = false
+						if !w.Status.RecvOK() {
+							atomic.StoreInt32(&closedRecvSawFalse, 1)
+							return false
+						}
+						atomic.AddInt64(&sum, v)
+					}
+					for {
+						rOK, ok := ch.RecvStart(g, unsafe.Pointer(&v), &w)
+						if !ok {
+							parked = true
+							self.pc--
+							return true
+						}
+						if !rOK {
+							atomic.StoreInt32(&closedRecvSawFalse, 1)
+							return false
+						}
+						atomic.AddInt64(&sum, v)
+					}
+				},
+			},
+		}
+		mf.frame.Handle = unsafe.Pointer(mf)
+		return mf.step()
+	})
+
+	sched.RunUntilIdle()
+	want := int64(count * (count + 1) / 2)
+	if sum != want {
+		t.Fatalf("sum = %d, want %d", sum, want)
+	}
+	if atomic.LoadInt32(&closedRecvSawFalse) != 1 {
+		t.Fatalf("expected receiver to observe closed channel")
+	}
+}
+
+func TestSelectBlockingAndContention(t *testing.T) {
+	sched := newTestScheduler(t, 4)
+	chA := NewChan(8, 0, nil)
+	chB := NewChan(8, 0, nil)
+	const N = 200
+	var gotSum int64
+
+	// Two senders.
+	for idx, ch := range []*Chan{chA, chB} {
+		c := ch
+		base := int64(idx*1000 + 1)
+		sched.Spawn(nil, func(g *G) unsafe.Pointer {
+			var w Waiter
+			i := int64(0)
+			return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+				for i < N/2 {
+					v := base + i
+					ok, _ := c.SendStart(g, unsafe.Pointer(&v), &w)
+					i++
+					if !ok {
+						self.pc--
+						return true
+					}
+				}
+				return false
+			})(g)
+		})
+	}
+
+	// Receiver using blocking Select across {nil, chA, chB}.
+	sched.Spawn(nil, func(g *G) unsafe.Pointer {
+		var state SelectState
+		var waiters [3]Waiter
+		var vA, vB int64
+		var parked bool
+		received := 0
+		return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+			if parked {
+				parked = false
+				SelectCleanup(waiters[:])
+				switch state.Chosen {
+				case 1:
+					atomic.AddInt64(&gotSum, vA)
+				case 2:
+					atomic.AddInt64(&gotSum, vB)
+				default:
+					t.Errorf("unexpected chosen branch %d", state.Chosen)
+				}
+				received++
+			}
+			for received < N {
+				ops := []SelectOp{
+					{C: nil, Val: nil, Send: false},
+					{C: chA, Val: unsafe.Pointer(&vA), Send: false},
+					{C: chB, Val: unsafe.Pointer(&vB), Send: false},
+				}
+				chosen, _, done, _ := SelectStart(g, ops, &state, waiters[:])
+				if !done {
+					parked = true
+					self.pc--
+					return true
+				}
+				switch chosen {
+				case 1:
+					atomic.AddInt64(&gotSum, vA)
+				case 2:
+					atomic.AddInt64(&gotSum, vB)
+				}
+				received++
+			}
+			return false
+		})(g)
+	})
+
+	sched.RunUntilIdle()
+	var want int64
+	for i := int64(0); i < N/2; i++ {
+		want += (1 + i) + (1001 + i)
+	}
+	if gotSum != want {
+		t.Fatalf("select sum = %d, want %d", gotSum, want)
+	}
+}
+
+func TestTimersSleepStopAndReset(t *testing.T) {
+	sched := newTestScheduler(t, 2)
+	var slept int32
+	var cancelledFired int32
+	var resetFired int32
+
+	cancelled := sched.AfterFunc(int64(20*time.Millisecond), 0, func() {
+		atomic.StoreInt32(&cancelledFired, 1)
+	})
+	if !sched.StopTimer(cancelled) {
+		t.Fatal("expected StopTimer to return true")
+	}
+	if sched.StopTimer(cancelled) {
+		t.Fatal("second StopTimer should return false")
+	}
+
+	resetT := sched.AfterFunc(int64(5*time.Second), 0, func() {
+		atomic.StoreInt32(&resetFired, 1)
+	})
+	if !sched.ResetTimer(resetT, int64(10*time.Millisecond)) {
+		t.Fatal("expected ResetTimer to return true")
+	}
+
+	start := time.Now()
+	sched.Spawn(nil, func(g *G) unsafe.Pointer {
+		var tm Timer
+		return runMockCoro(sched,
+			func(g *G, _ *mockFrame) bool {
+				return !sched.StartSleep(g, int64(25*time.Millisecond), &tm)
+			},
+			func(g *G, _ *mockFrame) bool {
+				atomic.StoreInt32(&slept, 1)
+				return false
+			},
+		)(g)
+	})
+
+	sched.RunUntilIdle()
+	elapsed := time.Since(start)
+	if atomic.LoadInt32(&slept) != 1 {
+		t.Fatal("sleeper did not wake")
+	}
+	if elapsed < 20*time.Millisecond {
+		t.Fatalf("sleep woke too early: %v", elapsed)
+	}
+	if atomic.LoadInt32(&cancelledFired) != 0 {
+		t.Fatal("cancelled timer fired")
+	}
+	if atomic.LoadInt32(&resetFired) != 1 {
+		t.Fatal("reset timer did not fire")
+	}
+}
+
+func TestSemaMutualExclusion(t *testing.T) {
+	sched := newTestScheduler(t, 4)
+	var sem Sema
+	sem.Init(1)
+	const workers = 32
+	const iters = 50
+	var counter int64
+	var active int32
+
+	for i := 0; i < workers; i++ {
+		sched.Spawn(nil, func(g *G) unsafe.Pointer {
+			var w SemaWaiter
+			iter := 0
+			holding := false
+			return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+				for iter < iters {
+					if !holding {
+						if !sem.AcquireStart(g, &w, false) {
+							holding = true
+							self.pc--
+							return true
+						}
+						holding = true
+					}
+					if atomic.AddInt32(&active, 1) != 1 {
+						t.Errorf("mutual exclusion violated!")
+					}
+					counter++
+					atomic.AddInt32(&active, -1)
+					holding = false
+					iter++
+					sem.Release(g)
+				}
+				return false
+			})(g)
+		})
+	}
+
+	sched.RunUntilIdle()
+	if counter != workers*iters {
+		t.Fatalf("counter = %d, want %d", counter, workers*iters)
+	}
+}
+
+func TestPanicRecoverAndGoexitState(t *testing.T) {
+	var g G
+	tok1 := g.AllocRecoverToken()
+	tok2 := g.AllocRecoverToken()
+	if tok1 == 0 || tok2 == tok1 {
+		t.Fatalf("invalid tokens: %d, %d", tok1, tok2)
+	}
+
+	g.BeginPanic("boom")
+	g.RecoverToken = tok1
+	// Wrong token must fail.
+	if _, ok := g.TryRecover(tok2); ok {
+		t.Fatal("recover succeeded with wrong token")
+	}
+	// Right token must succeed and clear panic state.
+	val, ok := g.TryRecover(tok1)
+	if !ok || val != "boom" {
+		t.Fatalf("TryRecover = (%v, %v), want (boom, true)", val, ok)
+	}
+	if g.Panicking != 0 {
+		t.Fatal("Panicking still set after recover")
+	}
+
+	// Goexit must NOT be recoverable.
+	g.BeginGoexit()
+	g.RecoverToken = tok2
+	if _, ok := g.TryRecover(tok2); ok {
+		t.Fatal("recover must not catch Goexit")
+	}
+	if g.Goexiting == 0 || g.Panicking == 0 {
+		t.Fatal("Goexit flags cleared unexpectedly")
+	}
+}
+
+func Test100kParkedGoroutinesAndWakeup(t *testing.T) {
+	const N = 100_000
+	sched := newTestScheduler(t, 4)
+	ch := NewChan(8, 0, nil)
+	var parkedCount int64
+	var wokenCount int64
+
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+
+	// Spawn 100k goroutines that each park on ch.
+	for i := 0; i < N; i++ {
+		sched.Spawn(nil, func(g *G) unsafe.Pointer {
+			var w Waiter
+			var out int64
+			return runMockCoro(sched,
+				func(g *G, _ *mockFrame) bool {
+					atomic.AddInt64(&parkedCount, 1)
+					_, ok := ch.RecvStart(g, unsafe.Pointer(&out), &w)
+					return !ok
+				},
+				func(g *G, _ *mockFrame) bool {
+					atomic.AddInt64(&wokenCount, 1)
+					return false
+				},
+			)(g)
+		})
+	}
+
+	// Coordinator goroutine waits until all 100k have entered RecvStart, measures
+	// memory, then closes ch to wake all 100k cleanly.
+	sched.Spawn(nil, func(g *G) unsafe.Pointer {
+		var tm Timer
+		return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+			if atomic.LoadInt64(&parkedCount) < N {
+				self.pc--
+				return !sched.StartSleep(g, int64(2*time.Millisecond), &tm)
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&mAfter)
+			ch.Close(g)
+			return false
+		})(g)
+	})
+
+	sched.RunUntilIdle()
+	if got := atomic.LoadInt64(&wokenCount); got != N {
+		t.Fatalf("woken = %d, want %d", got, N)
+	}
+	var deltaMiB float64
+	if mAfter.HeapAlloc > mBefore.HeapAlloc {
+		deltaMiB = float64(mAfter.HeapAlloc-mBefore.HeapAlloc) / (1024 * 1024)
+	}
+	t.Logf("100k parked corov2 Gs (with Go test mockFrame overhead): HeapAlloc delta = %.1f MiB", deltaMiB)
+}
