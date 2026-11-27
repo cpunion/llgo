@@ -88,9 +88,10 @@ func coroV2PlainGoexit() {
 }
 
 func coroV2UnhandledPanic(gp *corov2.G) {
-	TracePanic(gp.PanicVal)
-	for i := 0; i < len(gp.PanicTrace); i++ {
-		tf := gp.PanicTrace[i]
+	TracePanic(gp.GetPanicVal())
+	trace := gp.GetPanicTrace()
+	for i := 0; i < len(trace); i++ {
+		tf := trace[i]
 		if tf.Desc != nil {
 			print(tf.Desc.Name)
 			print("()\n\t")
@@ -127,13 +128,18 @@ func coroV2WorkerThreadStart(arg unsafe.Pointer) unsafe.Pointer {
 
 func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 	sched := (*corov2.Scheduler)(arg)
+	var ticks uint32
 	for atomic.Load(&coroSysmonStop) == 0 {
-		c_usleep(10_000) // 10ms cooperative preemption quantum
+		c_usleep(2_000) // 2ms sysmon tick
 		if atomic.Load(&coroSysmonStop) != 0 {
 			break
 		}
+		ticks++
 		if sched.LiveGoroutines() > 1 {
-			sched.PreemptAll()
+			sched.WakeIfRunnext()
+			if ticks%5 == 0 { // 10ms cooperative preemption quantum
+				sched.PreemptAll()
+			}
 		}
 	}
 	return nil
@@ -145,8 +151,12 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 	maxProcs := coroV2DetectMaxProcs()
 	atomic.Store(&coroSysmonStop, 0)
 	sched := corov2.NewScheduler(maxProcs, corov2.Hooks{
-		Resume:    llgoCoroResume,
-		Destroy:   llgoCoroDestroy,
+		Resume:  llgoCoroResume,
+		Destroy: llgoCoroDestroy,
+		StartEntry: func(g *corov2.G, entryPtr, argPtr unsafe.Pointer) unsafe.Pointer {
+			entry := *(*coroV2EntryFunc)(unsafe.Pointer(&entryPtr))
+			return entry(unsafe.Pointer(g), nil, argPtr)
+		},
 		AllocSlab: AllocU,
 		StartThread: func(fn func()) {
 			box := (*func())(AllocRoot(unsafe.Sizeof(fn)))
@@ -173,16 +183,21 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 // -----------------------------------------------------------------------------
 // Compiler-called runtime hooks (18 total — vs 124 in v1!)
 
+//go:linkname coroV2CurrentGHook __llgo_coro_current_g
+func coroV2CurrentGHook() unsafe.Pointer {
+	return unsafe.Pointer(currentCoroG)
+}
+
 //go:linkname coroV2AllocHook __llgo_coro_alloc
 func coroV2AllocHook(gp unsafe.Pointer, size, align uintptr) unsafe.Pointer {
 	g := (*corov2.G)(gp)
-	return coroSched.AllocFrame(g, size, align)
+	return g.Arena.Alloc(size, align, AllocU)
 }
 
 //go:linkname coroV2FreeHook __llgo_coro_free
 func coroV2FreeHook(gp, ptr unsafe.Pointer) {
 	g := (*corov2.G)(gp)
-	coroSched.FreeFrame(g, ptr)
+	g.Arena.Free(ptr, nil)
 }
 
 //go:linkname coroV2PushFrameHook __llgo_coro_push_frame
@@ -207,10 +222,7 @@ func coroV2SpawnHook(parentPtr, entryPtr, argPtr unsafe.Pointer) {
 	if parent == nil {
 		parent = coroV2CurrentG()
 	}
-	entry := *(*coroV2EntryFunc)(unsafe.Pointer(&entryPtr))
-	coroSched.Spawn(parent, func(g *corov2.G) unsafe.Pointer {
-		return entry(unsafe.Pointer(g), nil, argPtr)
-	})
+	coroSched.SpawnEntry(parent, entryPtr, argPtr)
 }
 
 //go:linkname coroV2PanicHook __llgo_coro_panic

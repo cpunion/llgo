@@ -656,6 +656,14 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 	if p.coroV2Enabled() && !isCoroAsync && p.coroV2NeedsAsyncThunk(pkgTypes, f, sig, isInit) {
 		pkg.EmitCoroV2PlainThunk(name+"$async", sig, fn, ctx, p.needsLinkOnce(f))
 	}
+	if p.coroV2Enabled() && isCoroAsync && len(f.Blocks) > 0 && !hasCtx && !corov2.IsAlwaysSuspendSymbol(name) {
+		natural := funcName(pkgTypes, f, false)
+		if name != natural {
+			// Cross-package //go:linkname target whose bodyless caller uses
+			// the Plain ABI: also expose a Plain bridge at `name`.
+			pkg.EmitCoroV2AsyncToPlainBridge(name, sig, fn)
+		}
+	}
 	if p.prog.Target().GOARCH == "wasm" {
 		if decl, ok := f.Syntax().(*ast.FuncDecl); ok {
 			fullName, _ := astFuncName(llssa.PathOf(pkgTypes), decl)

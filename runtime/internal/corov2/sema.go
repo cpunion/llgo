@@ -12,13 +12,12 @@ type SemaWaiter struct {
 // threads.
 type Sema struct {
 	count uint32 // atomic fast-path counter
-	mu    osMutex
+	mu    spinLock
 	head  *SemaWaiter
 	tail  *SemaWaiter
 }
 
 func (s *Sema) Init(initial uint32) {
-	s.mu.init()
 	atomicStoreU32(&s.count, initial)
 }
 

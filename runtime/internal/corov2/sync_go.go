@@ -3,11 +3,14 @@
 package corov2
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 )
+
+func osYield() { runtime.Gosched() }
 
 type osMutex struct {
 	mu sync.Mutex

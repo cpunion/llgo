@@ -79,7 +79,7 @@ func (q *waitq) remove(w *Waiter) {
 
 // Chan is a coroutine-native Go channel backed by Scheduler.Ready/ArmPark.
 type Chan struct {
-	mu       osMutex
+	mu       spinLock
 	qcount   int
 	dataqsiz int
 	buf      unsafe.Pointer
@@ -98,7 +98,6 @@ func NewChan(eltSize, cap int, allocBuf func(uintptr) unsafe.Pointer) *Chan {
 		elemsize: eltSize,
 		dataqsiz: cap,
 	}
-	c.mu.init()
 	if cap > 0 && eltSize > 0 {
 		n := uintptr(eltSize) * uintptr(cap)
 		if allocBuf != nil {
@@ -172,16 +171,12 @@ func (c *Chan) trySendLocked(v unsafe.Pointer, caller *G) (ok, closed bool) {
 		if !claimWaiter(w) {
 			continue
 		}
-		if w.Elem != nil && v != nil && c.elemsize > 0 {
-			memCopy(w.Elem, v, uintptr(c.elemsize))
-		}
+		copyElem(w.Elem, v, c.elemsize)
 		finishWaiter(w, WaitRecvOK, caller)
 		return true, false
 	}
 	if c.qcount < c.dataqsiz {
-		if c.elemsize > 0 && v != nil {
-			memCopy(c.slot(c.sendx), v, uintptr(c.elemsize))
-		}
+		copyElem(c.slot(c.sendx), v, c.elemsize)
 		c.sendx++
 		if c.sendx == c.dataqsiz {
 			c.sendx = 0
@@ -202,19 +197,14 @@ func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 			if !claimWaiter(w) {
 				continue
 			}
-			if dst != nil && w.Elem != nil && c.elemsize > 0 {
-				memCopy(dst, w.Elem, uintptr(c.elemsize))
-			}
+			copyElem(dst, w.Elem, c.elemsize)
 			finishWaiter(w, WaitSendOK, caller)
 			return true, true
 		}
 	} else if c.qcount > 0 {
-		if dst != nil && c.elemsize > 0 {
-			memCopy(dst, c.slot(c.recvx), uintptr(c.elemsize))
-		}
-		if c.elemsize > 0 {
-			memZero(c.slot(c.recvx), uintptr(c.elemsize))
-		}
+		slot := c.slot(c.recvx)
+		copyElem(dst, slot, c.elemsize)
+		zeroElem(slot, c.elemsize)
 		c.recvx++
 		if c.recvx == c.dataqsiz {
 			c.recvx = 0
@@ -228,9 +218,7 @@ func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 			if !claimWaiter(w) {
 				continue
 			}
-			if c.elemsize > 0 && w.Elem != nil {
-				memCopy(c.slot(c.sendx), w.Elem, uintptr(c.elemsize))
-			}
+			copyElem(c.slot(c.sendx), w.Elem, c.elemsize)
 			c.sendx++
 			if c.sendx == c.dataqsiz {
 				c.sendx = 0
@@ -242,9 +230,7 @@ func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 		return true, true
 	}
 	if c.closed {
-		if dst != nil && c.elemsize > 0 {
-			memZero(dst, uintptr(c.elemsize))
-		}
+		zeroElem(dst, c.elemsize)
 		return false, true
 	}
 	return false, false
@@ -332,9 +318,7 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 			break
 		}
 		if claimWaiter(w) {
-			if w.Elem != nil && c.elemsize > 0 {
-				memZero(w.Elem, uintptr(c.elemsize))
-			}
+			zeroElem(w.Elem, c.elemsize)
 			finishWaiter(w, WaitRecvClosed, caller)
 		}
 	}
@@ -510,7 +494,8 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 func SelectCleanup(waiters []Waiter) {
 	for i := range waiters {
 		w := &waiters[i]
-		if w.Ch == nil {
+		if w.Ch == nil || (w.Sel != nil && w.Sel.Chosen == i) {
+			// Winning waiter was already dequeued under channel lock before Ready().
 			continue
 		}
 		w.Ch.mu.lock()

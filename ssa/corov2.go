@@ -255,6 +255,96 @@ func (p Package) EmitCoroV2PlainThunk(
 	return thunk
 }
 
+// EmitCoroV2PlainGoTrampoline emits a minimal non-coroutine entry trampoline
+// func(g, res, arg) -> null that invokes a 0-argument Plain function directly
+// (passing arg as its closure env if hasEnv is true). Avoiding presplitcoroutine
+// here eliminates frame allocation/free overhead for non-suspending goroutines.
+func (p Package) EmitCoroV2PlainGoTrampoline(name string, plainFn Function, hasEnv bool) Function {
+	trampSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "$arg", types.Typ[types.UnsafePointer])),
+		nil, false)
+	tramp := p.NewCoroV2Func(name, trampSig, nil, false)
+	tramp.MakeBlocks(1)
+	prog := p.Prog
+	ctx := prog.ctx
+	b := tramp.NewBuilder()
+	defer b.EndBuild()
+	b.SetBlock(tramp.Block(0))
+
+	tramp.impl.SetPersonality(p.coroV2PersonalityFunc())
+
+	ptrTy := prog.VoidPtr().ll
+	i32Ty := prog.tyInt32()
+	nullPtr := llvm.ConstNull(ptrTy)
+
+	var callArgs []llvm.Value
+	if hasEnv {
+		callArgs = []llvm.Value{tramp.Param(0).impl}
+	}
+	okBlk := ctx.AddBasicBlock(tramp.impl, "go.ok")
+	lpadBlk := ctx.AddBasicBlock(tramp.impl, "go.lpad")
+	inv := b.impl.CreateInvoke(plainFn.Type.ll, plainFn.impl, callArgs, okBlk, lpadBlk, "")
+	if hasEnv {
+		prog.markClosureEnvCall(inv, 0)
+	}
+
+	b.impl.SetInsertPointAtEnd(okBlk)
+	b.impl.CreateRet(nullPtr)
+
+	b.impl.SetInsertPointAtEnd(lpadBlk)
+	lpTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
+	lp := b.impl.CreateLandingPad(lpTy, 0, "lp")
+	lp.SetCleanup(true)
+	b.impl.CreateRet(nullPtr)
+	return tramp
+}
+
+// EmitCoroV2AsyncToPlainBridge emits a tiny Plain wrapper at plainName calling
+// asyncFn synchronously using __llgo_coro_current_g(). Used for non-suspending
+// cross-package //go:linkname functions (like syscall.runtime_envs) whose
+// bodyless declarations in callers use the Plain ABI while their definitions
+// happen to contain a loop.
+func (p Package) EmitCoroV2AsyncToPlainBridge(
+	plainName string, origSig *types.Signature, asyncFn Function,
+) Function {
+	if existing := p.fns[plainName]; existing != nil {
+		return existing
+	}
+	plain := p.NewFuncEx(plainName, origSig, InGo, false, false)
+	plain.MakeBlocks(1)
+	prog := p.Prog
+	b := plain.NewBuilder()
+	defer b.EndBuild()
+	b.SetBlock(plain.Block(0))
+
+	ptrTy := prog.VoidPtr().ll
+	curGFn, curGFnTy := p.declareCoroV2Hook("__llgo_coro_current_g", ptrTy, nil)
+	gVal := b.impl.CreateCall(curGFnTy, curGFn, nil, "cur.g")
+
+	retTy := prog.retType(origSig)
+	resSlot := llvm.ConstNull(ptrTy)
+	hasNonZeroRet := retTy != prog.Void() && prog.SizeOf(retTy) > 0
+	if hasNonZeroRet {
+		resSlot = b.impl.CreateAlloca(retTy.ll, "bridge.res")
+	}
+
+	callArgs := make([]llvm.Value, 0, len(plain.params)+2)
+	callArgs = append(callArgs, gVal, resSlot)
+	for i := range plain.params {
+		callArgs = append(callArgs, plain.Param(i).impl)
+	}
+	b.impl.CreateCall(asyncFn.Type.ll, asyncFn.impl, callArgs, "")
+
+	if retTy == prog.Void() {
+		b.impl.CreateRetVoid()
+	} else if !hasNonZeroRet {
+		b.impl.CreateRet(llvm.ConstNull(retTy.ll))
+	} else {
+		b.impl.CreateRet(b.impl.CreateLoad(retTy.ll, resSlot, "bridge.val"))
+	}
+	return plain
+}
+
 // EmitCoroV2FrameDesc emits a private constant corov2.FrameDesc{Name, File}
 // global in p.
 func (p Package) EmitCoroV2FrameDesc(goName, fileName string) llvm.Value {
@@ -562,8 +652,11 @@ func (c *CoroV2Builder) EmitCallAsync(
 	}
 
 	// Build physical parameter list: [env,] g, resSlot, goArgs...
+	// Use the lowered FuncDecl signature so checkExpr sees closure struct types
+	// ({ptr, ptr}) and wraps bare vkFuncDecl arguments automatically.
 	asyncSig := CoroV2AsyncSig(origSig)
-	goParams := asyncSig.Params()
+	loweredSig := prog.FuncDecl(asyncSig, InGo).raw.Type.(*types.Signature)
+	goParams := loweredSig.Params()
 	var callArgs []llvm.Value
 	if !envVal.IsNil() {
 		callArgs = append(callArgs, envVal)

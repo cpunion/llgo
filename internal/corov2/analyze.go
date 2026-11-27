@@ -273,30 +273,52 @@ func hasCFGBackEdge(fn *ssa.Function) bool {
 	return false
 }
 
+// IsAlwaysSuspendSymbol reports whether a fully-qualified Go symbol name
+// (including cross-package //go:linkname targets) is a known suspending runtime
+// entrypoint that must use the Async ABI on both caller and callee sides.
+func IsAlwaysSuspendSymbol(sym string) bool {
+	switch sym {
+	case "runtime.Gosched", "runtime.Goexit",
+		"time.Sleep",
+		"sync.runtime_Semacquire",
+		"sync.runtime_SemacquireMutex",
+		"sync.runtime_SemacquireRWMutexR",
+		"sync.runtime_SemacquireRWMutex",
+		"sync.runtime_SemacquireWaitGroup",
+		"sync.runtime_notifyListWait",
+		"internal/sync.runtime_SemacquireMutex",
+		"internal/poll.runtime_Semacquire",
+		"internal/poll.runtime_pollWait",
+		"internal/poll.runtime_pollWaitCanceled":
+		return true
+	}
+	return false
+}
+
 func isAlwaysSuspendFunc(fn *ssa.Function) bool {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
 	}
 	pkgPath := fn.Pkg.Pkg.Path()
 	name := fn.Name()
+	if IsAlwaysSuspendSymbol(pkgPath + "." + name) {
+		return true
+	}
 	switch pkgPath {
-	case "runtime", "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
+	case "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
 		switch name {
-		case "Gosched", "Goexit":
+		case "Gosched", "Goexit",
+			"sync_runtime_Semacquire", "poll_runtime_Semacquire",
+			"sync_runtime_SemacquireRWMutexR", "sync_runtime_SemacquireRWMutex",
+			"sync_runtime_SemacquireWaitGroup", "runtime_SemacquireMutex",
+			"sync_runtime_SemacquireMutex", "internal_sync_runtime_SemacquireMutex",
+			"sync_runtime_notifyListWait",
+			"poll_runtime_pollWait", "poll_runtime_pollWaitCanceled",
+			"timeSleep":
 			return true
 		}
-	case "time", "github.com/xgo-dev/llgo/runtime/internal/lib/time":
-		switch name {
-		case "Sleep":
-			return true
-		}
-	case "sync", "github.com/xgo-dev/llgo/runtime/internal/lib/sync":
-		switch name {
-		case "runtime_Semacquire", "runtime_SemacquireMutex",
-			"runtime_SemacquireRWMutexR", "runtime_SemacquireRWMutex",
-			"runtime_SemacquireSemap":
-			return true
-		}
+	case "github.com/xgo-dev/llgo/runtime/internal/lib/time":
+		return name == "Sleep"
 	}
 	return false
 }

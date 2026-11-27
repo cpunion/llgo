@@ -652,10 +652,81 @@ func (p *context) coroV2TrySpecialRuntimeCall(b llssa.Builder, cv *ssa.Function,
 
 // coroV2Go lowers `go f(args...)` from either a Plain or Async caller by
 // packing captured arguments into a GC-scanned startup record and emitting a
-// tiny Async trampoline coroutine scheduled via __llgo_coro_spawn.
+// tiny entry trampoline scheduled via __llgo_coro_spawn.
 func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 	call := &v.Call
 	line := p.coroV2Line(v.Pos())
+
+	var parentG llvm.Value
+	if p.coroV2 != nil {
+		parentG = p.coroV2.coro.G()
+	}
+
+	// Zero-overhead fast paths for 0-argument static functions and 0-argument
+	// MakeClosure (`go func() { ... }()`): avoid allocating a wrapper record
+	// (pass the closure env pointer directly as argPtr) and skip coroutine
+	// lowering altogether when the target function is Plain.
+	if call.Method == nil && len(call.Args) == 0 {
+		switch cv := call.Value.(type) {
+		case *ssa.Function:
+			if p.funcKind(cv) == fnNormal {
+				targetFn, _, ftype := p.compileFunction(cv)
+				if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() && !p.coroV2FuncIsAsync(cv) {
+					trampFn := p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, false)
+					b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), llvm.Value{})
+					return
+				}
+			}
+		case *ssa.MakeClosure:
+			if goFn, ok := cv.Fn.(*ssa.Function); ok && p.funcKind(goFn) == fnNormal {
+				targetFn, _, ftype := p.compileFunction(goFn)
+				if ftype == goFunc && targetFn != nil {
+					closExpr := p.compileValue(b, cv)
+					ctxPtr := b.LLVMBuilder().CreateExtractValue(closExpr.LLVMValue(), 1, "go.ctx")
+					if !p.coroV2FuncIsAsync(goFn) {
+						trampFn := p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, targetFn.NeedsEnv())
+						b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), ctxPtr)
+						return
+					}
+					// Async 0-arg closure: pass ctxPtr directly in argPtr, skipping recTy AllocU.
+					trampSig := types.NewSignatureType(nil, nil, nil,
+						types.NewTuple(types.NewParam(token.NoPos, nil, "$arg", types.Typ[types.UnsafePointer])),
+						nil, false)
+					trampName := p.nextCoroV2GoTrampolineName()
+					trampFn := p.pkg.NewCoroV2Func(trampName, trampSig, nil, false)
+					trampFn.MakeBlocks(1)
+					tb := trampFn.NewBuilder()
+					tb.SetBlock(trampFn.Block(0))
+					desc := p.pkg.EmitCoroV2FrameDesc(trampName, p.funcInfoPosition(p.goFn).Filename)
+					tc := tb.BeginCoroV2(trampFn, trampFn.CoroV2GParam(), trampFn.CoroV2ResParam(), desc, true)
+					ctx := p.prog.LLVMContext()
+					tLpad := ctx.AddBasicBlock(trampFn.LLVMValue(), "corov2.go.lpad")
+					tUnw := ctx.AddBasicBlock(trampFn.LLVMValue(), "corov2.go.unwind")
+					trampFn.SetCoroV2Lpad(tLpad)
+					var envVal llvm.Value
+					if targetFn.NeedsEnv() {
+						envVal = trampFn.Param(0).LLVMValue()
+					}
+					origSig := p.patchType(goFn.Signature).(*types.Signature)
+					tc.EmitCallAsync(targetFn.LLVMValue(), targetFn.LLVMType(), envVal, origSig, nil, line, tUnw)
+					tc.EmitReturn(llvm.Value{})
+					tib := tb.LLVMBuilder()
+					tib.SetInsertPointAtEnd(tLpad)
+					lpTy := ctx.StructType([]llvm.Type{p.prog.VoidPtr().LLVMType(), p.prog.Int32().LLVMType()}, false)
+					lp := tib.CreateLandingPad(lpTy, 0, "lp")
+					lp.SetCleanup(true)
+					tib.CreateBr(tUnw)
+					tib.SetInsertPointAtEnd(tUnw)
+					tc.EmitPushTrace(line)
+					tc.EmitReturn(llvm.Value{})
+					tc.Finish()
+					tb.EndBuild()
+					b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), ctxPtr)
+					return
+				}
+			}
+		}
+	}
 
 	var (
 		kind        coroV2DeferKind
@@ -796,10 +867,6 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 	tc.Finish()
 	tb.EndBuild()
 
-	var parentG llvm.Value
-	if p.coroV2 != nil {
-		parentG = p.coroV2.coro.G()
-	}
 	b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), argPtr)
 }
 

@@ -238,3 +238,30 @@ func (a *Arena) Reset(freeFn func(unsafe.Pointer)) {
 	a.nextCap = 0
 	a.CurBytes = 0
 }
+
+// ResetKeepBase frees overflow slabs while retaining the smallest base slab so
+// pooled Gs reuse their initial slab with zero GC allocations.
+func (a *Arena) ResetKeepBase(freeFn func(unsafe.Pointer)) {
+	for a.cur != nil && a.cur.prev != nil {
+		s := a.cur
+		if s.top > 0 {
+			memZero(s.base, s.top)
+		}
+		a.popCurSlab(freeFn)
+	}
+	if s := a.cur; s != nil {
+		if s.top > 0 {
+			memZero(s.base, s.top)
+			s.top = 0
+		}
+		s.liveCount = 0
+		if s.cap > DefaultMinSlab*2 {
+			// Don't retain oversized slabs in the free-G pool.
+			a.popCurSlab(freeFn)
+			a.nextCap = 0
+		} else {
+			a.nextCap = s.cap * 2
+		}
+	}
+	a.CurBytes = 0
+}

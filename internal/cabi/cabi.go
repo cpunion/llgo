@@ -695,12 +695,17 @@ func (p *Transformer) transformFuncBody(m llvm.Module, ctx llvm.Context, info *F
 				}
 				// Materialize the saved SSA value. The return may be a load whose
 				// source was modified after that load but before the return.
+				// Hoist alloca to entry block so presplitcoroutines stay valid.
+				b.SetInsertPointBefore(nfn.EntryBasicBlock().FirstInstruction())
 				ptr := llvm.CreateAlloca(b, info.Return.nativeType())
+				b.SetInsertPointBefore(instr)
 				b.CreateStore(nativeRet, ptr)
 				iptr := b.CreateBitCast(ptr, llvm.PointerType(nft.ReturnType(), 0), "")
 				rv = b.CreateRet(b.CreateLoad(nft.ReturnType(), iptr, ""))
 			case AttrWidthType2:
+				b.SetInsertPointBefore(nfn.EntryBasicBlock().FirstInstruction())
 				ptr := llvm.CreateAlloca(b, info.Return.nativeType())
+				b.SetInsertPointBefore(instr)
 				b.CreateStore(nativeRet, ptr)
 				iptr := b.CreateBitCast(ptr, llvm.PointerType(nft.ReturnType(), 0), "")
 				rv = b.CreateRet(b.CreateLoad(nft.ReturnType(), iptr, ""))

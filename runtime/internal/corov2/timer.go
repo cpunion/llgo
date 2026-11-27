@@ -127,14 +127,27 @@ func (s *Scheduler) AfterFunc(durationNs, periodNs int64, fn func()) *Timer {
 	return t
 }
 
+func (s *Scheduler) syncNextTimerLocked() {
+	if len(s.timers.items) == 0 {
+		atomicStoreI64(&s.nextTimerNs, 0)
+		return
+	}
+	d := s.timers.items[0].deadline
+	if d <= 0 {
+		d = 1
+	}
+	atomicStoreI64(&s.nextTimerNs, d)
+}
+
 func (s *Scheduler) addTimer(t *Timer) {
 	s.mu.lock()
 	prevEarliest, hadPrev := s.timers.nextDeadline()
 	s.timers.push(t)
+	s.syncNextTimerLocked()
 	wake := !hadPrev || t.deadline < prevEarliest
 	s.mu.unlock()
 	if wake {
-		s.wakeWorker()
+		s.wakeWorker(true)
 	}
 }
 
@@ -145,6 +158,9 @@ func (s *Scheduler) StopTimer(t *Timer) bool {
 	}
 	s.mu.lock()
 	removed := s.timers.remove(t)
+	if removed {
+		s.syncNextTimerLocked()
+	}
 	s.mu.unlock()
 	return removed
 }
@@ -163,16 +179,24 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 	prevEarliest, hadPrev := s.timers.nextDeadline()
 	t.deadline = deadline
 	s.timers.push(t)
+	s.syncNextTimerLocked()
 	wake := !hadPrev || deadline < prevEarliest
 	s.mu.unlock()
 	if wake {
-		s.wakeWorker()
+		s.wakeWorker(true)
 	}
 	return wasActive
 }
 
 func (s *Scheduler) fireDueTimers(p *P) int {
+	next := atomicLoadI64(&s.nextTimerNs)
+	if next == 0 {
+		return 0
+	}
 	now := s.hooks.NowNs()
+	if now < next {
+		return 0
+	}
 	var firedInline [16]*Timer
 	fired := firedInline[:0]
 
@@ -180,15 +204,16 @@ func (s *Scheduler) fireDueTimers(p *P) int {
 	for len(s.timers.items) > 0 && s.timers.items[0].deadline <= now {
 		t := s.timers.pop()
 		if t.period > 0 {
-			next := t.deadline + t.period
-			if next <= now {
-				next = now + t.period
+			nextDue := t.deadline + t.period
+			if nextDue <= now {
+				nextDue = now + t.period
 			}
-			t.deadline = next
+			t.deadline = nextDue
 			s.timers.push(t)
 		}
 		fired = append(fired, t)
 	}
+	s.syncNextTimerLocked()
 	s.mu.unlock()
 
 	for _, t := range fired {

@@ -2,7 +2,13 @@ package corov2
 
 import "unsafe"
 
-const localRunqCap = 256
+const (
+	localRunqCap   = 256
+	maxFreeGPerP   = 128
+	gFreeBatch     = 64
+	maxGlobalFreeG = 32768
+	goidBatchSize  = 16
+)
 
 // Hooks connects the pure-Go scheduler core to host OS / LLVM runtime services.
 type Hooks struct {
@@ -10,6 +16,9 @@ type Hooks struct {
 	Resume func(handle unsafe.Pointer)
 	// Destroy invokes llvm.coro.destroy(handle). Optional.
 	Destroy func(handle unsafe.Pointer)
+	// StartEntry invokes a native coroutine entry trampoline (g, entry, arg) -> hdl
+	// without allocating a Go closure per goroutine spawn. Optional.
+	StartEntry func(g *G, entry, arg unsafe.Pointer) unsafe.Pointer
 	// AllocSlab allocates scanned memory for arena slabs. Nil uses Go make([]byte).
 	AllocSlab func(size uintptr) unsafe.Pointer
 	// FreeSlab releases an arena slab. Nil leaves reclamation to GC.
@@ -34,20 +43,27 @@ type Hooks struct {
 
 // P holds per-processor local scheduling state (LIFO runnext + circular runq).
 type P struct {
-	id        int32
-	mu        osMutex
-	runnext   *G
-	ring      [localRunqCap]*G
-	head      uint32
-	tail      uint32
-	schedTick uint32
-	rng       uint32
-	curG      unsafe.Pointer // atomic *G currently running on this P
+	id           int32
+	mu           spinLock
+	ringCount    uint32 // atomic: number of Gs in ring (tail - head)
+	hasRunnext   uint32 // atomic: 1 if runnext != nil
+	runnext      *G
+	ring         [localRunqCap]*G
+	head         uint32
+	tail         uint32
+	schedTick    uint32
+	rng          uint32
+	curG         unsafe.Pointer // atomic *G currently running on this P
+	freeG        *G             // single-M owned free G list (reuses base slab)
+	freeGCount   int
+	goidCache    uint64
+	goidCacheEnd uint64
+	liveDelta    int64 // atomic: per-P spawn/exit delta (avoids cross-core liveGs ping-pong)
+	_pad         [64]byte // avoid false sharing between adjacent Ps
 }
 
 func (p *P) init(id int32) {
 	p.id = id
-	p.mu.init()
 	p.rng = uint32(id)*0x9e3779b9 + 0x243f6a88
 }
 
@@ -63,24 +79,120 @@ func (p *P) nextRand() uint32 {
 	return x
 }
 
+func (p *P) allocGoid(s *Scheduler) uint64 {
+	if p.goidCache == p.goidCacheEnd {
+		end := atomicAddU64(&s.goidGen, goidBatchSize)
+		p.goidCache = end - goidBatchSize
+		p.goidCacheEnd = end
+	}
+	p.goidCache++
+	return p.goidCache
+}
+
+func (p *P) allocG(s *Scheduler) *G {
+	if g := p.freeG; g != nil {
+		p.freeG = g.next
+		g.next = nil
+		p.freeGCount--
+		return g
+	}
+	if atomicLoadI64(&s.gFreeN) > 0 {
+		s.gFreeMu.lock()
+		for i := 0; i < gFreeBatch && s.gFreeHead != nil; i++ {
+			g := s.gFreeHead
+			s.gFreeHead = g.next
+			s.gFreeCount--
+			g.next = p.freeG
+			p.freeG = g
+			p.freeGCount++
+		}
+		atomicStoreI64(&s.gFreeN, int64(s.gFreeCount))
+		s.gFreeMu.unlock()
+		if g := p.freeG; g != nil {
+			p.freeG = g.next
+			g.next = nil
+			p.freeGCount--
+			return g
+		}
+	}
+	return &G{Sched: s}
+}
+
+func (p *P) freeGToPool(s *Scheduler, g *G) {
+	g.Arena.ResetKeepBase(s.hooks.FreeSlab)
+	g.Panicking = 0
+	g.Goexiting = 0
+	g.Completed = 0
+	g.yielded = false
+	g.panicState = nil
+	g.SuspendHead = nil
+	g.SuspendTail = nil
+	g.StartFn = nil
+	g.StartEntry = nil
+	g.StartArg = nil
+	g.next = p.freeG
+	p.freeG = g
+	p.freeGCount++
+
+	if p.freeGCount >= maxFreeGPerP {
+		// Transfer half to the global free-G pool so producer Ps reuse Gs freed
+		// by consumer Ps without hitting GC_malloc.
+		var batchHead, batchTail *G
+		n := 0
+		for n < gFreeBatch && p.freeG != nil {
+			item := p.freeG
+			p.freeG = item.next
+			p.freeGCount--
+			item.next = batchHead
+			if batchTail == nil {
+				batchTail = item
+			}
+			batchHead = item
+			n++
+		}
+		if batchHead != nil {
+			s.gFreeMu.lock()
+			if s.gFreeCount < maxGlobalFreeG {
+				batchTail.next = s.gFreeHead
+				s.gFreeHead = batchHead
+				s.gFreeCount += n
+				atomicStoreI64(&s.gFreeN, int64(s.gFreeCount))
+				s.gFreeMu.unlock()
+			} else {
+				s.gFreeMu.unlock()
+				for cur := batchHead; cur != nil; {
+					nxt := cur.next
+					cur.next = nil
+					cur.Arena.Reset(s.hooks.FreeSlab)
+					cur = nxt
+				}
+			}
+		}
+	}
+}
+
 // pushLocal puts g into p.runnext (moving any displaced runnext into the ring).
 // If the ring is full, returns an overflow batch to push to the global runq.
-func (p *P) pushLocal(g *G, next bool) (overflowHead, overflowTail *G, overflowN int) {
+// hadExtra is true if p now holds runnable work beyond just runnext.
+func (p *P) pushLocal(g *G, next bool) (overflowHead, overflowTail *G, overflowN int, hadExtra bool) {
 	p.mu.lock()
 	if next {
 		old := p.runnext
 		p.runnext = g
+		atomicStoreU32(&p.hasRunnext, 1)
 		if old == nil {
+			hadExtra = p.tail != p.head
 			p.mu.unlock()
-			return nil, nil, 0
+			return nil, nil, 0, hadExtra
 		}
 		g = old
 	}
 	if p.tail-p.head < localRunqCap {
 		p.ring[p.tail%localRunqCap] = g
 		p.tail++
+		atomicStoreU32(&p.ringCount, p.tail-p.head)
 		p.mu.unlock()
-		return nil, nil, 0
+		return nil, nil, 0, true
 	}
 	// Ring full: move oldest half + g to global runq.
 	half := uint32(localRunqCap / 2)
@@ -105,42 +217,56 @@ func (p *P) pushLocal(g *G, next bool) (overflowHead, overflowTail *G, overflowN
 	}
 	overflowTail = g
 	overflowN++
+	atomicStoreU32(&p.ringCount, p.tail-p.head)
 	p.mu.unlock()
-	return overflowHead, overflowTail, overflowN
+	return overflowHead, overflowTail, overflowN, true
 }
 
 func (p *P) popLocal() *G {
+	if atomicLoadU32(&p.hasRunnext) == 0 && atomicLoadU32(&p.ringCount) == 0 {
+		return nil
+	}
 	p.mu.lock()
 	if g := p.runnext; g != nil {
 		p.runnext = nil
+		atomicStoreU32(&p.hasRunnext, 0)
 		p.mu.unlock()
 		return g
 	}
 	if p.head == p.tail {
+		atomicStoreU32(&p.ringCount, 0)
 		p.mu.unlock()
 		return nil
 	}
 	g := p.ring[p.head%localRunqCap]
 	p.ring[p.head%localRunqCap] = nil
 	p.head++
+	atomicStoreU32(&p.ringCount, p.tail-p.head)
 	p.mu.unlock()
 	return g
 }
 
 // stealHalf steals up to half of victim's queued goroutines, returning the
 // first one directly and placing the remainder in dst's local ring.
-func (p *P) stealHalf(victim *P) *G {
+// victim.runnext is only stolen when stealRunNext is true, keeping fast local
+// handoffs (e.g. channel ping-pong) cache-hot on the producer's core.
+func (p *P) stealHalf(victim *P, stealRunNext bool) *G {
 	if victim == p {
+		return nil
+	}
+	if atomicLoadU32(&victim.ringCount) == 0 && (!stealRunNext || atomicLoadU32(&victim.hasRunnext) == 0) {
 		return nil
 	}
 	victim.mu.lock()
 	n := victim.tail - victim.head
 	if n == 0 {
-		// Also check victim's runnext if ring is empty.
-		if g := victim.runnext; g != nil {
-			victim.runnext = nil
-			victim.mu.unlock()
-			return g
+		if stealRunNext {
+			if g := victim.runnext; g != nil {
+				victim.runnext = nil
+				atomicStoreU32(&victim.hasRunnext, 0)
+				victim.mu.unlock()
+				return g
+			}
 		}
 		victim.mu.unlock()
 		return nil
@@ -155,6 +281,7 @@ func (p *P) stealHalf(victim *P) *G {
 		victim.ring[victim.head%localRunqCap] = nil
 		victim.head++
 	}
+	atomicStoreU32(&victim.ringCount, victim.tail-victim.head)
 	victim.mu.unlock()
 
 	first := batch[0]
@@ -166,6 +293,7 @@ func (p *P) stealHalf(victim *P) *G {
 				p.tail++
 			}
 		}
+		atomicStoreU32(&p.ringCount, p.tail-p.head)
 		p.mu.unlock()
 	}
 	return first
@@ -176,21 +304,30 @@ type Scheduler struct {
 	hooks Hooks
 	ps    []P
 
-	mu         osMutex
-	cond       osCond
-	globalHead *G
-	globalTail *G
-	globalLen  int
+	mu          osMutex
+	cond        osCond
+	globalHead  *G
+	globalTail  *G
+	globalLen   int
+	globalCount int64 // atomic mirror of globalLen for lock-free empty check
 
-	timers timerHeap
+	gFreeMu    spinLock
+	gFreeHead  *G
+	gFreeCount int
+	gFreeN     int64 // atomic mirror of gFreeCount
 
-	goidGen   uint64 // atomic
-	liveGs    int64  // atomic
-	runnableN int64  // atomic hint of runnable work
-	idleMs    int64  // atomic
-	stopped   uint32 // atomic: 1 once RunMain/WaitAll should wind down
-	exitOnMain bool  // if true, main returning stops all workers (Go semantics)
-	mainDone  uint32 // atomic
+	timers      timerHeap
+	nextTimerNs int64 // atomic: 0 when empty, else earliest deadline (>0)
+
+	goidGen     uint64 // atomic
+	liveGs      int64  // atomic
+	spinningMs  int64  // atomic: workers actively spinning in work-steal loop
+	idleMs      int64  // atomic: workers parked on cond/netpoll
+	pendingWake uint32 // atomic: prevents missed wakeups for Spawn/hadExtra
+	waking      uint32 // atomic: serializes wakeWorker to avoid thundering herd
+	stopped     uint32 // atomic: 1 once RunMain/WaitAll should wind down
+	exitOnMain  bool   // if true, main returning stops all workers (Go semantics)
+	mainDone    uint32 // atomic
 }
 
 // NewScheduler creates a scheduler with maxProcs processors (minimum 1).
@@ -223,7 +360,11 @@ func (s *Scheduler) MaxProcs() int {
 
 // LiveGoroutines returns the number of non-dead goroutines.
 func (s *Scheduler) LiveGoroutines() int64 {
-	return atomicLoadI64(&s.liveGs)
+	total := atomicLoadI64(&s.liveGs)
+	for i := range s.ps {
+		total += atomicLoadI64(&s.ps[i].liveDelta)
+	}
+	return total
 }
 
 // NowNs returns the scheduler clock in nanoseconds.
@@ -244,37 +385,77 @@ func (s *Scheduler) FreeFrame(g *G, ptr unsafe.Pointer) {
 // Spawn creates and schedules a new goroutine whose root activation runs fn.
 // parent may be nil when spawned from outside a goroutine.
 func (s *Scheduler) Spawn(parent *G, fn func(*G) unsafe.Pointer) *G {
-	g := &G{
-		ID:      atomicAddU64(&s.goidGen, 1),
-		Status:  GRunnable,
-		Sched:   s,
-		StartFn: fn,
-	}
 	var curP *P
+	var parentID uint64
 	if parent != nil {
-		g.ParentID = parent.ID
+		parentID = parent.ID
 		curP = parent.curP
 	}
-	atomicAddI64(&s.liveGs, 1)
-	s.enqueue(g, curP, true)
+	var g *G
+	if curP != nil {
+		g = curP.allocG(s)
+		g.ID = curP.allocGoid(s)
+		atomicAddI64(&curP.liveDelta, 1)
+	} else {
+		g = &G{Sched: s}
+		g.ID = atomicAddU64(&s.goidGen, 1)
+		atomicAddI64(&s.liveGs, 1)
+	}
+	g.ParentID = parentID
+	g.Status = GRunnable
+	g.StartFn = fn
+	g.StartEntry = nil
+	g.StartArg = nil
+	g.IsMain = false
+	s.enqueue(g, curP, true, true)
 	return g
 }
 
-func (s *Scheduler) enqueue(g *G, p *P, preferNext bool) {
+// SpawnEntry creates and schedules a new goroutine invoking Hooks.StartEntry
+// with (entry, arg), avoiding any Go closure allocation per goroutine spawn.
+func (s *Scheduler) SpawnEntry(parent *G, entry, arg unsafe.Pointer) *G {
+	var curP *P
+	var parentID uint64
+	if parent != nil {
+		parentID = parent.ID
+		curP = parent.curP
+	}
+	var g *G
+	if curP != nil {
+		g = curP.allocG(s)
+		g.ID = curP.allocGoid(s)
+		atomicAddI64(&curP.liveDelta, 1)
+	} else {
+		g = &G{Sched: s}
+		g.ID = atomicAddU64(&s.goidGen, 1)
+		atomicAddI64(&s.liveGs, 1)
+	}
+	g.ParentID = parentID
 	g.Status = GRunnable
-	atomicAddI64(&s.runnableN, 1)
+	g.StartFn = nil
+	g.StartEntry = entry
+	g.StartArg = arg
+	g.IsMain = false
+	s.enqueue(g, curP, true, true)
+	return g
+}
+
+func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wakeAlways bool) {
+	g.Status = GRunnable
 	if p != nil {
-		oh, ot, on := p.pushLocal(g, preferNext)
+		oh, ot, on, hadExtra := p.pushLocal(g, preferNext)
 		if on > 0 {
 			s.pushGlobalBatch(oh, ot, on)
 		}
-		if atomicLoadI64(&s.idleMs) > 0 {
-			s.wakeWorker()
+		if len(s.ps) > 1 && (hadExtra || wakeAlways) {
+			atomicStoreU32(&s.pendingWake, 1)
+			s.wakeWorker(false)
 		}
 		return
 	}
 	s.pushGlobal(g)
-	s.wakeWorker()
+	atomicStoreU32(&s.pendingWake, 1)
+	s.wakeWorker(true)
 }
 
 func (s *Scheduler) pushGlobal(g *G) {
@@ -287,6 +468,7 @@ func (s *Scheduler) pushGlobal(g *G) {
 	}
 	s.globalTail = g
 	s.globalLen++
+	atomicStoreI64(&s.globalCount, int64(s.globalLen))
 	s.mu.unlock()
 }
 
@@ -303,10 +485,14 @@ func (s *Scheduler) pushGlobalBatch(head, tail *G, n int) {
 	}
 	s.globalTail = tail
 	s.globalLen += n
+	atomicStoreI64(&s.globalCount, int64(s.globalLen))
 	s.mu.unlock()
 }
 
 func (s *Scheduler) popGlobal(p *P) *G {
+	if atomicLoadI64(&s.globalCount) == 0 {
+		return nil
+	}
 	s.mu.lock()
 	g := s.popGlobalLocked(p)
 	s.mu.unlock()
@@ -315,6 +501,7 @@ func (s *Scheduler) popGlobal(p *P) *G {
 
 func (s *Scheduler) popGlobalLocked(p *P) *G {
 	if s.globalHead == nil {
+		atomicStoreI64(&s.globalCount, 0)
 		return nil
 	}
 	first := s.globalHead
@@ -360,13 +547,67 @@ func (s *Scheduler) popGlobalLocked(p *P) *G {
 				s.globalLen++
 			}
 		}
+		atomicStoreU32(&p.ringCount, p.tail-p.head)
 		p.mu.unlock()
 	}
+	atomicStoreI64(&s.globalCount, int64(s.globalLen))
 	return first
 }
 
-func (s *Scheduler) wakeWorker() {
-	s.cond.signal()
+func (s *Scheduler) hasAnyRingWork() bool {
+	for i := range s.ps {
+		if atomicLoadU32(&s.ps[i].ringCount) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) hasAnyRunnext() bool {
+	for i := range s.ps {
+		if atomicLoadU32(&s.ps[i].hasRunnext) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// WakeIfRunnext nudges one idle worker if any P holds a runnext goroutine
+// that was not consumed quickly (e.g. a producer woke a waiter and stayed CPU-bound).
+func (s *Scheduler) WakeIfRunnext() {
+	if len(s.ps) <= 1 || atomicLoadI64(&s.idleMs) == 0 {
+		return
+	}
+	if s.hasAnyRunnext() || s.hasAnyRingWork() {
+		atomicStoreU32(&s.pendingWake, 1)
+		s.wakeWorker(false)
+	}
+}
+
+func (s *Scheduler) wakeWorker(force bool) {
+	if !force {
+		if atomicLoadI64(&s.idleMs) == 0 || atomicLoadI64(&s.spinningMs) > 0 {
+			return
+		}
+		if !atomicCasU32(&s.waking, 0, 1) {
+			return
+		}
+		s.mu.lock()
+		if atomicLoadI64(&s.idleMs) > 0 && atomicLoadI64(&s.spinningMs) == 0 {
+			s.cond.signal()
+		}
+		s.mu.unlock()
+		atomicStoreU32(&s.waking, 0)
+		if s.hooks.WakeNetpoll != nil {
+			s.hooks.WakeNetpoll()
+		}
+		return
+	}
+	if atomicLoadI64(&s.idleMs) > 0 {
+		s.mu.lock()
+		s.cond.signal()
+		s.mu.unlock()
+	}
 	if s.hooks.WakeNetpoll != nil {
 		s.hooks.WakeNetpoll()
 	}
@@ -389,7 +630,7 @@ func (s *Scheduler) Ready(g *G, caller *G) {
 	if caller != nil {
 		curP = caller.curP
 	}
-	s.enqueue(g, curP, true)
+	s.enqueue(g, curP, true, false)
 }
 
 // commitPark transitions g from parkArmed -> parked after unwinding completes.
@@ -427,7 +668,7 @@ func (s *Scheduler) RunMain(mainFn func(*G) unsafe.Pointer) {
 		IsMain:  true,
 	}
 	atomicAddI64(&s.liveGs, 1)
-	s.enqueue(g, nil, true)
+	s.enqueue(g, nil, true, true)
 	s.runWorkers()
 }
 
@@ -487,7 +728,7 @@ func (s *Scheduler) isDone() bool {
 	if s.exitOnMain && atomicLoadU32(&s.mainDone) != 0 {
 		return true
 	}
-	if !s.exitOnMain && atomicLoadI64(&s.liveGs) == 0 {
+	if !s.exitOnMain && s.LiveGoroutines() == 0 {
 		return true
 	}
 	return false
@@ -517,20 +758,17 @@ func (s *Scheduler) findRunnable(p *P) *G {
 		if p.schedTick%61 == 0 {
 			s.fireDueTimers(p)
 			if g := s.popGlobal(p); g != nil {
-				atomicAddI64(&s.runnableN, -1)
 				return g
 			}
 		}
 
 		// 1. Local runnext / ring.
 		if g := p.popLocal(); g != nil {
-			atomicAddI64(&s.runnableN, -1)
 			return g
 		}
 
 		// 2. Global runq.
 		if g := s.popGlobal(p); g != nil {
-			atomicAddI64(&s.runnableN, -1)
 			return g
 		}
 
@@ -546,47 +784,94 @@ func (s *Scheduler) findRunnable(p *P) *G {
 			continue
 		}
 
-		// 5. Work stealing from random peers.
+		// 5. Work stealing from random peers with bounded spinning to absorb
+		// short channel handoffs without kernel condvar wakeups.
 		n := len(s.ps)
 		if n > 1 {
-			start := int(p.nextRand() % uint32(n))
-			for i := 0; i < n; i++ {
-				victim := &s.ps[(start+i)%n]
-				if g := p.stealHalf(victim); g != nil {
-					atomicAddI64(&s.runnableN, -1)
+			atomicStoreU32(&s.pendingWake, 0)
+			spinning := false
+			maxSpin := int64(n / 2)
+			if maxSpin < 1 {
+				maxSpin = 1
+			}
+			if atomicLoadI64(&s.spinningMs) < maxSpin {
+				atomicAddI64(&s.spinningMs, 1)
+				spinning = true
+			}
+			for try := 0; try < 4; try++ {
+				if s.isDone() {
+					if spinning {
+						atomicAddI64(&s.spinningMs, -1)
+					}
+					return nil
+				}
+				if g := p.popLocal(); g != nil {
+					if spinning {
+						atomicAddI64(&s.spinningMs, -1)
+					}
 					return g
 				}
+				if g := s.popGlobal(p); g != nil {
+					if spinning {
+						atomicAddI64(&s.spinningMs, -1)
+					}
+					return g
+				}
+				stealRunNext := try == 3
+				start := int(p.nextRand() % uint32(n))
+				for i := 0; i < n; i++ {
+					victim := &s.ps[(start+i)%n]
+					if g := p.stealHalf(victim, stealRunNext); g != nil {
+						if spinning {
+							atomicAddI64(&s.spinningMs, -1)
+							if atomicLoadU32(&p.ringCount) != 0 || atomicLoadI64(&s.globalCount) > 0 {
+								s.wakeWorker(false)
+							}
+						}
+						return g
+					}
+				}
+				if try == 2 {
+					osYield()
+				}
+			}
+			if spinning {
+				atomicAddI64(&s.spinningMs, -1)
 			}
 		}
 
 		// 6. Idle park until new work, timer deadline, or shutdown.
 		s.mu.lock()
+		atomicAddI64(&s.idleMs, 1)
 		if s.isDone() {
+			atomicAddI64(&s.idleMs, -1)
 			s.mu.unlock()
 			return nil
 		}
 		if g := s.popGlobalLocked(p); g != nil {
+			atomicAddI64(&s.idleMs, -1)
 			s.mu.unlock()
-			atomicAddI64(&s.runnableN, -1)
 			return g
 		}
 		waitNs := int64(-1)
 		if deadline, ok := s.timers.nextDeadline(); ok {
 			now := s.hooks.NowNs()
 			if deadline <= now {
+				atomicAddI64(&s.idleMs, -1)
 				s.mu.unlock()
 				s.fireDueTimers(p)
 				continue
 			}
 			waitNs = deadline - now
 		}
-		// Double-check local runqs / runnable count before sleeping so a concurrent
-		// local enqueue cannot stall an idle worker.
-		if atomicLoadI64(&s.runnableN) > 0 {
+		// Re-check local rings and pending explicit wakes after publishing idleMs
+		// so a concurrent Spawn/overflow can never miss a sleeping worker, while
+		// pure single-core runnext handoffs let idle workers stay peacefully asleep.
+		if s.hasAnyRingWork() || atomicSwapU32(&s.pendingWake, 0) != 0 {
+			atomicAddI64(&s.idleMs, -1)
 			s.mu.unlock()
 			continue
 		}
-		atomicAddI64(&s.idleMs, 1)
 		if s.hooks.Netpoll != nil && p.id == 0 {
 			s.mu.unlock()
 			readyList := s.hooks.Netpoll(waitNs)
@@ -610,7 +895,7 @@ func (s *Scheduler) injectReadyList(p *P, head *G) *G {
 		if first == nil {
 			first = g
 		} else {
-			s.enqueue(g, p, false)
+			s.enqueue(g, p, false, true)
 		}
 		g = next
 	}
@@ -620,21 +905,34 @@ func (s *Scheduler) injectReadyList(p *P, head *G) *G {
 func (s *Scheduler) execG(p *P, g *G) {
 	g.curP = p
 	g.Status = GRunning
-	atomicStoreU32(&g.parkState, parkNone)
-	atomicStoreU32(&g.Preempt, 0)
+	if atomicLoadU32(&g.parkState) != parkNone {
+		atomicStoreU32(&g.parkState, parkNone)
+	}
+	if atomicLoadU32(&g.Preempt) != 0 {
+		atomicStoreU32(&g.Preempt, 0)
+	}
 	atomicStorePtr(&p.curG, unsafe.Pointer(g))
 	if s.hooks.OnBindG != nil {
 		s.hooks.OnBindG(g)
 	}
 
 	// First activation: run eager-start root function.
-	if g.Top == nil && g.StartFn != nil {
-		fn := g.StartFn
-		g.StartFn = nil
+	if g.Top == nil && (g.StartEntry != nil || g.StartFn != nil) {
 		g.Completed = 0
 		g.SuspendHead = nil
 		g.SuspendTail = nil
-		hdl := fn(g)
+		var hdl unsafe.Pointer
+		if g.StartEntry != nil {
+			entry := g.StartEntry
+			arg := g.StartArg
+			g.StartEntry = nil
+			g.StartArg = nil
+			hdl = s.hooks.StartEntry(g, entry, arg)
+		} else {
+			fn := g.StartFn
+			g.StartFn = nil
+			hdl = fn(g)
+		}
 		if hdl != nil {
 			if g.SuspendHead == nil {
 				// Defensive fallback: root returned handle without pushing a Frame.
@@ -677,10 +975,11 @@ func (s *Scheduler) execG(p *P, g *G) {
 		if g.Panicking != 0 && g.Goexiting == 0 && s.hooks.UnhandledPanic != nil {
 			s.hooks.UnhandledPanic(g)
 		}
-		g.Arena.Reset(s.hooks.FreeSlab)
+		isMain := g.IsMain
 		g.Status = GDead
-		remaining := atomicAddI64(&s.liveGs, -1)
-		if g.IsMain {
+		atomicAddI64(&p.liveDelta, -1)
+		if isMain {
+			g.Arena.Reset(s.hooks.FreeSlab)
 			atomicStoreU32(&s.mainDone, 1)
 			s.mu.lock()
 			s.cond.broadcast()
@@ -688,7 +987,9 @@ func (s *Scheduler) execG(p *P, g *G) {
 			if s.hooks.WakeNetpoll != nil {
 				s.hooks.WakeNetpoll()
 			}
-		} else if remaining == 0 && !s.exitOnMain {
+			return
+		}
+		if !s.exitOnMain && s.LiveGoroutines() == 0 {
 			s.mu.lock()
 			s.cond.broadcast()
 			s.mu.unlock()
@@ -696,16 +997,23 @@ func (s *Scheduler) execG(p *P, g *G) {
 				s.hooks.WakeNetpoll()
 			}
 		}
+		p.freeGToPool(s, g)
 		return
 	}
 
-	// Goroutine suspended: yield re-enqueues; park commits two-phase FSM.
+	// Goroutine suspended: yielded/preempted Gs go to global runq (matching Go's
+	// gopreempt_m / Gosched) so queued workers drain fairly and recycle Gs.
 	if g.yielded {
 		g.yielded = false
-		s.enqueue(g, p, false)
+		g.Status = GRunnable
+		s.pushGlobal(g)
+		if len(s.ps) > 1 {
+			atomicStoreU32(&s.pendingWake, 1)
+			s.wakeWorker(false)
+		}
 		return
 	}
 	if !s.commitPark(g) {
-		s.enqueue(g, p, true)
+		s.enqueue(g, p, true, false)
 	}
 }

@@ -549,7 +549,7 @@ func TestPanicRecoverAndGoexitState(t *testing.T) {
 	}
 
 	g.BeginPanic("boom")
-	g.RecoverToken = tok1
+	g.SetRecoverToken(tok1)
 	// Wrong token must fail.
 	if _, ok := g.TryRecover(tok2); ok {
 		t.Fatal("recover succeeded with wrong token")
@@ -565,7 +565,7 @@ func TestPanicRecoverAndGoexitState(t *testing.T) {
 
 	// Goexit must NOT be recoverable.
 	g.BeginGoexit()
-	g.RecoverToken = tok2
+	g.SetRecoverToken(tok2)
 	if _, ok := g.TryRecover(tok2); ok {
 		t.Fatal("recover must not catch Goexit")
 	}

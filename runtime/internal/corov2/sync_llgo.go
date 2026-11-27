@@ -70,6 +70,11 @@ func defaultStartThread(fn func()) {
 	fn()
 }
 
+//go:linkname c_sched_yield C.sched_yield
+func c_sched_yield() c.Int
+
+func osYield() { c_sched_yield() }
+
 func memZero(ptr unsafe.Pointer, n uintptr) {
 	if ptr == nil || n == 0 {
 		return
