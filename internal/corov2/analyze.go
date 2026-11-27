@@ -2,6 +2,7 @@ package corov2
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"strings"
 	"sync"
@@ -196,6 +197,63 @@ func (a *Analyzer) analyzeLocked(root *ssa.Function) bool {
 	return strongConnect(root)
 }
 
+// LiveIfTarget reports whether cond is a constant boolean and returns the
+// single live successor index (0 for true, 1 for false).
+func LiveIfTarget(cond ssa.Value) (int, bool) {
+	c, ok := cond.(*ssa.Const)
+	if !ok || c.Value == nil || c.Value.Kind() != constant.Bool {
+		return 0, false
+	}
+	if constant.BoolVal(c.Value) {
+		return 0, true
+	}
+	return 1, true
+}
+
+func liveSuccs(blk *ssa.BasicBlock) []*ssa.BasicBlock {
+	if n := len(blk.Instrs); n > 0 && len(blk.Succs) == 2 {
+		if ifIns, ok := blk.Instrs[n-1].(*ssa.If); ok {
+			if idx, ok := LiveIfTarget(ifIns.Cond); ok {
+				return blk.Succs[idx : idx+1]
+			}
+		}
+	}
+	return blk.Succs
+}
+
+// LiveEdge reports whether pred has a live control-flow edge to succ after
+// pruning constant-boolean *ssa.If branches.
+func LiveEdge(pred, succ *ssa.BasicBlock) bool {
+	for _, s := range liveSuccs(pred) {
+		if s == succ {
+			return true
+		}
+	}
+	return false
+}
+
+// LiveBlocks returns a bitset of basic blocks reachable from fn.Blocks[0]
+// after pruning constant-boolean *ssa.If branches (e.g. `if race.Enabled`).
+func LiveBlocks(fn *ssa.Function) []bool {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+	reachable := make([]bool, len(fn.Blocks))
+	work := []*ssa.BasicBlock{fn.Blocks[0]}
+	reachable[fn.Blocks[0].Index] = true
+	for len(work) > 0 {
+		blk := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, succ := range liveSuccs(blk) {
+			if !reachable[succ.Index] {
+				reachable[succ.Index] = true
+				work = append(work, succ)
+			}
+		}
+	}
+	return reachable
+}
+
 func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 	if fn == nil {
 		return false, nil
@@ -211,19 +269,23 @@ func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 		return false, nil
 	}
 
-	// Cooperative preemption: any CFG cycle (loop) needs a preemption check.
-	if hasCFGBackEdge(fn) {
-		return true, nil
-	}
-
+	// Walk only live blocks reachable from entry (pruning constant-false
+	// branches such as `if race.Enabled { defer race.Enable() }` in stdlib
+	// sync primitives so dead branches never poison leaf functions as Async).
+	reachable := LiveBlocks(fn)
 	for _, blk := range fn.Blocks {
+		if !reachable[blk.Index] {
+			continue
+		}
 		for _, instr := range blk.Instrs {
 			switch ins := instr.(type) {
 			case *ssa.Send, *ssa.Select:
 				return true, nil
-			case *ssa.Defer, *ssa.RunDefers:
+			case *ssa.Defer:
 				// Keeping defer/recover exclusively in Async preserves the
-				// strict Async* -> Plain* two-layer unwind invariant.
+				// strict Async* -> Plain* two-layer unwind invariant. A lone
+				// reachable RunDefers left behind by a dead branch such as
+				// `if race.Enabled { defer race.Enable() }` is a no-op.
 				return true, nil
 			case *ssa.UnOp:
 				if ins.Op == token.ARROW {
@@ -238,7 +300,38 @@ func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 			}
 		}
 	}
+
+	// Cooperative preemption: loops in general Go code yield at back-edges.
+	// Pure non-suspending leaf helpers in bounded stdlib packages (atomic CAS
+	// loops, byte/string/UTF-8/JSON scanners, integer formatting, syscall
+	// wrappers) stay Plain so LLVM can inline them without frame overhead;
+	// any function in those packages that actually suspends, uses defer, or
+	// invokes interfaces/closures/Async callees was already marked Async above.
+	if hasReachableCFGBackEdge(fn, reachable) && !isLeafLoopPlainPkg(funcPkgPath(fn)) {
+		return true, nil
+	}
 	return false, callees
+}
+
+func isLeafLoopPlainPkg(pkgPath string) bool {
+	switch pkgPath {
+	case "sync", "internal/sync", "sync/atomic", "internal/synctest",
+		"internal/poll", "syscall", "os",
+		"strconv", "internal/strconv",
+		"unicode", "unicode/utf8", "unicode/latin1",
+		"bytes", "strings", "internal/stringslite", "internal/bytealg",
+		"encoding/binary", "encoding/json", "encoding/base64", "encoding/hex",
+		"bufio", "math", "math/bits", "sort", "slices", "maps", "cmp",
+		"hash", "time", "net/netip", "net/textproto", "net/url",
+		"internal/abi", "internal/cpu",
+		"vendor/golang.org/x/net/http/httpguts":
+		return true
+	}
+	return strings.HasPrefix(pkgPath, "encoding/json/") ||
+		strings.HasPrefix(pkgPath, "internal/syscall/") ||
+		strings.HasPrefix(pkgPath, "internal/runtime/") ||
+		strings.HasPrefix(pkgPath, "hash/") ||
+		strings.HasPrefix(pkgPath, "math/")
 }
 
 func inspectCall(call *ssa.CallCommon) (mustSuspend bool, staticCallee *ssa.Function) {
@@ -259,8 +352,8 @@ func inspectCall(call *ssa.CallCommon) (mustSuspend bool, staticCallee *ssa.Func
 	return true, nil
 }
 
-// hasCFGBackEdge reports whether fn's CFG contains any cycle (loop).
-func hasCFGBackEdge(fn *ssa.Function) bool {
+// hasReachableCFGBackEdge reports whether the reachable CFG of fn contains any cycle.
+func hasReachableCFGBackEdge(fn *ssa.Function, reachable []bool) bool {
 	n := len(fn.Blocks)
 	if n == 0 {
 		return false
@@ -274,7 +367,10 @@ func hasCFGBackEdge(fn *ssa.Function) bool {
 	var dfs func(b *ssa.BasicBlock) bool
 	dfs = func(b *ssa.BasicBlock) bool {
 		state[b.Index] = visiting
-		for _, succ := range b.Succs {
+		for _, succ := range liveSuccs(b) {
+			if !reachable[succ.Index] {
+				continue
+			}
 			switch state[succ.Index] {
 			case visiting:
 				return true
@@ -287,14 +383,7 @@ func hasCFGBackEdge(fn *ssa.Function) bool {
 		state[b.Index] = done
 		return false
 	}
-	for _, b := range fn.Blocks {
-		if state[b.Index] == unvisited {
-			if dfs(b) {
-				return true
-			}
-		}
-	}
-	return false
+	return dfs(fn.Blocks[0])
 }
 
 // IsAlwaysSuspendSymbol reports whether a fully-qualified Go symbol name

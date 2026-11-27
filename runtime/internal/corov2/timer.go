@@ -1,10 +1,15 @@
 package corov2
 
+import "unsafe"
+
 // Timer represents a one-shot or periodic timer scheduled on a Scheduler.
 type Timer struct {
 	deadline int64
 	period   int64
 	fn       func()
+	fnArg    func(arg unsafe.Pointer, seq uintptr)
+	arg      unsafe.Pointer
+	seq      uintptr
 	waitG    *G
 	heapIdx  int
 	active   bool
@@ -140,12 +145,12 @@ func (s *Scheduler) syncNextTimerLocked() {
 }
 
 func (s *Scheduler) addTimer(t *Timer) {
-	s.mu.lock()
+	s.timerMu.lock()
 	prevEarliest, hadPrev := s.timers.nextDeadline()
 	s.timers.push(t)
 	s.syncNextTimerLocked()
 	wake := !hadPrev || t.deadline < prevEarliest
-	s.mu.unlock()
+	s.timerMu.unlock()
 	if wake {
 		s.wakeWorker(true)
 	}
@@ -156,12 +161,12 @@ func (s *Scheduler) StopTimer(t *Timer) bool {
 	if t == nil {
 		return false
 	}
-	s.mu.lock()
+	s.timerMu.lock()
 	removed := s.timers.remove(t)
 	if removed {
 		s.syncNextTimerLocked()
 	}
-	s.mu.unlock()
+	s.timerMu.unlock()
 	return removed
 }
 
@@ -174,14 +179,14 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 		durationNs = 0
 	}
 	deadline := s.hooks.NowNs() + durationNs
-	s.mu.lock()
+	s.timerMu.lock()
 	wasActive := s.timers.remove(t)
 	prevEarliest, hadPrev := s.timers.nextDeadline()
 	t.deadline = deadline
 	s.timers.push(t)
 	s.syncNextTimerLocked()
 	wake := !hadPrev || deadline < prevEarliest
-	s.mu.unlock()
+	s.timerMu.unlock()
 	if wake {
 		s.wakeWorker(true)
 	}
@@ -190,22 +195,52 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 
 // ScheduleInlineTimer inserts or reschedules a caller-owned Timer struct to
 // fire at absolute monotonic timestamp deadlineNs (with optional periodNs and
-// Plain callback fn). Zero heap allocation.
+// Plain callback fn).
 func (s *Scheduler) ScheduleInlineTimer(t *Timer, deadlineNs, periodNs int64, fn func()) bool {
 	if t == nil {
 		return false
 	}
-	s.mu.lock()
+	s.timerMu.lock()
 	wasActive := s.timers.remove(t)
 	prevEarliest, hadPrev := s.timers.nextDeadline()
 	t.deadline = deadlineNs
 	t.period = periodNs
 	t.fn = fn
+	t.fnArg = nil
+	t.arg = nil
+	t.seq = 0
 	t.waitG = nil
 	s.timers.push(t)
 	s.syncNextTimerLocked()
 	wake := !hadPrev || deadlineNs < prevEarliest
-	s.mu.unlock()
+	s.timerMu.unlock()
+	if wake {
+		s.wakeWorker(true)
+	}
+	return wasActive
+}
+
+// ScheduleInlineTimerArg inserts or reschedules a caller-owned Timer struct
+// using a static function pointer plus (arg, seq) payload with zero heap/closure
+// allocation.
+func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64, fn func(unsafe.Pointer, uintptr), arg unsafe.Pointer, seq uintptr) bool {
+	if t == nil {
+		return false
+	}
+	s.timerMu.lock()
+	wasActive := s.timers.remove(t)
+	prevEarliest, hadPrev := s.timers.nextDeadline()
+	t.deadline = deadlineNs
+	t.period = periodNs
+	t.fn = nil
+	t.fnArg = fn
+	t.arg = arg
+	t.seq = seq
+	t.waitG = nil
+	s.timers.push(t)
+	s.syncNextTimerLocked()
+	wake := !hadPrev || deadlineNs < prevEarliest
+	s.timerMu.unlock()
 	if wake {
 		s.wakeWorker(true)
 	}
@@ -221,10 +256,11 @@ func (s *Scheduler) fireDueTimers(p *P) int {
 	if now < next {
 		return 0
 	}
-	var firedInline [16]*Timer
-	fired := firedInline[:0]
+	var firedBuf [16]*Timer
+	firedN := 0
+	var firedOverflow []*Timer
 
-	s.mu.lock()
+	s.timerMu.lock()
 	for len(s.timers.items) > 0 && s.timers.items[0].deadline <= now {
 		t := s.timers.pop()
 		if t.period > 0 {
@@ -235,18 +271,36 @@ func (s *Scheduler) fireDueTimers(p *P) int {
 			t.deadline = nextDue
 			s.timers.push(t)
 		}
-		fired = append(fired, t)
+		if firedN < len(firedBuf) {
+			firedBuf[firedN] = t
+			firedN++
+		} else {
+			firedOverflow = append(firedOverflow, t)
+		}
 	}
 	s.syncNextTimerLocked()
-	s.mu.unlock()
+	s.timerMu.unlock()
 
-	for _, t := range fired {
+	for i := 0; i < firedN; i++ {
+		t := firedBuf[i]
 		if t.waitG != nil {
 			s.Ready(t.waitG, nil)
 		}
-		if t.fn != nil {
+		if t.fnArg != nil {
+			t.fnArg(t.arg, t.seq)
+		} else if t.fn != nil {
 			t.fn()
 		}
 	}
-	return len(fired)
+	for _, t := range firedOverflow {
+		if t.waitG != nil {
+			s.Ready(t.waitG, nil)
+		}
+		if t.fnArg != nil {
+			t.fnArg(t.arg, t.seq)
+		} else if t.fn != nil {
+			t.fn()
+		}
+	}
+	return firedN + len(firedOverflow)
 }

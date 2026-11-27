@@ -284,10 +284,13 @@ func (p *context) beginCoroV2Func(b llssa.Builder, fn llssa.Function, f *ssa.Fun
 }
 
 func funcHasDefer(f *ssa.Function) bool {
+	live := corov2.LiveBlocks(f)
 	for _, blk := range f.Blocks {
+		if !live[blk.Index] {
+			continue
+		}
 		for _, ins := range blk.Instrs {
-			switch ins.(type) {
-			case *ssa.Defer, *ssa.RunDefers:
+			if _, ok := ins.(*ssa.Defer); ok {
 				return true
 			}
 		}
@@ -555,8 +558,14 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 		line:        line,
 	})
 
-	// Allocate node from BDWGC-scanned memory and push onto st.deferHead.
-	nodeAlloc := b.AllocU(nodeTy)
+	// Allocate defer node inside the coroutine frame (zero GC_malloc!) when
+	// this defer is not inside a loop; only loop-executed defers need heap nodes.
+	var nodePtr llvm.Value
+	if !coroV2BlockInLoop(v.Block()) {
+		nodePtr = st.coro.EntryAlloca(nodeTy.LLVMType(), "corov2.defer.node")
+	} else {
+		nodePtr = b.AllocU(nodeTy).LLVMValue()
+	}
 	ib := b.LLVMBuilder()
 	ptrTy := p.prog.VoidPtr().LLVMType()
 	oldHead := ib.CreateLoad(ptrTy, st.deferHead, "defer.old_head")
@@ -572,8 +581,29 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 	for i, a := range args {
 		nodeVal = ib.CreateInsertValue(nodeVal, a.LLVMValue(), off+i, "")
 	}
-	ib.CreateStore(nodeVal, nodeAlloc.LLVMValue())
-	ib.CreateStore(nodeAlloc.LLVMValue(), st.deferHead)
+	ib.CreateStore(nodeVal, nodePtr)
+	ib.CreateStore(nodePtr, st.deferHead)
+}
+
+func coroV2BlockInLoop(start *ssa.BasicBlock) bool {
+	if start == nil {
+		return true
+	}
+	visited := make(map[*ssa.BasicBlock]bool)
+	stack := append([]*ssa.BasicBlock(nil), start.Succs...)
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == start {
+			return true
+		}
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		stack = append(stack, cur.Succs...)
+	}
+	return false
 }
 
 func (p *context) coroV2RunDefers(b llssa.Builder, v *ssa.RunDefers) {
@@ -753,68 +783,74 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 		parentG = p.coroV2.coro.G()
 	}
 
-	// Zero-overhead fast paths for 0-argument static functions and 0-argument
-	// MakeClosure (`go func() { ... }()`): avoid allocating a wrapper record
-	// (pass the closure env pointer directly as argPtr) and skip coroutine
-	// lowering altogether when the target function is Plain.
+	// Zero-overhead fast paths for 0-argument static functions, 0-argument
+	// MakeClosure (`go func() { ... }()`, `go wg.Done()`), and 1-pointer-arg
+	// static functions (`go handle(conn)`): emit non-coroutine direct/tail
+	// trampolines (zero trampoline frame!) and avoid heap startup/closure
+	// allocations whenever possible.
 	if call.Method == nil && len(call.Args) == 0 {
 		switch cv := call.Value.(type) {
 		case *ssa.Function:
 			if p.funcKind(cv) == fnNormal {
 				targetFn, _, ftype := p.compileFunction(cv)
-				if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() && !p.coroV2FuncIsAsync(cv) {
-					trampFn := p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, false)
+				if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() {
+					var trampFn llssa.Function
+					if p.coroV2FuncIsAsync(cv) {
+						trampFn = p.pkg.EmitCoroV2AsyncGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, false)
+					} else {
+						trampFn = p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, false)
+					}
 					b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), llvm.Value{})
 					return
 				}
 			}
 		case *ssa.MakeClosure:
 			if goFn, ok := cv.Fn.(*ssa.Function); ok && p.funcKind(goFn) == fnNormal {
+				// Fast path for `go recv.Method()` ($bound wrapper with 1 pointer binding):
+				// call the underlying method directly with recv in argPtr — zero MakeClosure AllocU!
+				if methodFn := unwrapBoundNoArgPtrMethod(goFn, cv); methodFn != nil && p.funcKind(methodFn) == fnNormal {
+					targetFn, _, ftype := p.compileFunction(methodFn)
+					if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() {
+						recvExpr := p.compileValue(b, cv.Bindings[0])
+						var trampFn llssa.Function
+						if p.coroV2FuncIsAsync(methodFn) {
+							trampFn = p.pkg.EmitCoroV2AsyncGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+						} else {
+							trampFn = p.pkg.EmitCoroV2PlainGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+						}
+						b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), recvExpr.LLVMValue())
+						return
+					}
+				}
 				targetFn, _, ftype := p.compileFunction(goFn)
 				if ftype == goFunc && targetFn != nil {
 					closExpr := p.compileValue(b, cv)
 					ctxPtr := b.LLVMBuilder().CreateExtractValue(closExpr.LLVMValue(), 1, "go.ctx")
-					if !p.coroV2FuncIsAsync(goFn) {
-						trampFn := p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, targetFn.NeedsEnv())
-						b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), ctxPtr)
-						return
+					var trampFn llssa.Function
+					if p.coroV2FuncIsAsync(goFn) {
+						trampFn = p.pkg.EmitCoroV2AsyncGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, targetFn.NeedsEnv())
+					} else {
+						trampFn = p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, targetFn.NeedsEnv())
 					}
-					// Async 0-arg closure: pass ctxPtr directly in argPtr, skipping recTy AllocU.
-					trampSig := types.NewSignatureType(nil, nil, nil,
-						types.NewTuple(types.NewParam(token.NoPos, nil, "$arg", types.Typ[types.UnsafePointer])),
-						nil, false)
-					trampName := p.nextCoroV2GoTrampolineName()
-					trampFn := p.pkg.NewCoroV2Func(trampName, trampSig, nil, false)
-					trampFn.MakeBlocks(1)
-					tb := trampFn.NewBuilder()
-					tb.SetBlock(trampFn.Block(0))
-					desc := p.pkg.EmitCoroV2FrameDesc(trampName, p.funcInfoPosition(p.goFn).Filename)
-					tc := tb.BeginCoroV2(trampFn, trampFn.CoroV2GParam(), trampFn.CoroV2ResParam(), desc, true)
-					ctx := p.prog.LLVMContext()
-					tLpad := ctx.AddBasicBlock(trampFn.LLVMValue(), "corov2.go.lpad")
-					tUnw := ctx.AddBasicBlock(trampFn.LLVMValue(), "corov2.go.unwind")
-					trampFn.SetCoroV2Lpad(tLpad)
-					var envVal llvm.Value
-					if targetFn.NeedsEnv() {
-						envVal = trampFn.Param(0).LLVMValue()
-					}
-					origSig := p.patchType(goFn.Signature).(*types.Signature)
-					tc.EmitCallAsync(targetFn.LLVMValue(), targetFn.LLVMType(), envVal, origSig, nil, line, tUnw)
-					tc.EmitReturn(llvm.Value{})
-					tib := tb.LLVMBuilder()
-					tib.SetInsertPointAtEnd(tLpad)
-					lpTy := ctx.StructType([]llvm.Type{p.prog.VoidPtr().LLVMType(), p.prog.Int32().LLVMType()}, false)
-					lp := tib.CreateLandingPad(lpTy, 0, "lp")
-					lp.SetCleanup(true)
-					tib.CreateBr(tUnw)
-					tib.SetInsertPointAtEnd(tUnw)
-					tc.EmitPushTrace(line)
-					tc.EmitReturn(llvm.Value{})
-					tc.Finish()
-					tb.EndBuild()
 					b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), ctxPtr)
 					return
 				}
+			}
+		}
+	}
+	if call.Method == nil && len(call.Args) == 1 {
+		if cv, ok := call.Value.(*ssa.Function); ok && p.funcKind(cv) == fnNormal && isSinglePtrType(call.Args[0].Type()) {
+			targetFn, _, ftype := p.compileFunction(cv)
+			if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() {
+				argExpr := p.compileValue(b, call.Args[0])
+				var trampFn llssa.Function
+				if p.coroV2FuncIsAsync(cv) {
+					trampFn = p.pkg.EmitCoroV2AsyncGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+				} else {
+					trampFn = p.pkg.EmitCoroV2PlainGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+				}
+				b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), argExpr.LLVMValue())
+				return
 			}
 		}
 	}
@@ -964,6 +1000,70 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 func (p *context) nextCoroV2GoTrampolineName() string {
 	p.coroV2GoSeq++
 	return fmt.Sprintf("%s._llgo_coro_go$%d$async", p.pkg.Path(), p.coroV2GoSeq)
+}
+
+func isSinglePtrType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Pointer:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	}
+	return false
+}
+
+// unwrapBoundNoArgPtrMethod recognizes Go SSA's synthetic 0-argument bound
+// method wrapper (e.g. `go wg.Done()` -> `(*sync.WaitGroup).Done$bound`)
+// whose single free variable is a pointer receiver passed directly to the
+// underlying method, allowing coroV2Go to skip MakeClosure heap allocation.
+func unwrapBoundNoArgPtrMethod(boundFn *ssa.Function, mc *ssa.MakeClosure) *ssa.Function {
+	if boundFn == nil || mc == nil || len(mc.Bindings) != 1 || len(boundFn.FreeVars) != 1 || len(boundFn.Params) != 0 {
+		return nil
+	}
+	if !strings.HasSuffix(boundFn.Name(), "$bound") || len(boundFn.Blocks) != 1 {
+		return nil
+	}
+	if !isSinglePtrType(mc.Bindings[0].Type()) {
+		return nil
+	}
+	blk := boundFn.Blocks[0]
+	var loaded ssa.Value
+	var target *ssa.Function
+	for _, ins := range blk.Instrs {
+		switch iv := ins.(type) {
+		case *ssa.DebugRef:
+			continue
+		case *ssa.UnOp:
+			if iv.Op == token.MUL && iv.X == boundFn.FreeVars[0] && loaded == nil {
+				loaded = iv
+				continue
+			}
+			return nil
+		case *ssa.Call:
+			if target != nil || iv.Call.IsInvoke() || len(iv.Call.Args) != 1 {
+				return nil
+			}
+			callee := iv.Call.StaticCallee()
+			if callee == nil || loaded == nil || iv.Call.Args[0] != loaded {
+				return nil
+			}
+			if !isSinglePtrType(callee.Params[0].Type()) {
+				return nil
+			}
+			target = callee
+		case *ssa.Return:
+			if target == nil {
+				return nil
+			}
+			return target
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // coroV2MaybePreemptBackEdge inserts a 1-load cooperative preemption check

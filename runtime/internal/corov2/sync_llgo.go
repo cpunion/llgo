@@ -80,6 +80,13 @@ func memZero(ptr unsafe.Pointer, n uintptr) {
 	if ptr == nil || n == 0 {
 		return
 	}
+	if n <= 128 && n&7 == 0 && uintptr(ptr)&7 == 0 {
+		p := ptr
+		for off := uintptr(0); off < n; off += 8 {
+			*(*uint64)(unsafe.Add(p, off)) = 0
+		}
+		return
+	}
 	c.Memset(ptr, 0, n)
 }
 

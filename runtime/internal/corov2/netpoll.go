@@ -334,6 +334,20 @@ func (np *Netpoller) WaitCanceled(pd *PollDesc, mode int, g *G) bool {
 	return true
 }
 
+func netpollReadDeadlineCB(arg unsafe.Pointer, seq uintptr) {
+	pd := (*PollDesc)(arg)
+	if pd != nil && pd.np != nil {
+		pd.np.deadlineFired(pd, seq, true)
+	}
+}
+
+func netpollWriteDeadlineCB(arg unsafe.Pointer, seq uintptr) {
+	pd := (*PollDesc)(arg)
+	if pd != nil && pd.np != nil {
+		pd.np.deadlineFired(pd, seq, false)
+	}
+}
+
 // SetDeadline sets or clears relative read/write deadlines (in ns) on pd.
 // d == 0 clears the deadline; d < 0 marks immediately expired; d > 0 schedules
 // an inline timer firing after d ns.
@@ -362,10 +376,7 @@ func (np *Netpoller) SetDeadline(pd *PollDesc, d int64, mode int) {
 		seq := pd.rseq
 		atomicStoreI64(&pd.rd, abs)
 		if abs > 0 {
-			p := pd
-			np.sched.ScheduleInlineTimer(&pd.rt, abs, 0, func() {
-				np.deadlineFired(p, seq, true)
-			})
+			np.sched.ScheduleInlineTimerArg(&pd.rt, abs, 0, netpollReadDeadlineCB, unsafe.Pointer(pd), seq)
 		} else {
 			np.sched.StopTimer(&pd.rt)
 			if abs < 0 {
@@ -378,10 +389,7 @@ func (np *Netpoller) SetDeadline(pd *PollDesc, d int64, mode int) {
 		seq := pd.wseq
 		atomicStoreI64(&pd.wd, abs)
 		if abs > 0 {
-			p := pd
-			np.sched.ScheduleInlineTimer(&pd.wt, abs, 0, func() {
-				np.deadlineFired(p, seq, false)
-			})
+			np.sched.ScheduleInlineTimerArg(&pd.wt, abs, 0, netpollWriteDeadlineCB, unsafe.Pointer(pd), seq)
 		} else {
 			np.sched.StopTimer(&pd.wt)
 			if abs < 0 {

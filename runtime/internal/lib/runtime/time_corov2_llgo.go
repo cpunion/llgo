@@ -17,25 +17,11 @@ type coroTimerEntry struct {
 	r        *runtimeTimer
 	callback runtimeTimerCallback
 	handle   internalruntime.CoroV2TimerHandle
-	active   bool
+	active   uint32
+	gen      uintptr
 }
 
-var (
-	coroTimerMapLock uint32
-	coroTimerMap     map[*runtimeTimer]*coroTimerEntry
-	coroTimerStarted uint32
-)
-
-//llgo:nosuspend
-func lockCoroTimerMap() {
-	for !latomic.CompareAndSwapUint32(&coroTimerMapLock, 0, 1) {
-	}
-}
-
-//llgo:nosuspend
-func unlockCoroTimerMap() {
-	latomic.StoreUint32(&coroTimerMapLock, 0)
-}
+var coroTimerStarted uint32
 
 func ensureCoroTimerDispatcher() {
 	if latomic.LoadUint32(&coroTimerStarted) != 0 {
@@ -54,37 +40,35 @@ func coroV2TimerDispatchLoop() {
 			continue
 		}
 		entry := (*coroTimerEntry)(h.Payload)
-		if entry == nil {
+		if entry == nil || latomic.LoadUint32(&entry.active) == 0 {
 			continue
 		}
-		lockCoroTimerMap()
-		if !entry.active {
-			unlockCoroTimerMap()
+		if latomic.LoadUintptr(&entry.gen) != h.FiredGen {
 			continue
 		}
 		cb := entry.callback
 		if entry.r.period <= 0 {
-			entry.active = false
-			delete(coroTimerMap, entry.r)
+			latomic.StoreUint32(&entry.active, 0)
 		}
-		unlockCoroTimerMap()
 		cb.run(h.Delay)
 	}
 }
 
+func getOrAllocCoroTimerEntry(r *runtimeTimer) *coroTimerEntry {
+	if r.coroEntry != nil {
+		return (*coroTimerEntry)(r.coroEntry)
+	}
+	entry := &coroTimerEntry{r: r}
+	entry.handle.Payload = unsafe.Pointer(entry)
+	r.coroEntry = unsafe.Pointer(entry)
+	return entry
+}
+
 func computeCoroTimerDeadline(when int64) int64 {
-	nowRT := runtimeNano()
-	delta := when - nowRT
-	if delta < 0 {
-		delta = 0
+	if when <= 0 {
+		return 1
 	}
-	// CoroV2NowNs shares the same monotonic clock as runtimeNano(); adding
-	// delta avoids any boot-offset discrepancy.
-	deadline := internalruntime.CoroV2NowNs() + delta
-	if deadline < 0 {
-		deadline = maxTimerWhen
-	}
-	return deadline
+	return when
 }
 
 func startRuntimeTimer(r *runtimeTimer) {
@@ -93,46 +77,23 @@ func startRuntimeTimer(r *runtimeTimer) {
 	}
 	ensureCoroTimerDispatcher()
 	deadline := computeCoroTimerDeadline(r.when)
-
-	lockCoroTimerMap()
-	if coroTimerMap == nil {
-		coroTimerMap = make(map[*runtimeTimer]*coroTimerEntry)
-	}
-	entry := coroTimerMap[r]
-	if entry == nil {
-		entry = &coroTimerEntry{r: r}
-		entry.handle.Payload = unsafe.Pointer(entry)
-		coroTimerMap[r] = entry
-	}
+	entry := getOrAllocCoroTimerEntry(r)
+	gen := latomic.AddUintptr(&entry.gen, 1)
 	entry.callback = snapshotRuntimeTimer(r)
-	entry.active = true
-	h := &entry.handle
-	period := r.period
-	unlockCoroTimerMap()
-
-	internalruntime.CoroV2TimerSchedule(h, deadline, period)
+	latomic.StoreUint32(&entry.active, 1)
+	internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, r.period, gen)
 }
 
 func stopRuntimeTimer(r *runtimeTimer) bool {
-	if r == nil {
+	if r == nil || r.coroEntry == nil {
 		return false
 	}
-	lockCoroTimerMap()
-	if coroTimerMap == nil {
-		unlockCoroTimerMap()
+	entry := (*coroTimerEntry)(r.coroEntry)
+	latomic.AddUintptr(&entry.gen, 1)
+	if !latomic.CompareAndSwapUint32(&entry.active, 1, 0) {
 		return false
 	}
-	entry := coroTimerMap[r]
-	if entry == nil || !entry.active {
-		unlockCoroTimerMap()
-		return false
-	}
-	entry.active = false
-	delete(coroTimerMap, r)
-	h := &entry.handle
-	unlockCoroTimerMap()
-
-	return internalruntime.CoroV2TimerStop(h)
+	return internalruntime.CoroV2TimerStop(&entry.handle)
 }
 
 func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool {
@@ -141,31 +102,17 @@ func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool 
 	}
 	ensureCoroTimerDispatcher()
 	deadline := computeCoroTimerDeadline(when)
-
-	lockCoroTimerMap()
-	if coroTimerMap == nil {
-		coroTimerMap = make(map[*runtimeTimer]*coroTimerEntry)
-	}
-	entry := coroTimerMap[r]
-	wasActive := entry != nil && entry.active
-	if entry == nil {
-		entry = &coroTimerEntry{r: r}
-		entry.handle.Payload = unsafe.Pointer(entry)
-		coroTimerMap[r] = entry
-	}
+	entry := getOrAllocCoroTimerEntry(r)
+	wasActive := latomic.LoadUint32(&entry.active) != 0
 	if update != nil {
-		unlockCoroTimerMap()
 		update()
-		lockCoroTimerMap()
 	}
 	r.when = when
 	r.period = period
+	gen := latomic.AddUintptr(&entry.gen, 1)
 	entry.callback = snapshotRuntimeTimer(r)
-	entry.active = true
-	h := &entry.handle
-	unlockCoroTimerMap()
-
-	schedWasActive := internalruntime.CoroV2TimerSchedule(h, deadline, period)
+	latomic.StoreUint32(&entry.active, 1)
+	schedWasActive := internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, period, gen)
 	return wasActive && schedWasActive
 }
 

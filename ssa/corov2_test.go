@@ -159,6 +159,8 @@ typedef struct G {
     uint8_t goexiting;
     uint8_t completed;
     uint8_t status;
+    void *slab_cur;
+    void *slab_end;
     Frame *top;
     Frame *susp_head;
     Frame *susp_tail;
@@ -178,7 +180,8 @@ void *__llgo_coro_alloc(G *g, size_t sz, size_t al) {
     return p;
 }
 
-void __llgo_coro_free(G *g, void *p) {
+void __llgo_coro_free(G *g, void *p, size_t sz) {
+    (void)sz;
     g->frees++;
     free(p);
 }

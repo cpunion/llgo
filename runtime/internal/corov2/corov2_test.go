@@ -56,6 +56,59 @@ func newTestScheduler(t *testing.T, maxProcs int) *Scheduler {
 	})
 }
 
+func TestStructLayoutsAndGInlineArena(t *testing.T) {
+	word := unsafe.Sizeof(uintptr(0))
+	if sz := unsafe.Sizeof(G{}); sz > 384 {
+		t.Fatalf("sizeof(G) = %d, want <= 384", sz)
+	}
+	if sz := unsafe.Sizeof(Waiter{}); sz > 8*word {
+		t.Fatalf("sizeof(Waiter) = %d, want <= %d", sz, 8*word)
+	}
+	if sz := unsafe.Sizeof(SelectState{}); sz > 4*word {
+		t.Fatalf("sizeof(SelectState) = %d, want <= %d", sz, 4*word)
+	}
+	if sz := unsafe.Sizeof(Timer{}); sz > 12*word {
+		t.Fatalf("sizeof(Timer) = %d, want <= %d", sz, 12*word)
+	}
+	var g G
+	g.InitInlineArena()
+	if off := unsafe.Offsetof(g.Preempt); off != 0 {
+		t.Fatalf("G.Preempt offset = %d, want 0", off)
+	}
+	if off := unsafe.Offsetof(g.SlabCur); off != 8 {
+		t.Fatalf("G.SlabCur offset = %d, want 8", off)
+	}
+	if off := unsafe.Offsetof(g.SlabEnd); off != 8+word {
+		t.Fatalf("G.SlabEnd offset = %d, want %d", off, 8+word)
+	}
+	// Exercise inline allocation -> overflow -> spare reuse -> unwind back to inline.
+	p1 := g.AllocFrameSlow(160, 16, nil)
+	if g.ovfCur != nil {
+		t.Fatalf("expected 160B frame to fit inline")
+	}
+	p2 := g.AllocFrameSlow(256, 16, nil)
+	if g.ovfCur == nil {
+		t.Fatalf("expected 256B child frame to allocate overflow slab")
+	}
+	g.FreeFrameSlow(p2, 256, nil)
+	// Freeing parent p1 crosses boundary and caches empty overflow slab in ovfSpare.
+	g.FreeFrameSlow(p1, 160, nil)
+	if g.ovfCur != nil || g.ovfSpare == nil {
+		t.Fatalf("expected unwind back to inline with cached spare slab: ovfCur=%v ovfSpare=%v", g.ovfCur, g.ovfSpare)
+	}
+	// Next overflow reuses spare without allocating.
+	spareBase := g.ovfSpare.base
+	p3 := g.AllocFrameSlow(256, 16, nil)
+	if g.ovfCur == nil || g.ovfCur.base != spareBase {
+		t.Fatalf("expected overflow allocation to reuse cached spare slab")
+	}
+	g.FreeFrameSlow(p3, 256, nil)
+	g.ResetArena(true, nil)
+	if g.ovfCur != nil || g.ovfSpare != nil {
+		t.Fatalf("ResetArena left overflow slabs attached")
+	}
+}
+
 func TestArenaLIFOAndGrowthAndZeroing(t *testing.T) {
 	var a Arena
 	ptrs := make([]unsafe.Pointer, 0, 128)

@@ -62,12 +62,23 @@ type P struct {
 	goidCache    uint64
 	goidCacheEnd uint64
 	liveDelta    int64 // atomic: per-P spawn/exit delta (avoids cross-core liveGs ping-pong)
-	_pad         [64]byte // avoid false sharing between adjacent Ps
+
+	// Blocking-syscall retake state (zero-cost fast path via inSyscall/syscallTick).
+	inSyscall   uint32 // atomic: 0=normal, 1=inSyscall, 2=retaken by sysmon
+	syscallTick uint32 // atomic: bumped on every EnterSyscall
+	wantReturn  uint32 // atomic: 1 when syscall M returned and requests P back
+	syscallG    *G     // saved curG while P is lent to a compensation M
+	retakeMu    osMutex
+	retakeCond  osCond
+
+	_pad [64]byte // avoid false sharing between adjacent Ps
 }
 
 func (p *P) init(id int32) {
 	p.id = id
 	p.rng = uint32(id)*0x9e3779b9 + 0x243f6a88
+	p.retakeMu.init()
+	p.retakeCond.init(&p.retakeMu)
 }
 
 func (p *P) nextRand() uint32 {
@@ -118,14 +129,17 @@ func (p *P) allocG(s *Scheduler) *G {
 			return g
 		}
 	}
-	return &G{Sched: s}
+	g := &G{Sched: s}
+	g.InitInlineArena()
+	return g
 }
 
 func (p *P) freeGToPool(s *Scheduler, g *G) {
-	g.Arena.ResetKeepBase(s.hooks.FreeSlab)
+	g.ResetArena(true, s.hooks.FreeSlab)
 	g.Panicking = 0
 	g.Goexiting = 0
 	g.Completed = 0
+	g.inSyscall = 0
 	g.yielded = false
 	g.panicState = nil
 	g.SuspendHead = nil
@@ -166,7 +180,7 @@ func (p *P) freeGToPool(s *Scheduler, g *G) {
 				for cur := batchHead; cur != nil; {
 					nxt := cur.next
 					cur.next = nil
-					cur.Arena.Reset(s.hooks.FreeSlab)
+					cur.ResetArena(false, s.hooks.FreeSlab)
 					cur = nxt
 				}
 			}
@@ -319,11 +333,18 @@ type Scheduler struct {
 	gFreeCount int
 	gFreeN     int64 // atomic mirror of gFreeCount
 
+	timerMu     spinLock
 	timers      timerHeap
 	nextTimerNs int64 // atomic: 0 when empty, else earliest deadline (>0)
 
+	compMu    osMutex
+	compCond  osCond
+	compQueue []*P
+	compIdle  int
+
 	goidGen     uint64 // atomic
 	liveGs      int64  // atomic
+	multiG      uint32 // atomic: 0 while only main goroutine exists, 1 after first Spawn
 	spinningMs  int64  // atomic: workers actively spinning in work-steal loop
 	idleMs      int64  // atomic: workers parked on cond/netpoll
 	netpollBusy uint32 // atomic: 1 while an idle M is inside Hooks.Netpoll
@@ -351,6 +372,8 @@ func NewScheduler(maxProcs int, hooks Hooks) *Scheduler {
 	}
 	s.mu.init()
 	s.cond.init(&s.mu)
+	s.compMu.init()
+	s.compCond.init(&s.compMu)
 	for i := range s.ps {
 		s.ps[i].init(int32(i))
 	}
@@ -378,17 +401,40 @@ func (s *Scheduler) NowNs() int64 {
 
 // AllocFrame allocates a coroutine frame from g's LIFO arena.
 func (s *Scheduler) AllocFrame(g *G, size, align uintptr) unsafe.Pointer {
-	return g.Arena.Alloc(size, align, s.hooks.AllocSlab)
+	if align < 16 {
+		align = 16
+	}
+	total := (size + align + 15) &^ 15
+	var raw unsafe.Pointer
+	if align <= 16 && g.SlabCur != nil && uintptr(g.SlabCur)+total <= g.SlabEnd {
+		raw = g.SlabCur
+		g.SlabCur = unsafe.Add(raw, total)
+	} else {
+		raw = g.AllocFrameSlow(total, align, s.hooks.AllocSlab)
+	}
+	ptr := unsafe.Add(raw, align)
+	*(*uintptr)(unsafe.Add(ptr, -8)) = total
+	*(*uintptr)(unsafe.Add(ptr, -16)) = align
+	return ptr
 }
 
 // FreeFrame releases a coroutine frame back to g's LIFO arena.
 func (s *Scheduler) FreeFrame(g *G, ptr unsafe.Pointer) {
-	g.Arena.Free(ptr, s.hooks.FreeSlab)
+	if ptr == nil {
+		return
+	}
+	total := *(*uintptr)(unsafe.Add(ptr, -8))
+	align := *(*uintptr)(unsafe.Add(ptr, -16))
+	raw := unsafe.Add(ptr, -int(align))
+	g.FreeFrameSlow(raw, total, s.hooks.FreeSlab)
 }
 
 // Spawn creates and schedules a new goroutine whose root activation runs fn.
 // parent may be nil when spawned from outside a goroutine.
 func (s *Scheduler) Spawn(parent *G, fn func(*G) unsafe.Pointer) *G {
+	if atomicLoadU32(&s.multiG) == 0 {
+		atomicStoreU32(&s.multiG, 1)
+	}
 	var curP *P
 	var parentID uint64
 	if parent != nil {
@@ -402,6 +448,7 @@ func (s *Scheduler) Spawn(parent *G, fn func(*G) unsafe.Pointer) *G {
 		atomicAddI64(&curP.liveDelta, 1)
 	} else {
 		g = &G{Sched: s}
+		g.InitInlineArena()
 		g.ID = atomicAddU64(&s.goidGen, 1)
 		atomicAddI64(&s.liveGs, 1)
 	}
@@ -411,13 +458,16 @@ func (s *Scheduler) Spawn(parent *G, fn func(*G) unsafe.Pointer) *G {
 	g.StartEntry = nil
 	g.StartArg = nil
 	g.IsMain = false
-	s.enqueue(g, curP, true, true)
+	s.enqueue(g, curP, true, false)
 	return g
 }
 
 // SpawnEntry creates and schedules a new goroutine invoking Hooks.StartEntry
 // with (entry, arg), avoiding any Go closure allocation per goroutine spawn.
 func (s *Scheduler) SpawnEntry(parent *G, entry, arg unsafe.Pointer) *G {
+	if atomicLoadU32(&s.multiG) == 0 {
+		atomicStoreU32(&s.multiG, 1)
+	}
 	var curP *P
 	var parentID uint64
 	if parent != nil {
@@ -431,6 +481,7 @@ func (s *Scheduler) SpawnEntry(parent *G, entry, arg unsafe.Pointer) *G {
 		atomicAddI64(&curP.liveDelta, 1)
 	} else {
 		g = &G{Sched: s}
+		g.InitInlineArena()
 		g.ID = atomicAddU64(&s.goidGen, 1)
 		atomicAddI64(&s.liveGs, 1)
 	}
@@ -440,7 +491,7 @@ func (s *Scheduler) SpawnEntry(parent *G, entry, arg unsafe.Pointer) *G {
 	g.StartEntry = entry
 	g.StartArg = arg
 	g.IsMain = false
-	s.enqueue(g, curP, true, true)
+	s.enqueue(g, curP, true, false)
 	return g
 }
 
@@ -688,6 +739,7 @@ func (s *Scheduler) RunMain(mainFn func(*G) unsafe.Pointer) {
 		StartFn: mainFn,
 		IsMain:  true,
 	}
+	g.InitInlineArena()
 	atomicAddI64(&s.liveGs, 1)
 	s.enqueue(g, nil, true, true)
 	s.runWorkers()
@@ -700,12 +752,167 @@ func (s *Scheduler) RunUntilIdle() {
 	s.runWorkers()
 }
 
+// EnterSyscall marks the current goroutine's P as executing a potentially
+// blocking OS syscall. Fast path is a single tick increment and atomic store
+// with zero locks or syscalls.
+func (s *Scheduler) EnterSyscall(g *G) {
+	if g == nil || g.curP == nil || g.inSyscall != 0 {
+		return
+	}
+	if atomicLoadU32(&s.multiG) == 0 {
+		return
+	}
+	p := g.curP
+	if atomicLoadU32(&p.inSyscall) != 0 {
+		// P is already borrowed by a compensation M; do not claim ownership.
+		return
+	}
+	g.inSyscall = 1
+	atomicStoreU32(&p.syscallTick, p.syscallTick+1)
+	atomicStoreU32(&p.inSyscall, 1)
+}
+
+// ExitSyscall clears the P's syscall state. If sysmon retoke P for a
+// compensation M while the syscall was blocked, ExitSyscall requests P back
+// and waits for handoff before returning to Go code.
+func (s *Scheduler) ExitSyscall(g *G) {
+	if g == nil || g.inSyscall == 0 {
+		return
+	}
+	g.inSyscall = 0
+	p := g.curP
+	if p == nil {
+		return
+	}
+	if atomicCasU32(&p.inSyscall, 1, 0) {
+		return
+	}
+	if atomicLoadU32(&p.inSyscall) == 0 {
+		return
+	}
+	p.retakeMu.lock()
+	atomicStoreU32(&p.wantReturn, 1)
+	s.wakeAllWorkers()
+	for atomicLoadU32(&p.inSyscall) != 0 {
+		p.retakeCond.wait(&p.retakeMu)
+	}
+	p.retakeMu.unlock()
+}
+
+func (s *Scheduler) wakeAllWorkers() {
+	s.mu.lock()
+	s.cond.broadcast()
+	s.mu.unlock()
+	s.wakeNetpollIfBusy()
+}
+
+func (s *Scheduler) hasRetakeReason(p *P) bool {
+	if atomicLoadU32(&p.hasRunnext) != 0 || atomicLoadU32(&p.ringCount) != 0 {
+		return true
+	}
+	if atomicLoadI64(&s.globalCount) > 0 || atomicLoadI64(&s.nextTimerNs) != 0 {
+		return true
+	}
+	if s.hooks.NetpollHasWaiters != nil && s.hooks.NetpollHasWaiters() {
+		return true
+	}
+	return s.hasAnyRingWork() || s.hasAnyRunnext()
+}
+
+// RetakeSyscalls inspects all Ps for blocking syscalls that have remained
+// inside the same EnterSyscall across multiple sysmon ticks and hands them off
+// to pooled compensation Ms. Returns true if any P is currently in a syscall so
+// sysmon can keep a short polling interval.
+func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
+	anyInSyscall := false
+	for i := range s.ps {
+		p := &s.ps[i]
+		if atomicLoadU32(&p.inSyscall) != 1 {
+			if i < len(sameCount) {
+				sameCount[i] = 0
+			}
+			continue
+		}
+		anyInSyscall = true
+		tick := atomicLoadU32(&p.syscallTick)
+		if i < len(lastTicks) && tick != lastTicks[i] {
+			lastTicks[i] = tick
+			if i < len(sameCount) {
+				sameCount[i] = 1
+			}
+			continue
+		}
+		if i < len(sameCount) {
+			sameCount[i]++
+			if sameCount[i] < 3 {
+				continue
+			}
+		}
+		if !s.hasRetakeReason(p) {
+			continue
+		}
+		if atomicCasU32(&p.inSyscall, 1, 2) {
+			if i < len(sameCount) {
+				sameCount[i] = 0
+			}
+			p.syscallG = (*G)(atomicLoadPtr(&p.curG))
+			atomicStorePtr(&p.curG, nil)
+			s.dispatchCompP(p)
+		}
+	}
+	return anyInSyscall
+}
+
+func (s *Scheduler) dispatchCompP(p *P) {
+	s.compMu.lock()
+	s.compQueue = append(s.compQueue, p)
+	if s.compIdle > 0 {
+		s.compCond.signal()
+		s.compMu.unlock()
+		return
+	}
+	s.compMu.unlock()
+	s.hooks.StartThread(s.compWorkerLoop)
+}
+
+func (s *Scheduler) compWorkerLoop() {
+	for {
+		s.compMu.lock()
+		for len(s.compQueue) == 0 && !s.isDone() {
+			s.compIdle++
+			s.compCond.wait(&s.compMu)
+			s.compIdle--
+		}
+		if len(s.compQueue) == 0 {
+			s.compMu.unlock()
+			return
+		}
+		p := s.compQueue[0]
+		s.compQueue[0] = nil
+		s.compQueue = s.compQueue[1:]
+		s.compMu.unlock()
+
+		s.workerLoop(p, true)
+
+		p.retakeMu.lock()
+		atomicStorePtr(&p.curG, unsafe.Pointer(p.syscallG))
+		p.syscallG = nil
+		atomicStoreU32(&p.wantReturn, 0)
+		atomicStoreU32(&p.inSyscall, 0)
+		p.retakeCond.broadcast()
+		p.retakeMu.unlock()
+	}
+}
+
 // Stop signals all worker loops to terminate cleanly.
 func (s *Scheduler) Stop() {
 	atomicStoreU32(&s.stopped, 1)
 	s.mu.lock()
 	s.cond.broadcast()
 	s.mu.unlock()
+	s.compMu.lock()
+	s.compCond.broadcast()
+	s.compMu.unlock()
 	if s.hooks.WakeNetpoll != nil {
 		s.hooks.WakeNetpoll()
 	}
@@ -722,7 +929,7 @@ func (s *Scheduler) runWorkers() {
 	for i := 1; i < n; i++ {
 		idx := i
 		s.hooks.StartThread(func() {
-			s.workerLoop(&s.ps[idx])
+			s.workerLoop(&s.ps[idx], false)
 			doneMu.lock()
 			doneCount++
 			if doneCount == int64(n-1) {
@@ -731,7 +938,7 @@ func (s *Scheduler) runWorkers() {
 			doneMu.unlock()
 		})
 	}
-	s.workerLoop(&s.ps[0])
+	s.workerLoop(&s.ps[0], false)
 
 	if n > 1 {
 		doneMu.lock()
@@ -755,12 +962,12 @@ func (s *Scheduler) isDone() bool {
 	return false
 }
 
-func (s *Scheduler) workerLoop(p *P) {
+func (s *Scheduler) workerLoop(p *P, isComp bool) {
 	for {
-		if s.isDone() {
+		if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
 			return
 		}
-		g := s.findRunnable(p)
+		g := s.findRunnable(p, isComp)
 		if g == nil {
 			return
 		}
@@ -768,9 +975,9 @@ func (s *Scheduler) workerLoop(p *P) {
 	}
 }
 
-func (s *Scheduler) findRunnable(p *P) *G {
+func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 	for {
-		if s.isDone() {
+		if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
 			return nil
 		}
 
@@ -868,7 +1075,7 @@ func (s *Scheduler) findRunnable(p *P) *G {
 		// 6. Idle park until new work, timer deadline, or shutdown.
 		s.mu.lock()
 		atomicAddI64(&s.idleMs, 1)
-		if s.isDone() {
+		if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
 			atomicAddI64(&s.idleMs, -1)
 			s.mu.unlock()
 			return nil
@@ -879,7 +1086,7 @@ func (s *Scheduler) findRunnable(p *P) *G {
 			return g
 		}
 		waitNs := int64(-1)
-		if deadline, ok := s.timers.nextDeadline(); ok {
+		if deadline := atomicLoadI64(&s.nextTimerNs); deadline != 0 {
 			now := s.hooks.NowNs()
 			if deadline <= now {
 				atomicAddI64(&s.idleMs, -1)
@@ -1005,11 +1212,14 @@ func (s *Scheduler) execG(p *P, g *G) {
 		g.Status = GDead
 		atomicAddI64(&p.liveDelta, -1)
 		if isMain {
-			g.Arena.Reset(s.hooks.FreeSlab)
+			g.ResetArena(false, s.hooks.FreeSlab)
 			atomicStoreU32(&s.mainDone, 1)
 			s.mu.lock()
 			s.cond.broadcast()
 			s.mu.unlock()
+			s.compMu.lock()
+			s.compCond.broadcast()
+			s.compMu.unlock()
 			if s.hooks.WakeNetpoll != nil {
 				s.hooks.WakeNetpoll()
 			}
@@ -1019,6 +1229,9 @@ func (s *Scheduler) execG(p *P, g *G) {
 			s.mu.lock()
 			s.cond.broadcast()
 			s.mu.unlock()
+			s.compMu.lock()
+			s.compCond.broadcast()
+			s.compMu.unlock()
 			if s.hooks.WakeNetpoll != nil {
 				s.hooks.WakeNetpoll()
 			}

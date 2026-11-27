@@ -22,6 +22,7 @@ import (
 	"github.com/xgo-dev/llgo/runtime/abi"
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/sync"
+	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
 type eface struct {
@@ -72,9 +73,15 @@ const (
 	itabHdrSize = unsafe.Sizeof(itab{}) - pointerSize
 )
 
+type itabHashTable struct {
+	mask    uintptr
+	count   uintptr
+	entries []*Itab // len == mask + 1, power of two
+}
+
 var itabTable struct {
 	mutex
-	entries []*Itab
+	table unsafe.Pointer // atomic *itabHashTable (copy-on-write lock-free reads)
 }
 
 func init() {
@@ -91,22 +98,81 @@ func (m *mutex) Unlock() {
 	(*sync.Mutex)(m).Unlock()
 }
 
-func findItab(inter *InterfaceType, typ *Type) *Itab {
-	itabTable.Lock()
-	for _, i := range itabTable.entries {
-		if i.inter == inter && i._type == typ {
-			itabTable.Unlock()
-			return i
-		}
-	}
-	itabTable.Unlock()
-	return nil
+func itabHash(inter *InterfaceType, typ *Type) uintptr {
+	h := uintptr(unsafe.Pointer(inter)) ^ (uintptr(unsafe.Pointer(typ)) * 0x9e3779b9)
+	return h ^ (h >> 16)
 }
 
-func addItab(i *Itab) {
+func lookupItabInTable(t *itabHashTable, inter *InterfaceType, typ *Type) *Itab {
+	if t == nil {
+		return nil
+	}
+	mask := t.mask
+	idx := itabHash(inter, typ) & mask
+	for {
+		e := (*Itab)(atomic.Load((*unsafe.Pointer)(unsafe.Pointer(&t.entries[idx]))))
+		if e == nil {
+			return nil
+		}
+		if e.inter == inter && e._type == typ {
+			return e
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func findItab(inter *InterfaceType, typ *Type) *Itab {
+	t := (*itabHashTable)(atomic.Load(&itabTable.table))
+	return lookupItabInTable(t, inter, typ)
+}
+
+func addItab(i *Itab) *Itab {
 	itabTable.Lock()
-	itabTable.entries = append(itabTable.entries, i)
+	t := (*itabHashTable)(atomic.Load(&itabTable.table))
+	if existing := lookupItabInTable(t, i.inter, i._type); existing != nil {
+		itabTable.Unlock()
+		return existing
+	}
+	if t == nil || (t.count+1)*4 >= (t.mask+1)*3 {
+		newCap := uintptr(64)
+		if t != nil {
+			newCap = (t.mask + 1) * 2
+		}
+		nt := &itabHashTable{
+			mask:    newCap - 1,
+			entries: make([]*Itab, newCap),
+		}
+		if t != nil {
+			for _, e := range t.entries {
+				if e == nil {
+					continue
+				}
+				idx := itabHash(e.inter, e._type) & nt.mask
+				for nt.entries[idx] != nil {
+					idx = (idx + 1) & nt.mask
+				}
+				nt.entries[idx] = e
+				nt.count++
+			}
+		}
+		idx := itabHash(i.inter, i._type) & nt.mask
+		for nt.entries[idx] != nil {
+			idx = (idx + 1) & nt.mask
+		}
+		nt.entries[idx] = i
+		nt.count++
+		atomic.Store(&itabTable.table, unsafe.Pointer(nt))
+		itabTable.Unlock()
+		return i
+	}
+	idx := itabHash(i.inter, i._type) & t.mask
+	for t.entries[idx] != nil {
+		idx = (idx + 1) & t.mask
+	}
+	atomic.Store((*unsafe.Pointer)(unsafe.Pointer(&t.entries[idx])), unsafe.Pointer(i))
+	t.count++
 	itabTable.Unlock()
+	return i
 }
 
 // NewItab returns a new itab.
@@ -147,9 +213,7 @@ func NewItab(inter *InterfaceType, typ *Type) *Itab {
 			*c.Advance(data, i) = uintptr(fn)
 		}
 	}
-	if ret.fun[0] != 0 {
-		addItab(ret)
-	}
+	ret = addItab(ret)
 	return ret
 }
 
@@ -318,6 +382,20 @@ func interfaceImplementation(T, V *abi.Type) (missing *abi.Imethod, ok bool) {
 
 // Implements reports whether the type V implements the interface type T.
 func Implements(T, V *abi.Type) bool {
+	if T == nil || V == nil || T.Kind() != abi.Interface {
+		return false
+	}
+	t := (*abi.InterfaceType)(unsafe.Pointer(T))
+	if len(t.Methods) == 0 {
+		return true
+	}
+	if V.Kind() != abi.Interface {
+		if V.TFlag&abi.TFlagUncommon == 0 {
+			return false
+		}
+		m := NewItab(t, V)
+		return m != nil && m.fun[0] != 0
+	}
 	_, ok := interfaceImplementation(T, V)
 	return ok
 }

@@ -20,7 +20,9 @@ type frameHdr struct {
 
 type arenaSlab struct {
 	base      unsafe.Pointer
-	backing   []byte // non-nil only when allocated via Go fallback allocator
+	start     unsafe.Pointer // aligned start within base (used by fast G bump path)
+	end       uintptr        // base + cap address (uintptr avoids past-end GC false retention)
+	backing   []byte         // non-nil only when allocated via Go fallback allocator
 	cap       uintptr
 	top       uintptr
 	liveCount uint32
@@ -35,6 +37,7 @@ type arenaSlab struct {
 // via per-slab liveCount tracking without leaking memory.
 type Arena struct {
 	cur     *arenaSlab
+	spare   *arenaSlab // 1 cached empty overflow slab to prevent steady-state slab thrashing
 	nextCap uintptr
 	// Stats for diagnostics and tests (single-G owned; no atomics needed).
 	AllocCount uint64
@@ -87,28 +90,38 @@ func (a *Arena) Alloc(size, align uintptr, allocFn func(uintptr) unsafe.Pointer)
 func (a *Arena) allocSlow(size, align uintptr, allocFn func(uintptr) unsafe.Pointer) unsafe.Pointer {
 	// Worst-case alignment slack inside the new slab.
 	need := frameHdrSize + align + size
-	slabCap := a.nextCap
-	if slabCap < DefaultMinSlab {
-		slabCap = DefaultMinSlab
-	}
-	if need > slabCap {
-		slabCap = alignUp(need, 64)
-	}
-	next := slabCap * 2
-	if next > DefaultMaxSlab {
-		next = DefaultMaxSlab
-	}
-	a.nextCap = next
 
-	s := &arenaSlab{
-		cap:  slabCap,
-		prev: a.cur,
-	}
-	if allocFn != nil {
-		s.base = allocFn(slabCap)
+	var s *arenaSlab
+	if sp := a.spare; sp != nil && need <= sp.cap {
+		a.spare = nil
+		sp.top = 0
+		sp.liveCount = 0
+		sp.prev = a.cur
+		s = sp
 	} else {
-		s.backing = make([]byte, slabCap)
-		s.base = unsafe.Pointer(&s.backing[0])
+		slabCap := a.nextCap
+		if slabCap < DefaultMinSlab {
+			slabCap = DefaultMinSlab
+		}
+		if need > slabCap {
+			slabCap = alignUp(need, 64)
+		}
+		next := slabCap * 2
+		if next > DefaultMaxSlab {
+			next = DefaultMaxSlab
+		}
+		a.nextCap = next
+
+		s = &arenaSlab{
+			cap:  slabCap,
+			prev: a.cur,
+		}
+		if allocFn != nil {
+			s.base = allocFn(slabCap)
+		} else {
+			s.backing = make([]byte, slabCap)
+			s.base = unsafe.Pointer(&s.backing[0])
+		}
 	}
 	a.cur = s
 	a.SlabCount++
@@ -218,22 +231,58 @@ func (a *Arena) popCurSlab(freeFn func(unsafe.Pointer)) {
 	s := a.cur
 	a.cur = s.prev
 	a.SlabCount--
+	s.prev = nil
+	s.top = 0
+	s.liveCount = 0
+	// Cache one normal-sized empty overflow slab on the goroutine so repeated
+	// child calls crossing the base slab boundary never thrash GC_malloc.
+	if a.cur != nil && s.cap <= DefaultMaxSlab && (a.spare == nil || s.cap > a.spare.cap) {
+		old := a.spare
+		a.spare = s
+		if old != nil {
+			if freeFn != nil && old.backing == nil {
+				freeFn(old.base)
+			}
+			old.base = nil
+			old.backing = nil
+		}
+		return
+	}
 	if freeFn != nil && s.backing == nil {
 		freeFn(s.base)
 	}
 	s.base = nil
 	s.backing = nil
-	s.prev = nil
+}
+
+func (a *Arena) dropSpare(freeFn func(unsafe.Pointer)) {
+	if sp := a.spare; sp != nil {
+		a.spare = nil
+		if freeFn != nil && sp.backing == nil {
+			freeFn(sp.base)
+		}
+		sp.base = nil
+		sp.backing = nil
+		sp.prev = nil
+	}
 }
 
 // Reset frees every slab owned by the arena when the goroutine terminates.
 func (a *Arena) Reset(freeFn func(unsafe.Pointer)) {
+	a.dropSpare(freeFn)
 	for a.cur != nil {
 		s := a.cur
 		if s.top > 0 {
 			memZero(s.base, s.top)
 		}
-		a.popCurSlab(freeFn)
+		a.cur = s.prev
+		a.SlabCount--
+		if freeFn != nil && s.backing == nil {
+			freeFn(s.base)
+		}
+		s.base = nil
+		s.backing = nil
+		s.prev = nil
 	}
 	a.nextCap = 0
 	a.CurBytes = 0
@@ -242,12 +291,20 @@ func (a *Arena) Reset(freeFn func(unsafe.Pointer)) {
 // ResetKeepBase frees overflow slabs while retaining the smallest base slab so
 // pooled Gs reuse their initial slab with zero GC allocations.
 func (a *Arena) ResetKeepBase(freeFn func(unsafe.Pointer)) {
+	a.dropSpare(freeFn)
 	for a.cur != nil && a.cur.prev != nil {
 		s := a.cur
 		if s.top > 0 {
 			memZero(s.base, s.top)
 		}
-		a.popCurSlab(freeFn)
+		a.cur = s.prev
+		a.SlabCount--
+		if freeFn != nil && s.backing == nil {
+			freeFn(s.base)
+		}
+		s.base = nil
+		s.backing = nil
+		s.prev = nil
 	}
 	if s := a.cur; s != nil {
 		if s.top > 0 {
@@ -257,11 +314,224 @@ func (a *Arena) ResetKeepBase(freeFn func(unsafe.Pointer)) {
 		s.liveCount = 0
 		if s.cap > DefaultMinSlab*2 {
 			// Don't retain oversized slabs in the free-G pool.
-			a.popCurSlab(freeFn)
+			a.cur = nil
+			a.SlabCount--
+			if freeFn != nil && s.backing == nil {
+				freeFn(s.base)
+			}
+			s.base = nil
+			s.backing = nil
 			a.nextCap = 0
 		} else {
 			a.nextCap = s.cap * 2
 		}
 	}
 	a.CurBytes = 0
+}
+
+func (g *G) inlineBounds() (base, start unsafe.Pointer, startOff uintptr, endAddr uintptr) {
+	base = unsafe.Pointer(&g.inlineBuf[0])
+	baseAddr := uintptr(base)
+	startOff = ((baseAddr + 15) &^ 15) - baseAddr
+	endAddr = baseAddr + unsafe.Sizeof(g.inlineBuf)
+	start = unsafe.Add(base, startOff)
+	return base, start, startOff, endAddr
+}
+
+// InitInlineArena binds g.SlabCur/SlabEnd to g's embedded inline base slab so
+// small goroutines allocate frames with zero GC_malloc calls.
+func (g *G) InitInlineArena() {
+	_, start, startOff, endAddr := g.inlineBounds()
+	g.ovfCur = nil
+	g.ovfNextCap = 2048
+	g.inlineTop = uint16(startOff)
+	g.SlabCur = start
+	g.SlabEnd = endAddr
+}
+
+// AllocFrameSlow handles coroutine frame allocations that overflow g's inline
+// bump pointer or require alignment > 16 bytes. size must be 16-byte aligned.
+func (g *G) AllocFrameSlow(size, align uintptr, allocFn func(uintptr) unsafe.Pointer) unsafe.Pointer {
+	if size == 0 {
+		size = 16
+	}
+	size = (size + 15) &^ 15
+	if align < 16 {
+		align = 16
+	}
+	if g.SlabCur == nil {
+		g.InitInlineArena()
+	}
+	if align <= 16 && uintptr(g.SlabCur)+size <= g.SlabEnd {
+		ptr := g.SlabCur
+		g.SlabCur = unsafe.Add(ptr, size)
+		return ptr
+	}
+	if g.ovfCur == nil {
+		baseAddr := uintptr(unsafe.Pointer(&g.inlineBuf[0]))
+		g.inlineTop = uint16(uintptr(g.SlabCur) - baseAddr)
+	} else {
+		g.ovfCur.top = uintptr(g.SlabCur) - uintptr(g.ovfCur.base)
+	}
+
+	need := size + align
+	var s *arenaSlab
+	if sp := g.ovfSpare; sp != nil && align <= 16 && uintptr(sp.start)+size <= sp.end {
+		g.ovfSpare = nil
+		sp.prev = g.ovfCur
+		s = sp
+	} else {
+		slabCap := uintptr(g.ovfNextCap)
+		if slabCap < 2048 {
+			slabCap = 2048
+		}
+		if need > slabCap {
+			slabCap = alignUp(need, 64)
+		}
+		next := slabCap * 2
+		if next > DefaultMaxSlab {
+			next = DefaultMaxSlab
+		}
+		g.ovfNextCap = uint16(next)
+
+		s = &arenaSlab{
+			cap:  slabCap,
+			prev: g.ovfCur,
+		}
+		if allocFn != nil {
+			s.base = allocFn(slabCap)
+		} else {
+			s.backing = make([]byte, slabCap)
+			s.base = unsafe.Pointer(&s.backing[0])
+		}
+		baseAddr := uintptr(s.base)
+		startOff := alignUp(baseAddr, align) - baseAddr
+		s.start = unsafe.Add(s.base, startOff)
+		s.end = baseAddr + slabCap
+	}
+	g.ovfCur = s
+	ptr := s.start
+	g.SlabCur = unsafe.Add(ptr, size)
+	g.SlabEnd = s.end
+	s.top = uintptr(g.SlabCur) - uintptr(s.base)
+	return ptr
+}
+
+// FreeFrameSlow handles coroutine frame frees that cross slab boundaries or
+// occur out of LIFO order (e.g. llvm.coro.destroy).
+func (g *G) FreeFrameSlow(ptr unsafe.Pointer, size uintptr, freeFn func(unsafe.Pointer)) {
+	if ptr == nil {
+		return
+	}
+	size = (size + 15) &^ 15
+	memZero(ptr, size)
+
+	if g.SlabCur == nil {
+		return
+	}
+	addr := uintptr(ptr)
+	for g.ovfCur != nil {
+		s := g.ovfCur
+		startAddr := uintptr(s.start)
+		if addr >= startAddr && addr < s.end {
+			if addr+size == uintptr(g.SlabCur) {
+				g.SlabCur = ptr
+				s.top = addr - uintptr(s.base)
+			}
+			return
+		}
+		// ptr belongs to a previous slab: if current overflow slab is empty,
+		// pop it into g.ovfSpare (reusing it on the next child call with 0
+		// allocs) and continue unwinding to the parent slab.
+		if uintptr(g.SlabCur) == startAddr {
+			g.ovfCur = s.prev
+			s.prev = nil
+			s.top = startAddr - uintptr(s.base)
+			if s.cap <= DefaultMaxSlab && (g.ovfSpare == nil || s.cap > g.ovfSpare.cap) {
+				old := g.ovfSpare
+				g.ovfSpare = s
+				if old != nil {
+					if freeFn != nil && old.backing == nil {
+						freeFn(old.base)
+					}
+					old.base = nil
+					old.backing = nil
+				}
+			} else {
+				if freeFn != nil && s.backing == nil {
+					freeFn(s.base)
+				}
+				s.base = nil
+				s.backing = nil
+			}
+			if prev := g.ovfCur; prev != nil {
+				g.SlabCur = unsafe.Add(prev.base, prev.top)
+				g.SlabEnd = prev.end
+			} else {
+				base, _, _, endAddr := g.inlineBounds()
+				g.SlabCur = unsafe.Add(base, uintptr(g.inlineTop))
+				g.SlabEnd = endAddr
+			}
+			continue
+		}
+		// Non-LIFO free in an older slab: memory was already zeroed above.
+		return
+	}
+
+	// Currently on inlineBuf.
+	_, start, _, endAddr := g.inlineBounds()
+	if addr >= uintptr(start) && addr < endAddr {
+		if addr+size == uintptr(g.SlabCur) {
+			g.SlabCur = ptr
+		}
+	}
+}
+
+// ResetArena releases all overflow slabs and resets g's embedded inline slab
+// for reuse in the free-G pool (keepInline=true) or final teardown.
+func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
+	if sp := g.ovfSpare; sp != nil {
+		g.ovfSpare = nil
+		if freeFn != nil && sp.backing == nil {
+			freeFn(sp.base)
+		}
+		sp.base = nil
+		sp.backing = nil
+		sp.prev = nil
+	}
+	if g.ovfCur != nil && g.SlabCur != nil {
+		g.ovfCur.top = uintptr(g.SlabCur) - uintptr(g.ovfCur.base)
+	}
+	for g.ovfCur != nil {
+		s := g.ovfCur
+		if s.top > 0 {
+			memZero(s.base, s.top)
+		}
+		g.ovfCur = s.prev
+		if freeFn != nil && s.backing == nil {
+			freeFn(s.base)
+		}
+		s.base = nil
+		s.backing = nil
+		s.prev = nil
+	}
+	base, start, startOff, _ := g.inlineBounds()
+	top := uintptr(g.inlineTop)
+	if g.SlabCur != nil {
+		curOff := uintptr(g.SlabCur) - uintptr(base)
+		if curOff <= unsafe.Sizeof(g.inlineBuf) {
+			top = curOff
+		}
+	}
+	if top > startOff {
+		memZero(start, top-startOff)
+	}
+	if keepInline {
+		g.InitInlineArena()
+	} else {
+		g.ovfNextCap = 0
+		g.inlineTop = 0
+		g.SlabCur = nil
+		g.SlabEnd = 0
+	}
 }

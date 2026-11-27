@@ -39,6 +39,18 @@ type StackBase struct {
 //go:linkname Init C.GC_init
 func Init()
 
+//go:linkname IsInitCalled C.GC_is_init_called
+func IsInitCalled() c.Int
+
+//go:linkname SetMarkersCount C.GC_set_markers_count
+func SetMarkersCount(n c.Uint)
+
+//go:linkname GetFreeSpaceDivisor C.GC_get_free_space_divisor
+func GetFreeSpaceDivisor() uintptr
+
+//go:linkname SetFreeSpaceDivisor C.GC_set_free_space_divisor
+func SetFreeSpaceDivisor(d uintptr)
+
 //go:linkname AllowRegisterThreads C.GC_allow_register_threads
 func AllowRegisterThreads()
 

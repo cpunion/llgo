@@ -7,14 +7,15 @@ import "unsafe"
 // runtimeTimer is internal timer state for llgo. It is not required to match
 // the Go runtime timer layout for go1.23+.
 type runtimeTimer struct {
-	pp       uintptr
-	when     int64
-	period   int64
-	f        func(any, uintptr, int64)
-	arg      any
-	seq      uintptr
-	nextwhen int64
-	status   uint32
+	pp        uintptr
+	when      int64
+	period    int64
+	f         func(any, uintptr, int64)
+	arg       any
+	seq       uintptr
+	nextwhen  int64
+	status    uint32
+	coroEntry unsafe.Pointer
 }
 
 // timeTimer matches the beginning of time.Timer/time.Ticker for go1.23+.

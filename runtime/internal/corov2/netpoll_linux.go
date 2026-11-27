@@ -25,12 +25,6 @@ const (
 	efdNonblock = 0x800
 )
 
-// epollEvent matches struct epoll_event on Linux (packed on amd64, natural on arm64).
-type epollEvent struct {
-	events uint32
-	data   uint64
-}
-
 //go:linkname c_epoll_create1 C.epoll_create1
 func c_epoll_create1(flags c.Int) c.Int
 
@@ -60,10 +54,7 @@ func (o *osNetpoll) init() int {
 		_ = cliteos.Close(epfd)
 		return int(cliteos.Errno())
 	}
-	ev := epollEvent{
-		events: epIn | epET,
-		data:   0, // 0 identifies wakefd
-	}
+	ev := makeEpollEvent(epIn|epET, 0) // 0 identifies wakefd
 	if c_epoll_ctl(epfd, epCtlAdd, wfd, &ev) < 0 {
 		errno := int(cliteos.Errno())
 		_ = cliteos.Close(wfd)
@@ -80,10 +71,7 @@ func (o *osNetpoll) isInternalFD(fd uintptr) bool {
 }
 
 func (o *osNetpoll) open(fd uintptr, pd *PollDesc) int {
-	ev := epollEvent{
-		events: epIn | epOut | epRdHup | epET,
-		data:   uint64(uintptr(unsafe.Pointer(pd))),
-	}
+	ev := makeEpollEvent(epIn|epOut|epRdHup|epET, uint64(uintptr(unsafe.Pointer(pd))))
 	if c_epoll_ctl(o.epfd, epCtlAdd, c.Int(fd), &ev) < 0 {
 		return int(cliteos.Errno())
 	}
@@ -132,13 +120,14 @@ retry:
 	var head, tail *G
 	for i := 0; i < int(n); i++ {
 		ev := &o.events[i]
-		if ev.data == 0 {
+		data := ev.getData()
+		if data == 0 {
 			var drain uint64
 			_ = cliteos.Read(o.wakefd, unsafe.Pointer(&drain), 8)
 			atomicStoreU32(&o.wakePending, 0)
 			continue
 		}
-		pd := (*PollDesc)(unsafe.Pointer(uintptr(ev.data)))
+		pd := (*PollDesc)(unsafe.Pointer(uintptr(data)))
 		wakeR := ev.events&(epIn|epRdHup|epHup|epErr) != 0
 		wakeW := ev.events&(epOut|epHup|epErr) != 0
 		if wakeR || wakeW {

@@ -24,6 +24,7 @@ const (
 	CoroV2OffsetPanicking = 4 // uint8
 	CoroV2OffsetGoexiting = 5 // uint8
 	CoroV2OffsetCompleted = 6 // uint8
+	CoroV2OffsetSlabCur   = 8 // unsafe.Pointer (SlabEnd follows at 8 + ptrSize)
 )
 
 // EnableCoroV2 enables Route B minimal stackless LLVM coroutine lowering.
@@ -61,6 +62,9 @@ func (e Expr) LLVMType() llvm.Type { return e.Type.ll }
 
 // IsClosure reports whether e is a Go function value / closure pair {code, env}.
 func (e Expr) IsClosure() bool { return e.Type != nil && e.Type.kind == vkClosure }
+
+// IsFuncPtr reports whether t is a raw C/ABI function pointer (//llgo:type C).
+func (t Type) IsFuncPtr() bool { return t != nil && t.kind == vkFuncPtr }
 
 // LLVMBuilder returns the underlying LLVM IR builder.
 func (b Builder) LLVMBuilder() llvm.Builder { return b.impl }
@@ -108,7 +112,7 @@ func (p Program) coroV2SelectOpType() llvm.Type {
 }
 
 func (p Program) coroV2WaiterStorageType() llvm.Type {
-	return llvm.ArrayType(p.Uintptr().ll, 12)
+	return llvm.ArrayType(p.Uintptr().ll, 8)
 }
 
 func (p Program) coroV2SelectStateStorageType() llvm.Type {
@@ -116,7 +120,7 @@ func (p Program) coroV2SelectStateStorageType() llvm.Type {
 }
 
 func (p Program) coroV2TimerStorageType() llvm.Type {
-	return llvm.ArrayType(p.Uintptr().ll, 8)
+	return llvm.ArrayType(p.Uintptr().ll, 12)
 }
 
 // CoroV2Builder manages LLVM 22 presplitcoroutine IR construction for one
@@ -307,6 +311,95 @@ func (p Package) EmitCoroV2PlainGoTrampoline(name string, plainFn Function, hasE
 	return tramp
 }
 
+// EmitCoroV2PlainGoArg1Trampoline emits a minimal non-coroutine entry
+// trampoline func(g, res, arg) -> null invoking a 1-pointer-argument Plain
+// function directly (e.g. (*sync.WaitGroup).Done(&wg) or go f(ptr)) with zero
+// closure or startup-record heap allocation.
+func (p Package) EmitCoroV2PlainGoArg1Trampoline(name string, plainFn Function) Function {
+	trampSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "$arg", types.Typ[types.UnsafePointer])),
+		nil, false)
+	tramp := p.NewCoroV2Func(name, trampSig, nil, false)
+	tramp.MakeBlocks(1)
+	prog := p.Prog
+	ctx := prog.ctx
+	b := tramp.NewBuilder()
+	defer b.EndBuild()
+	b.SetBlock(tramp.Block(0))
+
+	tramp.impl.SetPersonality(p.coroV2PersonalityFunc())
+
+	ptrTy := prog.VoidPtr().ll
+	i32Ty := prog.tyInt32()
+	nullPtr := llvm.ConstNull(ptrTy)
+
+	okBlk := ctx.AddBasicBlock(tramp.impl, "go.ok")
+	lpadBlk := ctx.AddBasicBlock(tramp.impl, "go.lpad")
+	b.impl.CreateInvoke(plainFn.Type.ll, plainFn.impl, []llvm.Value{tramp.Param(0).impl}, okBlk, lpadBlk, "")
+
+	b.impl.SetInsertPointAtEnd(okBlk)
+	b.impl.CreateRet(nullPtr)
+
+	b.impl.SetInsertPointAtEnd(lpadBlk)
+	lpTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
+	lp := b.impl.CreateLandingPad(lpTy, 0, "lp")
+	lp.SetCleanup(true)
+	b.impl.CreateRet(nullPtr)
+	return tramp
+}
+
+// EmitCoroV2AsyncGoTrampoline emits a minimal non-coroutine tail trampoline
+// func(g, res, arg) -> hdl calling a 0-argument Async function (optionally
+// passing arg as its closure env) and returning its coroutine handle directly.
+// Skipping presplitcoroutine eliminates one coroutine frame per goroutine.
+func (p Package) EmitCoroV2AsyncGoTrampoline(name string, asyncFn Function, hasEnv bool) Function {
+	trampSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "$arg", types.Typ[types.UnsafePointer])),
+		nil, false)
+	tramp := p.NewCoroV2Func(name, trampSig, nil, false)
+	tramp.MakeBlocks(1)
+	prog := p.Prog
+	b := tramp.NewBuilder()
+	defer b.EndBuild()
+	b.SetBlock(tramp.Block(0))
+
+	nullPtr := llvm.ConstNull(prog.VoidPtr().ll)
+	var callArgs []llvm.Value
+	if hasEnv {
+		callArgs = append(callArgs, tramp.Param(0).impl)
+	}
+	callArgs = append(callArgs, tramp.CoroV2GParam().impl, nullPtr)
+	hdl := b.impl.CreateCall(asyncFn.Type.ll, asyncFn.impl, callArgs, "go.hdl")
+	if hasEnv {
+		prog.markClosureEnvCall(hdl, 0)
+	}
+	b.impl.CreateRet(hdl)
+	return tramp
+}
+
+// EmitCoroV2AsyncGoArg1Trampoline emits a minimal non-coroutine tail trampoline
+// func(g, res, arg) -> hdl calling a 1-pointer-argument Async function directly.
+func (p Package) EmitCoroV2AsyncGoArg1Trampoline(name string, asyncFn Function) Function {
+	trampSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "$arg", types.Typ[types.UnsafePointer])),
+		nil, false)
+	tramp := p.NewCoroV2Func(name, trampSig, nil, false)
+	tramp.MakeBlocks(1)
+	prog := p.Prog
+	b := tramp.NewBuilder()
+	defer b.EndBuild()
+	b.SetBlock(tramp.Block(0))
+
+	nullPtr := llvm.ConstNull(prog.VoidPtr().ll)
+	hdl := b.impl.CreateCall(asyncFn.Type.ll, asyncFn.impl, []llvm.Value{
+		tramp.CoroV2GParam().impl,
+		nullPtr,
+		tramp.Param(0).impl,
+	}, "go.hdl")
+	b.impl.CreateRet(hdl)
+	return tramp
+}
+
 // EmitCoroV2AsyncToPlainBridge emits a tiny Plain wrapper at plainName calling
 // asyncFn synchronously using __llgo_coro_current_g(). Used for non-suspending
 // cross-package //go:linkname functions (like syscall.runtime_envs) whose
@@ -407,6 +500,8 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 
 	entryBlk := b.impl.GetInsertBlock()
 	allocBlk := ctx.AddBasicBlock(fn.impl, "corov2.alloc")
+	allocFastBlk := ctx.AddBasicBlock(fn.impl, "corov2.alloc.fast")
+	allocSlowBlk := ctx.AddBasicBlock(fn.impl, "corov2.alloc.slow")
 	beginBlk := ctx.AddBasicBlock(fn.impl, "corov2.begin")
 	bodyStart := ctx.AddBasicBlock(fn.impl, "corov2.body")
 	suspendBlk := ctx.AddBasicBlock(fn.impl, "corov2.suspend")
@@ -414,6 +509,7 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 	retBlk := ctx.AddBasicBlock(fn.impl, "corov2.ret")
 
 	ptrTy := prog.VoidPtr().ll
+	i8Ty := prog.Byte().ll
 	i1Ty := prog.Bool().ll
 	i32Ty := prog.tyInt32()
 	nullPtr := llvm.ConstNull(ptrTy)
@@ -436,17 +532,46 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 	)
 	b.impl.CreateCondBr(needAlloc, allocBlk, beginBlk)
 
+	// Inline 5-instruction LIFO bump-pointer fast path on G.SlabCur/SlabEnd.
 	b.impl.SetInsertPointAtEnd(allocBlk)
 	uptrTy := prog.Uintptr().ll
 	sz := b.coroV2Intrinsic("llvm.coro.size", uptrTy, nil, "corov2.size")
 	al := b.coroV2Intrinsic("llvm.coro.align", uptrTy, nil, "corov2.align")
+	sz16 := b.impl.CreateAnd(
+		b.impl.CreateAdd(sz, llvm.ConstInt(uptrTy, 15, false), "corov2.sz.p15"),
+		llvm.ConstInt(uptrTy, ^uint64(15), false),
+		"corov2.sz16",
+	)
+	alOK := b.impl.CreateICmp(llvm.IntULE, al, llvm.ConstInt(uptrTy, 16, false), "corov2.al.ok")
+	slabCurPtr := b.impl.CreateInBoundsGEP(i8Ty, gParam.impl, []llvm.Value{
+		llvm.ConstInt(i32Ty, CoroV2OffsetSlabCur, false),
+	}, "corov2.scur.ptr")
+	slabEndPtr := b.impl.CreateInBoundsGEP(i8Ty, gParam.impl, []llvm.Value{
+		llvm.ConstInt(i32Ty, uint64(CoroV2OffsetSlabCur+prog.PointerSize()), false),
+	}, "corov2.send.ptr")
+	curVal := b.impl.CreateLoad(ptrTy, slabCurPtr, "corov2.scur")
+	endVal := b.impl.CreateLoad(ptrTy, slabEndPtr, "corov2.send")
+	curNN := b.impl.CreateICmp(llvm.IntNE, curVal, nullPtr, "corov2.scur.nn")
+	nxtVal := b.impl.CreateGEP(i8Ty, curVal, []llvm.Value{sz16}, "corov2.snxt")
+	fits := b.impl.CreateICmp(llvm.IntULE, nxtVal, endVal, "corov2.sfits")
+	fastOK := b.impl.CreateAnd(alOK, b.impl.CreateAnd(curNN, fits, "corov2.scond"), "corov2.fastok")
+	b.impl.CreateCondBr(fastOK, allocFastBlk, allocSlowBlk)
+
+	b.impl.SetInsertPointAtEnd(allocFastBlk)
+	b.impl.CreateStore(nxtVal, slabCurPtr)
+	b.impl.CreateBr(beginBlk)
+
+	b.impl.SetInsertPointAtEnd(allocSlowBlk)
 	allocFn, allocFnTy := b.Pkg.coroV2AllocHook()
-	mem := b.impl.CreateCall(allocFnTy, allocFn, []llvm.Value{gParam.impl, sz, al}, "corov2.mem")
+	smem := b.impl.CreateCall(allocFnTy, allocFn, []llvm.Value{gParam.impl, sz16, al}, "corov2.smem")
 	b.impl.CreateBr(beginBlk)
 
 	b.impl.SetInsertPointAtEnd(beginBlk)
 	storage := b.impl.CreatePHI(ptrTy, "corov2.storage")
-	storage.AddIncoming([]llvm.Value{nullPtr, mem}, []llvm.BasicBlock{entryBlk, allocBlk})
+	storage.AddIncoming(
+		[]llvm.Value{nullPtr, curVal, smem},
+		[]llvm.BasicBlock{entryBlk, allocFastBlk, allocSlowBlk},
+	)
 	hdl := b.coroV2Intrinsic("llvm.coro.begin", ptrTy, []llvm.Value{id, storage}, "corov2.hdl")
 	b.impl.CreateBr(bodyStart)
 
@@ -828,7 +953,6 @@ func (c *CoroV2Builder) EmitChanRecv(ch Expr, commaOk bool, line uint32) Expr {
 	var dstPtr llvm.Value
 	if hasElem {
 		dstPtr = c.EntryAlloca(etyp.ll, "corov2.recv.val")
-		b.impl.CreateStore(llvm.ConstNull(etyp.ll), dstPtr)
 	} else {
 		dstPtr = llvm.ConstNull(prog.VoidPtr().ll)
 	}
@@ -1150,8 +1274,47 @@ func (c *CoroV2Builder) Finish() {
 	fnn := b.impl.CreateICmp(llvm.IntNE, fmem, nullPtr, "corov2.fnn")
 	b.impl.CreateCondBr(fnn, freeBlk, doneExitBlk)
 
+	freeFastBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.free_fast")
+	freeSlowBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.free_slow")
+
 	b.impl.SetInsertPointAtEnd(freeBlk)
-	b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{c.gParam, fmem}, "")
+	uptrTy := prog.Uintptr().ll
+	i32Ty := prog.tyInt32()
+	fsz := b.coroV2Intrinsic("llvm.coro.size", uptrTy, nil, "corov2.fsize")
+	fsz16 := b.impl.CreateAnd(
+		b.impl.CreateAdd(fsz, llvm.ConstInt(uptrTy, 15, false), "corov2.fsz.p15"),
+		llvm.ConstInt(uptrTy, ^uint64(15), false),
+		"corov2.fsz16",
+	)
+	fcurPtr := b.impl.CreateInBoundsGEP(i8Ty, c.gParam, []llvm.Value{
+		llvm.ConstInt(i32Ty, CoroV2OffsetSlabCur, false),
+	}, "corov2.fcur.ptr")
+	fcur := b.impl.CreateLoad(ptrTy, fcurPtr, "corov2.fcur")
+	fexp := b.impl.CreateGEP(i8Ty, fmem, []llvm.Value{fsz16}, "corov2.fexp")
+	flifo := b.impl.CreateICmp(llvm.IntEQ, fcur, fexp, "corov2.flifo")
+	b.impl.CreateCondBr(flifo, freeFastBlk, freeSlowBlk)
+
+	b.impl.SetInsertPointAtEnd(freeFastBlk)
+	memsetName := "llvm.memset.p0.i64"
+	if prog.PointerSize() != 8 {
+		memsetName = "llvm.memset.p0.i32"
+	}
+	memsetFnTy := llvm.FunctionType(prog.Void().ll, []llvm.Type{ptrTy, i8Ty, uptrTy, i1Ty}, false)
+	memsetFn := b.Pkg.mod.NamedFunction(memsetName)
+	if memsetFn.IsNil() {
+		memsetFn = llvm.AddFunction(b.Pkg.mod, memsetName, memsetFnTy)
+	}
+	b.impl.CreateCall(memsetFnTy, memsetFn, []llvm.Value{
+		fmem,
+		llvm.ConstInt(i8Ty, 0, false),
+		fsz16,
+		llvm.ConstInt(i1Ty, 0, false),
+	}, "")
+	b.impl.CreateStore(fmem, fcurPtr)
+	b.impl.CreateBr(doneExitBlk)
+
+	b.impl.SetInsertPointAtEnd(freeSlowBlk)
+	b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{c.gParam, fmem, fsz16}, "")
 	b.impl.CreateBr(doneExitBlk)
 
 	cfreeBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.cleanup.free")
@@ -1162,7 +1325,13 @@ func (c *CoroV2Builder) Finish() {
 	b.impl.CreateCondBr(cnn, cfreeBlk, doneExitBlk)
 
 	b.impl.SetInsertPointAtEnd(cfreeBlk)
-	b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{c.gParam, cmem}, "")
+	csz := b.coroV2Intrinsic("llvm.coro.size", uptrTy, nil, "corov2.csize")
+	csz16 := b.impl.CreateAnd(
+		b.impl.CreateAdd(csz, llvm.ConstInt(uptrTy, 15, false), "corov2.csz.p15"),
+		llvm.ConstInt(uptrTy, ^uint64(15), false),
+		"corov2.csz16",
+	)
+	b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{c.gParam, cmem, csz16}, "")
 	b.impl.CreateBr(doneExitBlk)
 
 	b.impl.SetInsertPointAtEnd(doneExitBlk)
@@ -1367,7 +1536,8 @@ func (p Package) coroV2AllocHook() (llvm.Value, llvm.Type) {
 
 func (p Package) coroV2FreeHook() (llvm.Value, llvm.Type) {
 	ptrTy := p.Prog.VoidPtr().ll
-	return p.declareCoroV2Hook("__llgo_coro_free", p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy})
+	uptrTy := p.Prog.Uintptr().ll
+	return p.declareCoroV2Hook("__llgo_coro_free", p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy, uptrTy})
 }
 
 func (p Package) coroV2PushFrameHook() (llvm.Value, llvm.Type) {

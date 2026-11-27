@@ -226,8 +226,9 @@ type context struct {
 	staticInitInstrs  map[ssa.Instruction]none
 	locality          localityLowering
 
-	coroV2Analyzer *corov2.Analyzer
-	coroV2         *coroV2FuncState
+	coroV2Analyzer   *corov2.Analyzer
+	coroV2           *coroV2FuncState
+	coroV2LiveBlocks []bool
 	coroV2GoSeq    int
 }
 
@@ -715,7 +716,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		} else {
 			fn.MakeBlocks(nblk) // to set fn.HasBody() = true
 		}
-		if f.Recover != nil { // set recover block
+		if f.Recover != nil && (!p.coroV2Enabled() || isCoroAsync) { // set recover block
 			fn.SetRecover(fn.Block(f.Recover.Index))
 		}
 		dbgEnabled := p.options.Debug
@@ -727,14 +728,18 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			oldRecoverSlots, oldImplicitDeferResults := p.recoverSlots, p.implicitDeferResults
 			oldGCRoots, oldGCClosureRoot := p.gcRoots, p.gcClosureRoot
 			oldSafepointEntry, oldSafepoints := p.safepointEntry, p.safepoints
-			oldCoroV2 := p.coroV2
+			oldCoroV2, oldCoroV2Live := p.coroV2, p.coroV2LiveBlocks
 			p.fn = fn
 			p.goFn = f
 			p.coroV2 = nil
+			p.coroV2LiveBlocks = nil
+			if p.coroV2Enabled() && !isCoroAsync && !isCgo {
+				p.coroV2LiveBlocks = corov2.LiveBlocks(f)
+			}
 			p.callerFrameMark = llssa.Nil
 			p.locality.function = localityFunction{}
 			p.state = state // restore pkgState when compiling funcBody
-			if f.Recover != nil {
+			if f.Recover != nil && (!p.coroV2Enabled() || isCoroAsync) {
 				p.recoverSlots = make(map[*ssa.Alloc]none)
 			} else {
 				p.recoverSlots = nil
@@ -747,7 +752,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.implicitDeferResults = oldImplicitDeferResults
 				p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosureRoot
 				p.safepointEntry, p.safepoints = oldSafepointEntry, oldSafepoints
-				p.coroV2 = oldCoroV2
+				p.coroV2, p.coroV2LiveBlocks = oldCoroV2, oldCoroV2Live
 			}()
 			p.phis = nil
 			if dbgSymsEnabled {
@@ -1074,8 +1079,13 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	var prog = p.prog
 	var pkg = p.pkg
 	var fn = p.fn
-	var instrs = block.Instrs[n:]
 	var ret = fn.Block(block.Index)
+	if p.coroV2LiveBlocks != nil && !p.coroV2LiveBlocks[block.Index] {
+		b.SetBlock(ret)
+		b.Unreachable()
+		return ret
+	}
+	var instrs = block.Instrs[n:]
 	b.SetBlock(ret)
 	if block.Index == 0 {
 		p.prepareImplicitDeferResults(b, block.Parent())
@@ -1438,6 +1448,67 @@ func (p *context) isRecoverSlotAddr(v ssa.Value) bool {
 	return false
 }
 
+func isNoEscapeSyscallVarargs(v *ssa.Alloc) bool {
+	if !v.Heap {
+		return false
+	}
+	ptr, ok := v.Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	arr, ok := ptr.Elem().(*types.Array)
+	if !ok || arr.Len() > 16 {
+		return false
+	}
+	refs, ok := nonDebugReferrers(v)
+	if !ok || len(refs) == 0 {
+		return false
+	}
+	var sliceRef *ssa.Slice
+	for _, ref := range refs {
+		switch r := ref.(type) {
+		case *ssa.IndexAddr:
+			irefs, iok := nonDebugReferrers(r)
+			if !iok {
+				return false
+			}
+			for _, ir := range irefs {
+				st, ok := ir.(*ssa.Store)
+				if !ok || st.Addr != r {
+					return false
+				}
+			}
+		case *ssa.Slice:
+			if sliceRef != nil {
+				return false
+			}
+			sliceRef = r
+		default:
+			return false
+		}
+	}
+	if sliceRef == nil {
+		return false
+	}
+	srefs, sok := nonDebugReferrers(sliceRef)
+	if !sok || len(srefs) != 1 {
+		return false
+	}
+	call, ok := srefs[0].(*ssa.Call)
+	if !ok {
+		return false
+	}
+	callee := call.Call.StaticCallee()
+	if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
+		return false
+	}
+	if callee.Pkg.Pkg.Path() != "syscall" {
+		return false
+	}
+	name := callee.Name()
+	return name == "syscalln" || name == "rawsyscalln"
+}
+
 func isAllocVargs(ctx *context, v *ssa.Alloc) bool {
 	refs, ok := nonDebugReferrers(v)
 	if !ok || len(refs) == 0 {
@@ -1473,6 +1544,9 @@ func isPhi(i ssa.Instruction) bool {
 }
 
 func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
+	if p.coroV2LiveBlocks != nil && !p.coroV2LiveBlocks[block.Index] {
+		return 0
+	}
 	fn := p.fn
 	ret := fn.Block(block.Index)
 	b.SetBlockEx(ret, llssa.AtEnd, false)
@@ -1501,16 +1575,22 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 	phi := b.Phi(p.type_(v.Type(), llssa.InGo))
 	ret = phi.Expr
+	live := p.coroV2LiveBlocks
 	p.phis = append(p.phis, func() {
 		preds := v.Block().Preds
-		bblks := make([]llssa.BasicBlock, len(preds))
-		for i, pred := range preds {
-			bblks[i] = p.fn.Block(pred.Index)
-		}
 		edges := v.Edges
+		bblks := make([]llssa.BasicBlock, 0, len(preds))
+		liveEdges := make([]ssa.Value, 0, len(preds))
+		for i, pred := range preds {
+			if live != nil && (!live[pred.Index] || !corov2.LiveEdge(pred, v.Block())) {
+				continue
+			}
+			bblks = append(bblks, p.fn.Block(pred.Index))
+			liveEdges = append(liveEdges, edges[i])
+		}
 		phi.AddIncoming(b, bblks, func(i int, blk llssa.BasicBlock) llssa.Expr {
 			b.SetBlockEx(blk, llssa.BeforeLast, false)
-			return p.compileValue(b, edges[i])
+			return p.compileValue(b, liveEdges[i])
 		})
 	})
 	return
@@ -1688,16 +1768,34 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			ret = p.nilOf(t)
 			break
 		}
+		lltyp := p.type_(t, llssa.InGo)
+		if p.coroV2Enabled() && lltyp.IsFuncPtr() {
+			if fn, ok := v.X.(*ssa.Function); ok {
+				if aFn, _, _ := p.compileFunction(fn); aFn != nil {
+					ret = b.ChangeType(lltyp, aFn.Expr)
+					break
+				}
+			}
+		}
 		x := p.compileValue(b, v.X)
-		ret = b.ChangeType(p.type_(t, llssa.InGo), x)
+		ret = b.ChangeType(lltyp, x)
 	case *ssa.Convert:
 		t := v.Type()
 		if isUntypedNilConst(v.X) {
 			ret = p.nilOf(t)
 			break
 		}
+		lltyp := p.type_(t, llssa.InGo)
+		if p.coroV2Enabled() && lltyp.IsFuncPtr() {
+			if fn, ok := v.X.(*ssa.Function); ok {
+				if aFn, _, _ := p.compileFunction(fn); aFn != nil {
+					ret = b.Convert(lltyp, aFn.Expr)
+					break
+				}
+			}
+		}
 		x := p.compileValue(b, v.X)
-		ret = b.Convert(p.type_(t, llssa.InGo), x)
+		ret = b.Convert(lltyp, x)
 	case *ssa.FieldAddr:
 		x := p.compileValue(b, v.X)
 		p.recordPanicSite(b, v.Pos())
@@ -1714,7 +1812,8 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			return
 		}
 		elem := p.type_(t.Elem(), llssa.InGo)
-		ret = b.Alloc(elem, v.Heap)
+		heap := v.Heap && !isNoEscapeSyscallVarargs(v)
+		ret = b.Alloc(elem, heap)
 		p.debugAlloc(b, v, ret)
 		p.markRecoverSlot(v)
 		if p.isRecoverSlotAddr(v) {
@@ -2337,8 +2436,14 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 	case *ssa.If:
 		p.coroV2MaybePreemptBackEdge(v.Block().Index, v.Block().Succs, v.Pos())
 		fn := p.fn
-		cond := p.compileValue(b, v.Cond)
 		succs := v.Block().Succs
+		if p.coroV2LiveBlocks != nil {
+			if idx, ok := corov2.LiveIfTarget(v.Cond); ok {
+				b.Jump(fn.Block(succs[idx].Index))
+				return
+			}
+		}
+		cond := p.compileValue(b, v.Cond)
 		thenb := fn.Block(succs[0].Index)
 		elseb := fn.Block(succs[1].Index)
 		b.If(cond, thenb, elseb)
@@ -2369,6 +2474,10 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 	case *ssa.RunDefers:
 		if p.coroV2 != nil {
 			p.coroV2RunDefers(b, v)
+			return
+		}
+		if p.coroV2Enabled() {
+			// Plain functions in CoroV2 mode have no reachable ssa.Defer.
 			return
 		}
 		p.recordPanicLocation(b, v.Pos())

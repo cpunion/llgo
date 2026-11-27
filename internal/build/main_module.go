@@ -214,7 +214,7 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		defineWasmMainTask(mainPkg, packageInits, mainInit, mainMain)
 		wasmRunMain = declareNoArgFunc(mainPkg, rtPkgPath+".RunWasmMain")
 	}
-	var coroV2RunMain, coroV2MainTask llssa.Function
+	var coroV2InitGC, coroV2RunMain, coroV2MainTask llssa.Function
 	if coroV2Scheduler {
 		defineWeakCoroV2AsyncStub(mainPkg, "runtime.init$async")
 		defineWeakCoroV2AsyncStub(mainPkg, "syscall.init$async")
@@ -223,6 +223,7 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		initNames = append(initNames, "runtime.init")
 		initNames = append(initNames, cfg.packageInits...)
 		coroV2MainTask = mainPkg.EmitCoroV2MainTask(initNames, pkgPath+".init", pkgPath+".main")
+		coroV2InitGC = declareNoArgFunc(mainPkg, rtPkgPath+".CoroV2InitGC")
 		runSig := newSignature([]types.Type{types.Typ[types.UnsafePointer]}, nil)
 		coroV2RunMain = mainPkg.NewFunc(rtPkgPath+".RunCoroV2Main", runSig, llssa.InGo)
 	}
@@ -231,6 +232,7 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		mainInit:       mainInit,
 		mainMain:       mainMain,
 		wasmRunMain:    wasmRunMain,
+		coroV2InitGC:   coroV2InitGC,
 		coroV2RunMain:  coroV2RunMain,
 		coroV2MainTask: coroV2MainTask,
 		pyInit:         pyInit,
@@ -451,6 +453,7 @@ type entryFunctions struct {
 	mainInit       llssa.Function
 	mainMain       llssa.Function
 	wasmRunMain    llssa.Function
+	coroV2InitGC   llssa.Function
 	coroV2RunMain  llssa.Function
 	coroV2MainTask llssa.Function
 	pyInit         llssa.Function
@@ -525,6 +528,11 @@ func defineRuntimeMainFunction(pkg llssa.Package, fns entryFunctions) llssa.Func
 }
 
 func emitRuntimeMainBody(b llssa.Builder, fns entryFunctions) {
+	if fns.coroV2InitGC != nil {
+		// Configure BDWGC markers and free-space divisor before rtInit triggers
+		// lazy GC_init() on its first allocation.
+		b.Call(fns.coroV2InitGC.Expr)
+	}
 	if fns.pyInit != nil {
 		b.Call(fns.pyInit.Expr)
 	}

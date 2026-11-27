@@ -67,18 +67,21 @@ type gPanicState struct {
 }
 
 // G holds all per-goroutine execution state. Hot fields checked by compiled
-// code (Preempt, Panicking, Goexiting, Completed) are pinned at the top of
-// the struct so LLVM loads them with small immediate offsets from %g.
+// code (Preempt, Panicking, Goexiting, Completed, SlabCur, SlabEnd) are pinned
+// at the top of the struct so LLVM loads them with small immediate offsets from %g.
 type G struct {
-	// Hot compiler-visible fields (offsets 0..7):
-	Preempt   uint32 // offset 0: non-zero requests cooperative yield at loop backedge
-	Panicking uint8  // offset 4: non-zero while unwinding a panic or Goexit
-	Goexiting uint8  // offset 5: non-zero when unwind was initiated by runtime.Goexit
-	Completed uint8  // offset 6: set to 1 when a resumed coroutine frame finishes
-	Status    uint8  // offset 7: GRunnable / GRunning / GWaiting / GDead
+	// Hot compiler-visible fields (offsets 0..23 on 64-bit):
+	Preempt   uint32         // offset 0: non-zero requests cooperative yield at loop backedge
+	Panicking uint8          // offset 4: non-zero while unwinding a panic or Goexit
+	Goexiting uint8          // offset 5: non-zero when unwind was initiated by runtime.Goexit
+	Completed uint8          // offset 6: set to 1 when a resumed coroutine frame finishes
+	Status    uint8          // offset 7: GRunnable / GRunning / GWaiting / GDead
+	SlabCur   unsafe.Pointer // offset 8:  16-byte aligned inline LIFO arena bump cursor
+	SlabEnd   uintptr        // offset 16: end address of current arena slab (uintptr avoids past-end GC retention)
 
-	// Per-G LIFO bump-allocated coroutine frame arena.
-	Arena Arena
+	// Per-G overflow slab stack (nil while frames fit inside inlineBuf).
+	ovfCur   *arenaSlab
+	ovfSpare *arenaSlab
 
 	// Logical suspended call stack: Top is the innermost suspended frame.
 	Top         *Frame
@@ -95,11 +98,18 @@ type G struct {
 	StartFn    func(*G) unsafe.Pointer
 	StartEntry unsafe.Pointer
 	StartArg   unsafe.Pointer
-	IsMain     bool
-	yielded    bool
-	parkState  uint32 // atomic parkNone/parkArmed/parked/parkWoken
 	next       *G     // intrusive link for global runq / free list
 	curP       *P     // P currently running this G (nil when not running)
+	parkState  uint32 // atomic parkNone/parkArmed/parked/parkWoken
+	ovfNextCap uint16 // next overflow slab size (capped at DefaultMaxSlab)
+	inlineTop  uint16 // saved byte offset inside inlineBuf while on an overflow slab
+	IsMain     bool
+	yielded    bool
+	inSyscall  uint8 // 1 if this G owns p.inSyscall==1 (prevents comp-M ExitSyscall deadlock)
+
+	// Embedded inline base slab (208-224 usable 16-byte-aligned bytes; total
+	// sizeof(G) <= 384 bytes) so small goroutines require zero extra allocations.
+	inlineBuf [28]uint64
 }
 
 func (g *G) ensurePanicState() *gPanicState {
@@ -205,6 +215,14 @@ func (g *G) AllocRecoverToken() uintptr {
 // g.Panicking during the defer body ensures ordinary Async calls inside the
 // deferred function do not falsely observe the outer panic as a new unwind.
 func (g *G) ArmRecover() uintptr {
+	// Zero-allocation fast path for normal (non-panicking) defers.
+	if g.Panicking == 0 && (g.panicState == nil || len(g.panicState.deferPanics) == 0) {
+		if g.panicState != nil {
+			g.panicState.recoverToken = 0
+			g.panicState.pendingRecoverToken = 0
+		}
+		return 0
+	}
 	ps := g.ensurePanicState()
 	sp := savedPanic{
 		panicking: g.Panicking,
@@ -244,7 +262,10 @@ func (g *G) BindRecover() uintptr {
 
 // DisarmRecover restores or supersedes the outer panic/Goexit after a deferred
 // call finishes.
-func (g *G) DisarmRecover(_ uintptr) {
+func (g *G) DisarmRecover(saved uintptr) {
+	if saved == 0 {
+		return
+	}
 	ps := g.panicState
 	if ps == nil {
 		return

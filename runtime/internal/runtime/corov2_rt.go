@@ -6,6 +6,7 @@ import (
 	"unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+	"github.com/xgo-dev/llgo/runtime/internal/clite/bdwgc"
 	"github.com/xgo-dev/llgo/runtime/internal/corov2"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 	"github.com/xgo-dev/llgo/runtime/internal/thread"
@@ -29,7 +30,9 @@ type CoroV2TimerHandle struct {
 	timer    corov2.Timer
 	next     *CoroV2TimerHandle
 	Payload  unsafe.Pointer
+	Deadline int64
 	Delay    int64
+	FiredGen uintptr
 	queued   bool
 	periodic bool
 }
@@ -54,9 +57,10 @@ func coroTimerUnlock() {
 	atomic.Store(&coroTimerMu, 0)
 }
 
-func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64) {
+func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64, gen uintptr) {
 	coroTimerLock()
 	h.Delay = delay
+	h.FiredGen = gen
 	var wake *corov2.G
 	if !h.queued {
 		h.queued = true
@@ -78,20 +82,43 @@ func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64) {
 	}
 }
 
-func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64) bool {
+func coroV2TimerFiredCB(arg unsafe.Pointer, seq uintptr) {
+	h := (*CoroV2TimerHandle)(arg)
+	if h == nil || coroSched == nil {
+		return
+	}
+	now := coroSched.NowNs()
+	delay := now - h.Deadline
+	if delay < 0 {
+		delay = 0
+	}
+	if h.periodic && h.Deadline > 0 {
+		h.Deadline = now
+	}
+	coroV2PushFiredTimer(h, delay, seq)
+}
+
+func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64, gen uintptr) bool {
 	if coroSched == nil || h == nil {
 		return false
 	}
+	h.Deadline = deadlineNs
 	h.periodic = periodNs > 0
-	hh := h
-	return coroSched.ScheduleInlineTimer(&h.timer, deadlineNs, periodNs, func() {
-		now := coroSched.NowNs()
-		delay := now - deadlineNs
-		if delay < 0 {
-			delay = 0
-		}
-		coroV2PushFiredTimer(hh, delay)
-	})
+	return coroSched.ScheduleInlineTimerArg(&h.timer, deadlineNs, periodNs, coroV2TimerFiredCB, unsafe.Pointer(h), gen)
+}
+
+func CoroV2EnterSyscall() {
+	if coroSched == nil {
+		return
+	}
+	coroSched.EnterSyscall(coroV2CurrentG())
+}
+
+func CoroV2ExitSyscall() {
+	if coroSched == nil {
+		return
+	}
+	coroSched.ExitSyscall(coroV2CurrentG())
 }
 
 func CoroV2TimerStop(h *CoroV2TimerHandle) bool {
@@ -339,16 +366,39 @@ func coroV2WorkerThreadStart(arg unsafe.Pointer) unsafe.Pointer {
 
 func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 	sched := (*corov2.Scheduler)(arg)
-	var ticks uint32
+	nProcs := sched.MaxProcs()
+	lastTicks := make([]uint32, nProcs)
+	sameCount := make([]uint32, nProcs)
+	var elapsedUs uint32
+	sleepUs := c.Uint(20)
 	for atomic.Load(&coroSysmonStop) == 0 {
-		c_usleep(2_000) // 2ms sysmon tick
+		c_usleep(sleepUs)
 		if atomic.Load(&coroSysmonStop) != 0 {
 			break
 		}
-		ticks++
-		if sched.LiveGoroutines() > 1 {
+		elapsedUs += uint32(sleepUs)
+		anySyscall := sched.RetakeSyscalls(lastTicks, sameCount)
+		maxSleep := c.Uint(2_000)
+		live := sched.LiveGoroutines()
+		if live > 1 {
+			maxSleep = 500
+		}
+		if anySyscall {
+			sleepUs = 20
+		} else if sleepUs < maxSleep {
+			sleepUs *= 2
+			if sleepUs > maxSleep {
+				sleepUs = maxSleep
+			}
+		} else if sleepUs > maxSleep {
+			sleepUs = maxSleep
+		}
+		if live > 1 && elapsedUs >= 500 {
 			sched.WakeIfRunnext()
-			if ticks%5 == 0 { // 10ms cooperative preemption quantum
+		}
+		if elapsedUs >= 10_000 { // 10ms cooperative preemption quantum
+			elapsedUs = 0
+			if live > 1 {
 				sched.PreemptAll()
 			}
 		}
@@ -356,10 +406,39 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 	return nil
 }
 
+// CoroV2InitGC configures BDWGC marker thread count and free-space divisor
+// before runtime.init triggers lazy GC_init() on its first allocation.
+func CoroV2InitGC() {
+	coroV2InitGC(coroV2DetectMaxProcs())
+}
+
+func coroV2InitGC(maxProcs int) {
+	if bdwgc.IsInitCalled() == 0 {
+		if c_getenv(c.Str("GC_MARKERS")) == nil && c_getenv(c.Str("GC_NPROCS")) == nil {
+			n := maxProcs
+			if n < 1 {
+				n = 1
+			}
+			online := coroV2NumCPU()
+			if online > 0 && n > online {
+				n = online
+			}
+			bdwgc.SetMarkersCount(c.Uint(n))
+		}
+		if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
+			bdwgc.SetFreeSpaceDivisor(1)
+		}
+		bdwgc.Init()
+	} else if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
+		bdwgc.SetFreeSpaceDivisor(1)
+	}
+}
+
 // RunCoroV2Main boots the Route B coroutine scheduler and executes mainEntry
 // (the compiler-generated __llgo_coro_main$async coroutine) as goroutine 1.
 func RunCoroV2Main(mainEntry unsafe.Pointer) {
 	maxProcs := coroV2DetectMaxProcs()
+	coroV2InitGC(maxProcs)
 	atomic.Store(&coroSysmonStop, 0)
 	sched := corov2.NewScheduler(maxProcs, corov2.Hooks{
 		Resume:  llgoCoroResume,
@@ -394,7 +473,8 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 }
 
 // -----------------------------------------------------------------------------
-// Compiler-called runtime hooks (18 total — vs 124 in v1!)
+// Compiler-called runtime hooks (remaining hooks live in corov2/hooks_llgo.go
+// so LLVM inlines channel/select/defer/frame operations directly).
 
 //go:linkname coroV2CurrentGHook __llgo_coro_current_g
 func coroV2CurrentGHook() unsafe.Pointer {
@@ -404,29 +484,7 @@ func coroV2CurrentGHook() unsafe.Pointer {
 //go:linkname coroV2AllocHook __llgo_coro_alloc
 func coroV2AllocHook(gp unsafe.Pointer, size, align uintptr) unsafe.Pointer {
 	g := (*corov2.G)(gp)
-	return g.Arena.Alloc(size, align, AllocU)
-}
-
-//go:linkname coroV2FreeHook __llgo_coro_free
-func coroV2FreeHook(gp, ptr unsafe.Pointer) {
-	g := (*corov2.G)(gp)
-	g.Arena.Free(ptr, nil)
-}
-
-//go:linkname coroV2PushFrameHook __llgo_coro_push_frame
-func coroV2PushFrameHook(gp, framePtr, hdl, desc unsafe.Pointer, line uint32) {
-	g := (*corov2.G)(gp)
-	f := (*corov2.Frame)(framePtr)
-	f.Handle = hdl
-	f.Parent = nil
-	f.Desc = (*corov2.FrameDesc)(desc)
-	f.Line = line
-	g.PushSuspendFrame(f)
-}
-
-//go:linkname coroV2YieldHook __llgo_coro_yield
-func coroV2YieldHook(gp unsafe.Pointer) {
-	(*corov2.G)(gp).MarkYield()
+	return g.AllocFrameSlow(size, align, AllocU)
 }
 
 //go:linkname coroV2SpawnHook __llgo_coro_spawn
@@ -451,142 +509,9 @@ func coroV2PanicStrHook(gp unsafe.Pointer, msg string) {
 	(*corov2.G)(gp).BeginPanic(errorString(msg))
 }
 
-//go:linkname coroV2GoexitHook __llgo_coro_goexit
-func coroV2GoexitHook(gp unsafe.Pointer) {
-	(*corov2.G)(gp).BeginGoexit()
-}
-
-//go:linkname coroV2ArmRecoverHook __llgo_coro_arm_recover
-func coroV2ArmRecoverHook(gp unsafe.Pointer) uintptr {
-	return (*corov2.G)(gp).ArmRecover()
-}
-
-//go:linkname coroV2BindRecoverHook __llgo_coro_bind_recover
-func coroV2BindRecoverHook(gp unsafe.Pointer) uintptr {
-	return (*corov2.G)(gp).BindRecover()
-}
-
-//go:linkname coroV2DisarmRecoverHook __llgo_coro_disarm_recover
-func coroV2DisarmRecoverHook(gp unsafe.Pointer, saved uintptr) {
-	(*corov2.G)(gp).DisarmRecover(saved)
-}
-
-//go:linkname coroV2RecoverHook __llgo_coro_recover
-func coroV2RecoverHook(gp unsafe.Pointer, token uintptr) any {
-	val, _ := (*corov2.G)(gp).TryRecover(token)
-	return val
-}
-
-//go:linkname coroV2PushTraceHook __llgo_coro_push_trace
-func coroV2PushTraceHook(gp, desc unsafe.Pointer, line uint32) {
-	g := (*corov2.G)(gp)
-	if g.Panicking != 0 && g.Goexiting == 0 {
-		g.PushTrace((*corov2.FrameDesc)(desc), line)
-	}
-}
-
-//go:linkname coroV2ChanSendStartHook __llgo_coro_chan_send_start
-func coroV2ChanSendStartHook(gp, chPtr, valPtr, waiterPtr unsafe.Pointer) int32 {
-	g := (*corov2.G)(gp)
-	ch := (*corov2.Chan)(chPtr)
-	w := (*corov2.Waiter)(waiterPtr)
-	done, closed := ch.SendStart(g, valPtr, w)
-	if closed {
-		return 2
-	}
-	if done {
-		return 1
-	}
-	return 0
-}
-
-//go:linkname coroV2ChanSendAfterHook __llgo_coro_chan_send_after
-func coroV2ChanSendAfterHook(waiterPtr unsafe.Pointer) int32 {
-	w := (*corov2.Waiter)(waiterPtr)
-	if w.Status.PanicOnWake() {
-		return 1
-	}
-	return 0
-}
-
-//go:linkname coroV2ChanRecvStartHook __llgo_coro_chan_recv_start
-func coroV2ChanRecvStartHook(gp, chPtr, dstPtr, waiterPtr unsafe.Pointer) int32 {
-	g := (*corov2.G)(gp)
-	ch := (*corov2.Chan)(chPtr)
-	w := (*corov2.Waiter)(waiterPtr)
-	recvOK, done := ch.RecvStart(g, dstPtr, w)
-	if !done {
-		return 0
-	}
-	if recvOK {
-		return 1
-	}
-	return 2
-}
-
-//go:linkname coroV2ChanRecvAfterHook __llgo_coro_chan_recv_after
-func coroV2ChanRecvAfterHook(waiterPtr unsafe.Pointer) bool {
-	w := (*corov2.Waiter)(waiterPtr)
-	return w.Status.RecvOK()
-}
-
-//go:linkname coroV2SelectTryHook __llgo_coro_select_try
-func coroV2SelectTryHook(gp, opsPtr unsafe.Pointer, n int, chosenOut *int, recvOKOut *bool) int32 {
-	g := (*corov2.G)(gp)
-	ops := unsafe.Slice((*corov2.SelectOp)(opsPtr), n)
-	chosen, recvOK, ok, sendClosed := corov2.SelectTry(g, ops)
-	if sendClosed {
-		return 2
-	}
-	if !ok {
-		*chosenOut = -1
-		*recvOKOut = false
-		return 0
-	}
-	*chosenOut = chosen
-	*recvOKOut = recvOK
-	return 1
-}
-
-//go:linkname coroV2SelectStartHook __llgo_coro_select_start
-func coroV2SelectStartHook(gp, opsPtr unsafe.Pointer, n int, statePtr, waitersPtr unsafe.Pointer, chosenOut *int, recvOKOut *bool) int32 {
-	g := (*corov2.G)(gp)
-	ops := unsafe.Slice((*corov2.SelectOp)(opsPtr), n)
-	waiters := unsafe.Slice((*corov2.Waiter)(waitersPtr), n)
-	state := (*corov2.SelectState)(statePtr)
-	chosen, recvOK, done, sendClosed := corov2.SelectStart(g, ops, state, waiters)
-	if sendClosed {
-		return 2
-	}
-	if !done {
-		return 0
-	}
-	*chosenOut = chosen
-	*recvOKOut = recvOK
-	return 1
-}
-
-//go:linkname coroV2SelectAfterHook __llgo_coro_select_after
-func coroV2SelectAfterHook(statePtr, waitersPtr unsafe.Pointer, n int, chosenOut *int, recvOKOut *bool) int32 {
-	waiters := unsafe.Slice((*corov2.Waiter)(waitersPtr), n)
-	corov2.SelectCleanup(waiters)
-	state := (*corov2.SelectState)(statePtr)
-	*chosenOut = state.Chosen
-	*recvOKOut = state.Status.RecvOK()
-	if state.Status.PanicOnWake() {
-		return 1
-	}
-	return 0
-}
-
 //go:linkname coroV2SleepStartHook __llgo_coro_sleep_start
 func coroV2SleepStartHook(gp unsafe.Pointer, durNs int64, timerPtr unsafe.Pointer) bool {
 	return coroSched.StartSleep((*corov2.G)(gp), durNs, (*corov2.Timer)(timerPtr))
-}
-
-//go:linkname coroV2SemaAcquireStartHook __llgo_coro_sema_acquire_start
-func coroV2SemaAcquireStartHook(gp, semPtr, waiterPtr unsafe.Pointer, lifo bool) bool {
-	return (*corov2.Sema)(semPtr).AcquireStart((*corov2.G)(gp), (*corov2.SemaWaiter)(waiterPtr), lifo)
 }
 
 //go:linkname coroV2SemaReleaseHook __llgo_coro_sema_release

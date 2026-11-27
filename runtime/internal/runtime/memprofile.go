@@ -1,5 +1,9 @@
 package runtime
 
+import (
+	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+)
+
 // MemProfileRecord describes allocations aggregated by size class.
 type MemProfileRecord struct {
 	ObjectSize                int64
@@ -25,76 +29,94 @@ func (r *MemProfileRecord) Stack() []uintptr {
 	return r.Stack0[:]
 }
 
-type memProfileBucket struct {
-	size uintptr
+const (
+	memProfileNumBuckets = 27
+	memProfileNumStripes = 16
+)
 
-	objects memProfileCounter
+var memProfileBucketSizes = [memProfileNumBuckets]uintptr{
+	16, 32, 64, 128, 256, 512, 1024, 2048, 4096,
+	8192, 16384, 32768, 65536, 131072, 262144, 524288,
+	1048576, 2097152, 4194304, 8388608, 16777216, 33554432,
+	67108864, 134217728, 268435456, 536870912, 1073741824,
 }
 
-var memProfileBuckets = [...]memProfileBucket{
-	{size: 16},
-	{size: 32},
-	{size: 64},
-	{size: 128},
-	{size: 256},
-	{size: 512},
-	{size: 1024},
-	{size: 2048},
-	{size: 4096},
-	{size: 8192},
-	{size: 16384},
-	{size: 32768},
-	{size: 65536},
-	{size: 131072},
-	{size: 262144},
-	{size: 524288},
-	{size: 1048576},
-	{size: 2097152},
-	{size: 4194304},
-	{size: 8388608},
-	{size: 16777216},
-	{size: 33554432},
-	{size: 67108864},
-	{size: 134217728},
-	{size: 268435456},
-	{size: 536870912},
-	{size: 1073741824},
+// Each stripe is padded to a full cache line multiple so concurrent allocator
+// threads/Ps never bounce a shared counter cache line.
+type memProfileStripe struct {
+	objects [memProfileNumBuckets]memProfileCounter
+	_pad    [64]byte
 }
 
-// Keep the bucket scan out of allocation call sites. Inlining it duplicates
-// the scan and atomic update in every small allocator wrapper, which makes
-// otherwise unrelated runtime backend changes perturb native binary size.
+var memProfileStripes [memProfileNumStripes]memProfileStripe
+
+func memProfileBucketIndex(size uintptr) int {
+	if size <= 16 {
+		return 0
+	}
+	v := uint64(size - 1)
+	if v >= 1<<30 {
+		return memProfileNumBuckets - 1
+	}
+	idx := 0
+	if v >= 1<<16 {
+		v >>= 16
+		idx += 16
+	}
+	if v >= 1<<8 {
+		v >>= 8
+		idx += 8
+	}
+	if v >= 1<<4 {
+		v >>= 4
+		idx += 4
+	}
+	if v >= 1<<2 {
+		v >>= 2
+		idx += 2
+	}
+	if v >= 1<<1 {
+		idx += 1
+	}
+	// v originally > 15 so log2(size-1) >= 4; bucket 0 is <=16, bucket 1 is <=32, etc.
+	idx -= 3
+	if idx < 0 {
+		return 0
+	}
+	if idx >= memProfileNumBuckets {
+		return memProfileNumBuckets - 1
+	}
+	return idx
+}
+
+// Keep the bucket update out of allocation call sites so allocator wrappers
+// stay compact. Uses branchless O(1) log2 size-class lookup and non-escaping
+// stack-address stripe hashing (via c.Alloca) to eliminate multi-core
+// cache-line contention on AllocU/AllocZ.
 //
 //go:noinline
 func recordMemProfileAlloc(size uintptr) {
 	if size == 0 {
 		return
 	}
-	size = memProfileSizeClass(size)
-	for i := range memProfileBuckets {
-		b := &memProfileBuckets[i]
-		if b.size == size {
-			memProfileAddObject(&b.objects)
-			return
-		}
-	}
+	idx := memProfileBucketIndex(size)
+	stripe := (uintptr(c.Alloca(1)) >> 14) & (memProfileNumStripes - 1)
+	memProfileAddObject(&memProfileStripes[stripe].objects[idx])
 }
 
 func memProfileSizeClass(size uintptr) uintptr {
-	if size <= 16 {
-		return 16
-	}
-	for _, b := range memProfileBuckets {
-		if size <= b.size {
-			return b.size
-		}
-	}
-	return memProfileBuckets[len(memProfileBuckets)-1].size
+	return memProfileBucketSizes[memProfileBucketIndex(size)]
 }
 
 func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
-	for i := range memProfileBuckets {
-		if memProfileLoadObjects(&memProfileBuckets[i].objects) != 0 {
+	var totals [memProfileNumBuckets]memProfileCounter
+	for idx := 0; idx < memProfileNumBuckets; idx++ {
+		var sum memProfileCounter
+		for s := 0; s < memProfileNumStripes; s++ {
+			sum += memProfileLoadObjects(&memProfileStripes[s].objects[idx])
+		}
+		totals[idx] = sum
+		if sum != 0 {
 			n++
 		}
 	}
@@ -102,15 +124,15 @@ func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 		return n, false
 	}
 	j := 0
-	for i := range memProfileBuckets {
-		b := &memProfileBuckets[i]
-		objects := memProfileLoadObjects(&b.objects)
+	for idx := 0; idx < memProfileNumBuckets; idx++ {
+		objects := totals[idx]
 		if objects == 0 {
 			continue
 		}
+		sz := memProfileBucketSizes[idx]
 		p[j] = MemProfileRecord{
-			ObjectSize:   int64(b.size),
-			AllocBytes:   int64(uint64(b.size) * uint64(objects)),
+			ObjectSize:   int64(sz),
+			AllocBytes:   int64(uint64(sz) * uint64(objects)),
 			AllocObjects: int64(objects),
 		}
 		j++
