@@ -18,6 +18,7 @@ package build
 
 import (
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
 
@@ -250,7 +251,7 @@ func runPackageJob(index int, run func(index int) error) (err error) {
 			if recovered, ok := value.(error); ok {
 				err = recovered
 			} else {
-				err = fmt.Errorf("package job %d panicked: %v", index, value)
+				err = fmt.Errorf("package job %d panicked: %v\n%s", index, value, debug.Stack())
 			}
 		}
 	}()

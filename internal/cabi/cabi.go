@@ -116,7 +116,13 @@ func (p *Transformer) SetSkipFuncs(names []string) {
 }
 
 func (p *Transformer) shouldSkipFunc(name string) bool {
-	if name == "" || len(p.skipFns) == 0 {
+	if name == "" {
+		return false
+	}
+	if strings.HasPrefix(name, "llvm.") {
+		return true
+	}
+	if len(p.skipFns) == 0 {
 		return false
 	}
 	_, ok := p.skipFns[name]
@@ -152,7 +158,11 @@ func (p *Transformer) TransformModule(path string, m llvm.Module) {
 		for !bb.IsNil() {
 			instr := bb.FirstInstruction()
 			for !instr.IsNil() {
-				if call := instr.IsACallInst(); !call.IsNil() {
+				call := instr.IsACallInst()
+				if call.IsNil() {
+					call = instr.IsAInvokeInst()
+				}
+				if !call.IsNil() {
 					if p.shouldSkipCall(call) {
 						instr = llvm.NextInstruction(instr)
 						continue
@@ -413,11 +423,25 @@ func (p *Transformer) transformFunc(m llvm.Module, fn llvm.Value) bool {
 
 	if !fn.IsDeclaration() {
 		p.transformFuncBody(m, ctx, &info, fn, nfn, nft)
+		if pers := m.NamedFunction("__gcc_personality_v0"); !pers.IsNil() && funcHasLandingPad(nfn) {
+			nfn.SetPersonality(pers)
+		}
 	}
 
 	fn.ReplaceAllUsesWith(nfn)
 	fn.EraseFromParentAsFunction()
 	return true
+}
+
+func funcHasLandingPad(fn llvm.Value) bool {
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for ins := bb.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+			if ins.InstructionOpcode() == llvm.LandingPad {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func loadIndirectParam(b llvm.Builder, info *TypeInfo, ptr llvm.Value) llvm.Value {
@@ -759,10 +783,13 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
 		}
 	}
 	if info.Type.IsFunctionVarArg() {
-		// CallBase stores the callee as its final operand. LLGo does not emit
-		// operand bundles here, so the operands between the fixed parameters
-		// and the callee are exactly the already-promoted C varargs.
-		for i, n := operandCount, call.OperandsCount()-1; i < n; i++ {
+		// CallBase stores the callee as its final operand (and InvokeInst also
+		// has normal/unwind basic block operands right before the callee).
+		tailOperands := 1
+		if !call.IsAInvokeInst().IsNil() {
+			tailOperands = 3
+		}
+		for i, n := operandCount, call.OperandsCount()-tailOperands; i < n; i++ {
 			nparams = append(nparams, call.Operand(i))
 		}
 	}
@@ -788,10 +815,32 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
 		copyClosureEnvCallAttrs(call, replacement, paramMap)
 	}
 
+	isInvoke := !call.IsAInvokeInst().IsNil()
+	var normalDest, unwindDest llvm.BasicBlock
+	if isInvoke {
+		normalDest = call.Successor(0)
+		unwindDest = call.Successor(1)
+	}
+	emitCall := func(args []llvm.Value) llvm.Value {
+		if isInvoke {
+			return b.CreateInvoke(nft, nfn, args, normalDest, unwindDest, "")
+		}
+		return llvm.CreateCall(b, nft, nfn, args)
+	}
+	setPostCallInsertPoint := func() {
+		if isInvoke {
+			if firstNormal := normalDest.FirstInstruction(); !firstNormal.IsNil() {
+				b.SetInsertPointBefore(firstNormal)
+			} else {
+				b.SetInsertPointAtEnd(normalDest)
+			}
+		}
+	}
+
 	var instr llvm.Value
 	switch info.Return.Kind {
 	case AttrVoid:
-		loweredCall := llvm.CreateCall(b, nft, nfn, nparams)
+		loweredCall := emitCall(nparams)
 		updateCallAttr(loweredCall)
 		if info.Return.Type.TypeKind() == llvm.VoidTypeKind {
 			instr = loweredCall
@@ -802,18 +851,20 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
 		}
 	case AttrPointer:
 		ret := createAlloca(info.Return.nativeType())
-		call := llvm.CreateCall(b, nft, nfn, append([]llvm.Value{ret}, nparams...))
-		updateCallAttr(call)
+		loweredCall := emitCall(append([]llvm.Value{ret}, nparams...))
+		updateCallAttr(loweredCall)
+		setPostCallInsertPoint()
 		instr = aggregateFromNative(b, info.Return, b.CreateLoad(info.Return.nativeType(), ret, ""))
 	case AttrWidthType, AttrWidthType2:
-		ret := llvm.CreateCall(b, nft, nfn, nparams)
-		updateCallAttr(ret)
 		ptr := createAlloca(nft.ReturnType())
+		ret := emitCall(nparams)
+		updateCallAttr(ret)
+		setPostCallInsertPoint()
 		b.CreateStore(ret, ptr)
 		pret := b.CreateBitCast(ptr, llvm.PointerType(info.Return.nativeType(), 0), "")
 		instr = aggregateFromNative(b, info.Return, b.CreateLoad(info.Return.nativeType(), pret, ""))
 	default:
-		instr = llvm.CreateCall(b, nft, nfn, nparams)
+		instr = emitCall(nparams)
 		updateCallAttr(instr)
 	}
 	call.ReplaceAllUsesWith(instr)

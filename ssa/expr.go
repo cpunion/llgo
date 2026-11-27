@@ -1005,7 +1005,7 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
 		case vkClosure:
 			// TODO(xsw): change type should be a noop instruction
 			convType := func() Expr {
-				r := Expr{llvm.CreateAlloca(b.impl, t.ll), b.Prog.Pointer(t)}
+				r := b.AllocaT(t)
 				b.Store(r, x)
 				return b.Load(r)
 			}
@@ -1047,7 +1047,7 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
 		if x.impl.Type().String() == t.ll.String() {
 			ret.impl = x.impl
 		} else {
-			ptr := llvm.CreateAlloca(b.impl, t.ll)
+			ptr := b.AllocaT(t).impl
 			b.impl.CreateStore(x.impl, ptr)
 			ret.impl = llvm.CreateLoad(b.impl, t.ll, ptr)
 		}
@@ -1402,19 +1402,26 @@ func (b Builder) MakeClosure(fn Expr, bindings []Expr) Expr {
 	prog := b.Prog
 	sig := fn.raw.Type.(*types.Signature)
 	data := prog.Nil(prog.VoidPtr()).impl
-	if entry := b.Pkg.FuncOf(fn.impl.Name()); entry != nil && entry.NeedsEnv() {
-		tctx := prog.Elem(entry.EnvType())
-		rawCtx := tctx.raw.Type.Underlying().(*types.Struct)
-		if len(bindings) != rawCtx.NumFields() {
-			panic("ssa: closure environment binding count mismatch")
+	if entry := b.Pkg.FuncOf(fn.impl.Name()); entry != nil {
+		if orig := entry.CoroV2OrigSig(); orig != nil {
+			sig = orig
 		}
-		if prog.SizeOf(tctx) == 0 {
-			// A required environment must remain distinguishable from a no-env
-			// entry. Heap zero-sized allocations use the module-wide non-nil
-			// sentinel.
-			data = b.Alloc(tctx, true).impl
-		} else {
-			data = b.aggregateAllocU(tctx, llvmFields(bindings, rawCtx, b)...)
+		if entry.NeedsEnv() {
+			tctx := prog.Elem(entry.EnvType())
+			rawCtx := tctx.raw.Type.Underlying().(*types.Struct)
+			if len(bindings) != rawCtx.NumFields() {
+				panic("ssa: closure environment binding count mismatch")
+			}
+			if prog.SizeOf(tctx) == 0 {
+				// A required environment must remain distinguishable from a no-env
+				// entry. Heap zero-sized allocations use the module-wide non-nil
+				// sentinel.
+				data = b.Alloc(tctx, true).impl
+			} else {
+				data = b.aggregateAllocU(tctx, llvmFields(bindings, rawCtx, b)...)
+			}
+		} else if len(bindings) != 0 {
+			panic("ssa: closure bindings supplied to a no-env function")
 		}
 	} else if len(bindings) != 0 {
 		panic("ssa: closure bindings supplied to a no-env function")
@@ -1486,7 +1493,12 @@ func (b Builder) Call(fn Expr, args ...Expr) (ret Expr) {
 		reflectCheck = b.checkReflect(fn, args)
 	}
 	ret.Type = b.Prog.retType(sig)
-	ret.impl = llvm.CreateCall(b.impl, ll, fn.impl, llvmParamsEx(data, args, sig.Params(), b))
+	callArgs := llvmParamsEx(data, args, sig.Params(), b)
+	if b.shouldEmitCoroV2Invoke(fn) {
+		ret.impl = b.emitCoroV2Invoke(ll, fn.impl, callArgs)
+	} else {
+		ret.impl = llvm.CreateCall(b.impl, ll, fn.impl, callArgs)
+	}
 	b.setNativeCallConv(ret.impl, fn)
 	if reflectCheck.Kind&ReflectMethodByName != 0 && reflectCheck.Name == "" {
 		nameArgIndex := len(args) - 1

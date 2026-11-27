@@ -30,6 +30,7 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/xgo-dev/llgo/internal/corov2"
 	"github.com/xgo-dev/llgo/internal/genmethod"
 	llssa "github.com/xgo-dev/llgo/ssa"
 )
@@ -692,14 +693,23 @@ func (p *context) funcOf(fn *ssa.Function) (aFn llssa.Function, pyFn llssa.PyObj
 		}
 	default:
 		pkg := p.pkg
-		if aFn = pkg.FuncOf(name); aFn == nil {
+		isCoroAsync := ftype == goFunc && p.coroV2FuncIsAsync(fn)
+		declName := name
+		if isCoroAsync {
+			declName = name + "$async"
+		}
+		if aFn = pkg.FuncOf(declName); aFn == nil {
 			if len(fn.FreeVars) > 0 {
 				return nil, nil, ignoredFunc
 			}
 			sig := p.patchType(fn.Signature).(*types.Signature)
 			// Source env-bearing bodies are created by compileFuncDecl before
 			// lowering. Imported declarations cannot reconstruct //llgo:env.
-			aFn = pkg.NewFuncEx(name, sig, llssa.Background(ftype), false, p.needsLinkOnce(fn))
+			if isCoroAsync {
+				aFn = pkg.NewCoroV2Func(declName, sig, nil, p.needsLinkOnce(fn))
+			} else {
+				aFn = pkg.NewFuncEx(name, sig, llssa.Background(ftype), false, p.needsLinkOnce(fn))
+			}
 			if disableInline {
 				aFn.Inline(llssa.NoInline)
 			}
@@ -1234,7 +1244,18 @@ type CallerTracking struct {
 	base        map[*ssa.Package]map[*ssa.Function]bool
 	extended    map[*ssa.Package]callerTrackingFuncSets
 	recover     *recoverFacts
+	coroV2      *corov2.Analyzer
 	precomputed bool
+}
+
+func (c *CallerTracking) coroV2Analyzer() *corov2.Analyzer {
+	if c == nil {
+		return corov2.NewAnalyzer()
+	}
+	if c.coroV2 == nil {
+		c.coroV2 = corov2.NewAnalyzer()
+	}
+	return c.coroV2
 }
 
 // Precompute resolves caller-tracking and recover data before package backends
@@ -2504,6 +2525,9 @@ func collectMethodNilDerefChecks(fn *ssa.Function, receiverChecks *ReceiverNilCh
 func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallCommon, ds *explicitDeferStack) (ret llssa.Expr) {
 	p.recordCallerLocationForCall(b, call)
 	p.emitPCLineLabel(b, call.Pos())
+	if r, handled := p.coroV2TryCall(b, act, call); handled {
+		return r
+	}
 	cv := call.Value
 	mayRecover := p.callMayRecover(cv)
 	if mthd := call.Method; mthd != nil {

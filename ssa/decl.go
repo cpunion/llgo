@@ -330,6 +330,11 @@ type aFunction struct {
 	gcRootFrame Expr
 	gcRootPrev  Expr
 
+	coroV2            *CoroV2Builder
+	coroV2Lpad        llvm.BasicBlock
+	coroV2ParamOffset int
+	coroV2OrigSig     *types.Signature
+
 	diFunc DIFunction
 }
 
@@ -461,11 +466,46 @@ func (p Function) Name() string {
 
 // Params returns the function's ith parameter.
 func (p Function) Param(i int) Expr {
-	physical := i
+	idx := i + p.coroV2ParamOffset
+	physical := idx
 	if p.env != nil {
 		physical++
 	}
-	return Expr{p.impl.Param(physical), p.params[i]}
+	return Expr{p.impl.Param(physical), p.params[idx]}
+}
+
+// CoroV2GParam returns the hidden $g parameter (index 0) of an Async function.
+func (p Function) CoroV2GParam() Expr {
+	physical := 0
+	if p.env != nil {
+		physical++
+	}
+	return Expr{p.impl.Param(physical), p.Prog.VoidPtr()}
+}
+
+// CoroV2ResParam returns the hidden $res parameter (index 1) of an Async function.
+func (p Function) CoroV2ResParam() Expr {
+	physical := 1
+	if p.env != nil {
+		physical++
+	}
+	return Expr{p.impl.Param(physical), p.Prog.VoidPtr()}
+}
+
+// CoroV2OrigSig returns the original Go signature of an Async function (or nil).
+func (p Function) CoroV2OrigSig() *types.Signature {
+	return p.coroV2OrigSig
+}
+
+// CoroV2Builder returns the active CoroV2Builder attached to p, if any.
+func (p Function) CoroV2() *CoroV2Builder {
+	return p.coroV2
+}
+
+// SetCoroV2Lpad attaches the cleanup landingpad block used for Plain calls
+// invoked from inside this Async coroutine.
+func (p Function) SetCoroV2Lpad(lpad llvm.BasicBlock) {
+	p.coroV2Lpad = lpad
 }
 
 // NeedsEnv reports whether the physical function entry takes a compiler-owned

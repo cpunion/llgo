@@ -301,6 +301,42 @@ func isAlwaysSuspendFunc(fn *ssa.Function) bool {
 	return false
 }
 
+// IsRuntimeCorePkg reports whether pkgPath is a low-level LLGo runtime core
+// package that executes underneath the coroutine scheduler (so its own
+// functions and internal hooks always use the Plain ABI).
+func IsRuntimeCorePkg(pkgPath string) bool {
+	if pkgPath == "" {
+		return false
+	}
+	return strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/corov2") ||
+		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/clite") ||
+		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/sync") ||
+		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/thread") ||
+		pkgPath == "github.com/xgo-dev/llgo/runtime/abi" ||
+		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/abi/") ||
+		pkgPath == "github.com/xgo-dev/llgo/runtime/internal/runtime" ||
+		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/runtime/")
+}
+
+func funcPkgPath(fn *ssa.Function) string {
+	if fn == nil {
+		return ""
+	}
+	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
+		return fn.Pkg.Pkg.Path()
+	}
+	if orig := fn.Origin(); orig != nil && orig.Pkg != nil && orig.Pkg.Pkg != nil {
+		return orig.Pkg.Pkg.Path()
+	}
+	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
+		return obj.Pkg().Path()
+	}
+	if parent := fn.Parent(); parent != nil {
+		return funcPkgPath(parent)
+	}
+	return ""
+}
+
 func isNeverSuspendFunc(fn *ssa.Function) bool {
 	if fn == nil {
 		return true
@@ -308,18 +344,7 @@ func isNeverSuspendFunc(fn *ssa.Function) bool {
 	if hasFuncDirective(fn, "llgo:nosuspend") {
 		return true
 	}
-	if fn.Pkg == nil || fn.Pkg.Pkg == nil {
-		return false
-	}
-	pkgPath := fn.Pkg.Pkg.Path()
-	if strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/corov2") ||
-		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/clite") ||
-		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/sync") ||
-		strings.HasPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/thread") ||
-		pkgPath == "github.com/xgo-dev/llgo/runtime/internal/runtime" {
-		return true
-	}
-	return false
+	return IsRuntimeCorePkg(funcPkgPath(fn))
 }
 
 func hasFuncDirective(fn *ssa.Function, name string) bool {

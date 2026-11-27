@@ -42,6 +42,18 @@ type Frame struct {
 	Line   uint32
 }
 
+// savedPanic captures an outer panic/Goexit across a deferred call so normal
+// Async calls inside the deferred function see g.Panicking == 0 while recover()
+// can still inspect and consume the outer panic.
+type savedPanic struct {
+	panicking uint8
+	goexiting uint8
+	recovered bool
+	token     uintptr
+	val       any
+	trace     []TraceFrame
+}
+
 // G holds all per-goroutine execution state. Hot fields checked by compiled
 // code (Preempt, Panicking, Goexiting, Completed) are pinned at the top of
 // the struct so LLVM loads them with small immediate offsets from %g.
@@ -62,10 +74,12 @@ type G struct {
 	SuspendTail *Frame
 
 	// Panic / recover / traceback state.
-	PanicVal     any
-	RecoverToken uintptr
-	NextToken    uintptr
-	PanicTrace   []TraceFrame
+	PanicVal            any
+	RecoverToken        uintptr
+	PendingRecoverToken uintptr
+	NextToken           uintptr
+	PanicTrace          []TraceFrame
+	deferPanics         []savedPanic
 
 	// Scheduler bookkeeping.
 	ID        uint64
@@ -146,9 +160,92 @@ func (g *G) AllocRecoverToken() uintptr {
 	return g.NextToken
 }
 
+// ArmRecover suspends any active outer panic/Goexit on g.deferPanics and arms
+// a fresh recover token for the upcoming direct deferred call. Clearing
+// g.Panicking during the defer body ensures ordinary Async calls inside the
+// deferred function do not falsely observe the outer panic as a new unwind.
+func (g *G) ArmRecover() uintptr {
+	sp := savedPanic{
+		panicking: g.Panicking,
+		goexiting: g.Goexiting,
+		val:       g.PanicVal,
+		trace:     g.PanicTrace,
+	}
+	if g.Panicking != 0 && g.Goexiting == 0 {
+		tok := g.AllocRecoverToken()
+		sp.token = tok
+		g.RecoverToken = tok
+		g.PendingRecoverToken = tok
+	} else {
+		g.RecoverToken = 0
+		g.PendingRecoverToken = 0
+	}
+	g.deferPanics = append(g.deferPanics, sp)
+	g.Panicking = 0
+	g.Goexiting = 0
+	g.PanicVal = nil
+	g.PanicTrace = nil
+	return uintptr(len(g.deferPanics))
+}
+
+// BindRecover claims the pending recover token at the entry of a deferred
+// function that contains a recover() call. Clearing PendingRecoverToken here
+// ensures nested calls made by that deferred function cannot recover the outer
+// panic.
+func (g *G) BindRecover() uintptr {
+	tok := g.PendingRecoverToken
+	g.PendingRecoverToken = 0
+	return tok
+}
+
+// DisarmRecover restores or supersedes the outer panic/Goexit after a deferred
+// call finishes.
+func (g *G) DisarmRecover(_ uintptr) {
+	g.PendingRecoverToken = 0
+	n := len(g.deferPanics)
+	if n == 0 {
+		g.RecoverToken = 0
+		return
+	}
+	sp := g.deferPanics[n-1]
+	g.deferPanics = g.deferPanics[:n-1]
+
+	if g.Panicking != 0 {
+		// Deferred call raised a new panic (or Goexit), which supersedes sp.
+		g.RecoverToken = 0
+		return
+	}
+	if sp.recovered {
+		// Outer panic was recovered by this deferred call.
+		g.RecoverToken = 0
+		return
+	}
+	// Deferred call returned normally without recovering: restore outer unwind.
+	g.Panicking = sp.panicking
+	g.Goexiting = sp.goexiting
+	g.PanicVal = sp.val
+	g.PanicTrace = sp.trace
+	g.RecoverToken = 0
+}
+
 // TryRecover implements Go's recover() builtin for a deferred call holding token.
 func (g *G) TryRecover(token uintptr) (any, bool) {
-	if g.Panicking == 0 || g.Goexiting != 0 || token == 0 || g.RecoverToken != token {
+	if token == 0 {
+		return nil, false
+	}
+	if n := len(g.deferPanics); n > 0 {
+		sp := &g.deferPanics[n-1]
+		if sp.panicking != 0 && sp.goexiting == 0 && !sp.recovered && sp.token == token {
+			val := sp.val
+			sp.recovered = true
+			sp.val = nil
+			sp.trace = nil
+			g.RecoverToken = 0
+			return val, true
+		}
+		return nil, false
+	}
+	if g.Panicking == 0 || g.Goexiting != 0 || g.RecoverToken != token {
 		return nil, false
 	}
 	val := g.PanicVal

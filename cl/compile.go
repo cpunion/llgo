@@ -32,6 +32,7 @@ import (
 
 	"github.com/xgo-dev/llgo/cl/blocks"
 	"github.com/xgo-dev/llgo/cl/ssawrap"
+	"github.com/xgo-dev/llgo/internal/corov2"
 	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/genmethod"
 	"github.com/xgo-dev/llgo/internal/goembed"
@@ -77,6 +78,8 @@ type Options struct {
 	// ReceiverNilChecks retains pointer-method selection semantics erased
 	// during Go SSA construction. It is collected from checked source info.
 	ReceiverNilChecks *ReceiverNilChecks
+	// CoroV2 enables Route B minimal stackless LLVM coroutine lowering.
+	CoroV2 bool
 }
 
 // SetDebug sets debug flags.
@@ -222,6 +225,10 @@ type context struct {
 	staticInitStores  map[*ssa.Store]none
 	staticInitInstrs  map[ssa.Instruction]none
 	locality          localityLowering
+
+	coroV2Analyzer *corov2.Analyzer
+	coroV2         *coroV2FuncState
+	coroV2GoSeq    int
 }
 
 func (p *context) rewriteValue(name string) (string, bool) {
@@ -601,7 +608,12 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		block.Succs[0], block.Succs[1] = block.Succs[1], block.Succs[0]
 	}
 
-	fn := pkg.FuncOf(name)
+	isCoroAsync := p.coroV2FuncIsAsync(f)
+	declName := name
+	if isCoroAsync {
+		declName = name + "$async"
+	}
+	fn := pkg.FuncOf(declName)
 	hasFreeVars := len(f.FreeVars) > 0
 	elideFreeVarEnv := p.canElideZeroSizedClosureEnv(f)
 	hasExplicitEnv := false
@@ -626,18 +638,23 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 	}
 	if fn != nil {
 		if fn.NeedsEnv() != hasCtx {
-			panic("conflicting closure environment ABI for " + name)
+			panic("conflicting closure environment ABI for " + declName)
 		}
 		if fn.HasBody() {
 			return fn, nil, goFunc
 		}
 	}
 	if fn == nil {
-		if hasCtx {
+		if isCoroAsync {
+			fn = pkg.NewCoroV2Func(declName, sig, ctx, p.needsLinkOnce(f))
+		} else if hasCtx {
 			fn = pkg.NewEnvFunc(name, sig, llssa.Background(ftype), ctx, p.needsLinkOnce(f))
 		} else {
 			fn = pkg.NewFuncEx(name, sig, llssa.Background(ftype), false, p.needsLinkOnce(f))
 		}
+	}
+	if p.coroV2Enabled() && !isCoroAsync && p.coroV2NeedsAsyncThunk(pkgTypes, f, sig, isInit) {
+		pkg.EmitCoroV2PlainThunk(name+"$async", sig, fn, ctx, p.needsLinkOnce(f))
 	}
 	if p.prog.Target().GOARCH == "wasm" {
 		if decl, ok := f.Syntax().(*ast.FuncDecl); ok {
@@ -702,8 +719,10 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			oldRecoverSlots, oldImplicitDeferResults := p.recoverSlots, p.implicitDeferResults
 			oldGCRoots, oldGCClosureRoot := p.gcRoots, p.gcClosureRoot
 			oldSafepointEntry, oldSafepoints := p.safepointEntry, p.safepoints
+			oldCoroV2 := p.coroV2
 			p.fn = fn
 			p.goFn = f
+			p.coroV2 = nil
 			p.callerFrameMark = llssa.Nil
 			p.locality.function = localityFunction{}
 			p.state = state // restore pkgState when compiling funcBody
@@ -720,6 +739,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.implicitDeferResults = oldImplicitDeferResults
 				p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosureRoot
 				p.safepointEntry, p.safepoints = oldSafepointEntry, oldSafepoints
+				p.coroV2 = oldCoroV2
 			}()
 			p.phis = nil
 			if dbgSymsEnabled {
@@ -742,6 +762,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(f, p.options.ReceiverNilChecks)
 			p.prepareCooperativeSafepoints(f, isCgo)
 			p.prepareGCRoots(f, hasCtx)
+			if isCoroAsync && !isCgo {
+				p.beginCoroV2Func(b, fn, f, sig)
+			}
 			p.initGCRoots(b, f)
 			off := make([]int, len(f.Blocks))
 			if isCgo {
@@ -770,6 +793,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			for _, phi := range p.phis {
 				phi()
+			}
+			if isCoroAsync && !isCgo {
+				p.finishCoroV2Func(b, f)
 			}
 			for _, childInit := range childInits {
 				childInit()
@@ -1046,7 +1072,7 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	if block.Index == 0 {
 		p.prepareImplicitDeferResults(b, block.Parent())
 	}
-	if block.Index == 0 && p.functionUsesRecover(block.Parent()) {
+	if block.Index == 0 && p.functionUsesRecover(block.Parent()) && p.coroV2 == nil {
 		b.BindRecoverFrame()
 	}
 	if block.Index == 0 {
@@ -1092,9 +1118,13 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 			p.emitCooperativeSafepoint(b)
 		}
 		if i == 1 && doModInit && p.state == pkgInPatch { // in patch package but no pkgFNoOldInit
-			initFnNameOld := initFnNameOfHasPatch(p.fn.Name())
-			fnOld := pkg.NewFunc(initFnNameOld, llssa.NoArgsNoRet, llssa.InC)
-			b.Call(fnOld.Expr)
+			if p.coroV2Enabled() {
+				p.coroV2CallHasPatchInit(b)
+			} else {
+				initFnNameOld := initFnNameOfHasPatch(p.fn.Name())
+				fnOld := pkg.NewFunc(initFnNameOld, llssa.NoArgsNoRet, llssa.InC)
+				b.Call(fnOld.Expr)
+			}
 		}
 		if isCgoCfunc || isCgoC2 || isCgoCmacro {
 			switch instr := instr.(type) {
@@ -1624,7 +1654,11 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			b.AssertNilDeref(x)
 		}
 		if v.Op == token.ARROW {
-			ret = b.Recv(x, v.CommaOk)
+			if p.coroV2 != nil {
+				ret = p.coroV2Recv(b, v)
+			} else {
+				ret = b.Recv(x, v.CommaOk)
+			}
 		} else {
 			if v.Op == token.MUL {
 				if t := p.type_(v.Type(), llssa.InGo); t.RawType() != nil && p.prog.SizeOf(t) == 0 {
@@ -1813,6 +1847,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		size := p.compileValue(b, v.Size)
 		ret = b.MakeChan(p.type_(t, llssa.InGo), size)
 	case *ssa.Select:
+		if p.coroV2 != nil {
+			ret = p.coroV2Select(b, v)
+			break
+		}
 		states := make([]*llssa.SelectState, len(v.States))
 		for i, s := range v.States {
 			states[i] = &llssa.SelectState{
@@ -2248,9 +2286,14 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 			store.SetVolatile(true)
 		}
 	case *ssa.Jump:
+		p.coroV2MaybePreemptBackEdge(v.Block().Index, v.Block().Succs, v.Pos())
 		jmpb := p.jumpTo(v)
 		b.Jump(jmpb)
 	case *ssa.Return:
+		if p.coroV2 != nil {
+			p.coroV2Return(b, v)
+			return
+		}
 		runDefers := p.returnNeedsImplicitRunDefers(v)
 		if runDefers {
 			p.spillImplicitDeferResults(b, v)
@@ -2284,6 +2327,7 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		p.leaveExportedLocalContext(b)
 		b.Return(results...)
 	case *ssa.If:
+		p.coroV2MaybePreemptBackEdge(v.Block().Index, v.Block().Succs, v.Pos())
 		fn := p.fn
 		cond := p.compileValue(b, v.Cond)
 		succs := v.Block().Succs
@@ -2298,6 +2342,10 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		b.MapUpdate(m, key, val)
 	case *ssa.Defer:
 		p.checkMethodCallReceiver(b, &v.Call)
+		if p.coroV2 != nil {
+			p.coroV2Defer(b, v)
+			return
+		}
 		if v.DeferStack != nil {
 			p.callDeferStack(b, p.blkInfos[v.Block().Index].Kind, &v.Call, v.DeferStack, v.Parent())
 			return
@@ -2305,12 +2353,24 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		p.call(b, p.blkInfos[v.Block().Index].Kind, &v.Call)
 	case *ssa.Go:
 		p.checkMethodCallReceiver(b, &v.Call)
+		if p.coroV2Enabled() {
+			p.coroV2Go(b, v)
+			return
+		}
 		p.call(b, llssa.Go, &v.Call)
 	case *ssa.RunDefers:
+		if p.coroV2 != nil {
+			p.coroV2RunDefers(b, v)
+			return
+		}
 		p.recordPanicLocation(b, v.Pos())
 		p.emitPCLineLabel(b, p.deferRunPos(v.Pos()))
 		b.RunDefers()
 	case *ssa.Panic:
+		if p.coroV2 != nil {
+			p.coroV2Panic(b, v)
+			return
+		}
 		arg := p.compileValue(b, v.X)
 		p.recordPanicLocation(b, v.Pos())
 		// panic is not a Call instruction, so callEx's statement anchor
@@ -2320,6 +2380,10 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		p.emitPCLineLabel(b, v.Pos())
 		b.Panic(arg)
 	case *ssa.Send:
+		if p.coroV2 != nil {
+			p.coroV2Send(b, v)
+			return
+		}
 		ch := p.compileValue(b, v.Chan)
 		x := p.compileValue(b, v.X)
 		p.recordPanicSite(b, v.Pos())
@@ -2376,6 +2440,11 @@ func (p *context) compileValue(b llssa.Builder, v ssa.Value) llssa.Expr {
 	case *ssa.Function:
 		if _, _, ftype := p.funcName(v); ftype == llgoInstr {
 			v = ssawrap.MakeCallWrapper(p.goProg, v)
+		}
+		if p.coroV2Enabled() {
+			if expr, ok := p.coroV2FuncVal(v); ok {
+				return expr
+			}
 		}
 		aFn, pyFn, _ := p.compileFunction(v)
 		if aFn != nil {
@@ -2788,6 +2857,7 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
 		funcs:            make(map[*ssa.Function]llssa.Function),
 		linkOnceFns:      make(map[*ssa.Function]none),
 		recoverFacts:     ct.recoverAnalysis(),
+		coroV2Analyzer:   ct.coroV2Analyzer(),
 		addrOfFieldAddrs: collectAddrOfFieldSelectors(files),
 		loaded: map[*types.Package]*pkgInfo{
 			types.Unsafe: {kind: PkgDeclOnly}, // TODO(xsw): PkgNoInit or PkgDeclOnly?

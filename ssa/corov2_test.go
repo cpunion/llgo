@@ -42,10 +42,10 @@ func TestCoroV2EagerStartSyncAsyncAndUnwindExecution(t *testing.T) {
 	leafFn.MakeBlocks(1)
 	lb := leafFn.NewBuilder()
 	lb.SetBlock(leafFn.Block(0))
-	lc := lb.BeginCoroV2(leafFn, leafFn.Param(0), leafFn.Param(1), llvm.Value{}, false)
+	lc := lb.BeginCoroV2(leafFn, leafFn.CoroV2GParam(), leafFn.CoroV2ResParam(), llvm.Value{}, false)
 
-	xVal := leafFn.Param(2).impl
-	doSusp := leafFn.Param(3).impl
+	xVal := leafFn.Param(0).impl
+	doSusp := leafFn.Param(1).impl
 	suspBlk := prog.ctx.AddBasicBlock(leafFn.impl, "leaf.susp")
 	calcBlk := prog.ctx.AddBasicBlock(leafFn.impl, "leaf.calc")
 	cond := lb.impl.CreateICmp(llvm.IntNE, doSusp, llvm.ConstInt(i64Ty, 0, false), "want_susp")
@@ -74,11 +74,11 @@ func TestCoroV2EagerStartSyncAsyncAndUnwindExecution(t *testing.T) {
 	callerFn.MakeBlocks(1)
 	cb := callerFn.NewBuilder()
 	cb.SetBlock(callerFn.Block(0))
-	cc := cb.BeginCoroV2(callerFn, callerFn.Param(0), callerFn.Param(1), llvm.Value{}, true)
+	cc := cb.BeginCoroV2(callerFn, callerFn.CoroV2GParam(), callerFn.CoroV2ResParam(), llvm.Value{}, true)
 
 	childRes := cc.EntryAlloca(i64Ty, "child.res")
 	childHdl := cb.impl.CreateCall(leafFn.Type.ll, leafFn.impl, []llvm.Value{
-		callerFn.Param(0).impl, childRes, callerFn.Param(2).impl, callerFn.Param(3).impl,
+		callerFn.CoroV2GParam().impl, childRes, callerFn.Param(0).impl, callerFn.Param(1).impl,
 	}, "child.hdl")
 	cc.EmitAwaitChild(childHdl, 20)
 
@@ -324,13 +324,14 @@ func TestCoroV2WithClosureEnv(t *testing.T) {
 	fn.MakeBlocks(1)
 	b := fn.NewBuilder()
 	b.SetBlock(fn.Block(0))
-	// With envVar, physical param 0 is swiftself/nest env, so fn.Param(0) is $g, fn.Param(1) is $res, fn.Param(2) is x.
-	c := b.BeginCoroV2(fn, fn.Param(0), fn.Param(1), llvm.Value{}, false)
+	// With envVar, physical param 0 is swiftself/nest env; CoroV2GParam/ResParam
+	// and Param(0) automatically account for env + ($g, $res).
+	c := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), llvm.Value{}, false)
 	envPtr := fn.impl.Param(0)
 	c.EmitSuspendPoint(42)
 	// Load captured int64 from *envPtr after resume and add x.
 	captured := b.impl.CreateLoad(prog.Int64().ll, envPtr, "captured")
-	sum := b.impl.CreateAdd(captured, fn.Param(2).impl, "sum")
+	sum := b.impl.CreateAdd(captured, fn.Param(0).impl, "sum")
 	c.EmitReturn(sum)
 	c.Finish()
 	b.EndBuild()

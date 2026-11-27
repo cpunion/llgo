@@ -26,6 +26,10 @@ type Hooks struct {
 	Netpoll func(delayNs int64) *G
 	// WakeNetpoll interrupts a blocking Netpoll call. Optional.
 	WakeNetpoll func()
+	// OnBindG is invoked right before executing g on a worker M and with nil
+	// right after, allowing the host runtime to maintain a TLS current-G slot
+	// for Plain functions calling runtime.Panic, go, or NumGoroutine.
+	OnBindG func(g *G)
 }
 
 // P holds per-processor local scheduling state (LIFO runnext + circular runq).
@@ -619,6 +623,9 @@ func (s *Scheduler) execG(p *P, g *G) {
 	atomicStoreU32(&g.parkState, parkNone)
 	atomicStoreU32(&g.Preempt, 0)
 	atomicStorePtr(&p.curG, unsafe.Pointer(g))
+	if s.hooks.OnBindG != nil {
+		s.hooks.OnBindG(g)
+	}
 
 	// First activation: run eager-start root function.
 	if g.Top == nil && g.StartFn != nil {
@@ -659,6 +666,9 @@ func (s *Scheduler) execG(p *P, g *G) {
 		}
 	}
 
+	if s.hooks.OnBindG != nil {
+		s.hooks.OnBindG(nil)
+	}
 	atomicStorePtr(&p.curG, nil)
 	g.curP = nil
 

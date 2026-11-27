@@ -650,6 +650,9 @@ func (b Builder) abiMethodFunc(anonymous bool, mPkg *types.Package, mName string
 	if b.Pkg.fnlink != nil {
 		fullName = b.Pkg.fnlink(fullName)
 	}
+	if b.Prog.CoroV2Enabled() {
+		return b.Pkg.NewCoroV2Func(fullName+"$async", mSig, nil, false)
+	}
 	return b.Pkg.NewFunc(fullName, mSig, InGo) // TODO(xsw): use rawType to speed up
 }
 

@@ -150,6 +150,9 @@ func GStateForTesting() (count uint64, mainExited bool) {
 // registers its context before the platform thread is started, matching Go's
 // guarantee that the new goroutine is visible when NewProc returns.
 func NumGoroutine() int {
+	if coroV2Active() {
+		return coroV2NumGoroutine()
+	}
 	count, _ := gState()
 	return int(count)
 }

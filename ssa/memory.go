@@ -147,7 +147,13 @@ func (b Builder) Alloc(elem Type, heap bool) (ret Expr) {
 	} else {
 		// Stack-local zero-sized variables keep a distinct alloca. Only heap
 		// allocations and package globals use the shared module sentinel.
-		ret = Expr{llvm.CreateAlloca(b.impl, elem.ll), prog.VoidPtr()}
+		var allocaVal llvm.Value
+		if b.Func != nil && b.Func.coroV2 != nil {
+			allocaVal = b.Func.coroV2.EntryAlloca(elem.ll, "")
+		} else {
+			allocaVal = llvm.CreateAlloca(b.impl, elem.ll)
+		}
+		ret = Expr{allocaVal, prog.VoidPtr()}
 		ret.impl = b.zeroinit(ret, size).impl
 	}
 	ret.Type = prog.Pointer(elem)
@@ -175,7 +181,16 @@ func (b Builder) Alloca(n Expr) (ret Expr) {
 	dbgInstrf("Alloca %v\n", n.impl)
 	prog := b.Prog
 	telem := prog.tyInt8()
-	ret.impl = llvm.CreateArrayAlloca(b.impl, telem, n.impl)
+	if b.Func != nil && b.Func.coroV2 != nil {
+		if !n.impl.IsAConstantInt().IsNil() {
+			cnt := int(n.impl.ZExtValue())
+			ret.impl = b.Func.coroV2.EntryAlloca(llvm.ArrayType(telem, cnt), "")
+		} else {
+			ret.impl = b.allocUninited(b.Convert(prog.Uintptr(), n)).impl
+		}
+	} else {
+		ret.impl = llvm.CreateArrayAlloca(b.impl, telem, n.impl)
+	}
 	ret.Type = prog.VoidPtr()
 	return
 }
@@ -183,7 +198,11 @@ func (b Builder) Alloca(n Expr) (ret Expr) {
 func (b Builder) AllocaT(t Type) (ret Expr) {
 	dbgInstrf("AllocaT %v\n", t.RawType())
 	prog := b.Prog
-	ret.impl = llvm.CreateAlloca(b.impl, t.ll)
+	if b.Func != nil && b.Func.coroV2 != nil {
+		ret.impl = b.Func.coroV2.EntryAlloca(t.ll, "")
+	} else {
+		ret.impl = llvm.CreateAlloca(b.impl, t.ll)
+	}
 	ret.Type = prog.Pointer(t)
 	return
 }
@@ -299,7 +318,18 @@ func (b Builder) zeroinit(ptr, size Expr) Expr {
 // ArrayAlloca reserves space for an array of n elements of type telem.
 func (b Builder) ArrayAlloca(telem Type, n Expr) (ret Expr) {
 	dbgInstrf("ArrayAlloca %v, %v\n", telem.raw.Type, n.impl)
-	ret.impl = llvm.CreateArrayAlloca(b.impl, telem.ll, n.impl)
+	if b.Func != nil && b.Func.coroV2 != nil {
+		if !n.impl.IsAConstantInt().IsNil() {
+			cnt := int(n.impl.ZExtValue())
+			ret.impl = b.Func.coroV2.EntryAlloca(llvm.ArrayType(telem.ll, cnt), "")
+		} else {
+			elemSz := b.Prog.IntVal(b.Prog.SizeOf(telem), b.Prog.Uintptr())
+			total := b.impl.CreateMul(b.Convert(b.Prog.Uintptr(), n).impl, elemSz.impl, "")
+			ret.impl = b.allocUninited(Expr{total, b.Prog.Uintptr()}).impl
+		}
+	} else {
+		ret.impl = llvm.CreateArrayAlloca(b.impl, telem.ll, n.impl)
+	}
 	ret.Type = b.Prog.Pointer(telem)
 	return
 }

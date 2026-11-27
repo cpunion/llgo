@@ -161,6 +161,7 @@ type Config struct {
 	PrintCommands      bool
 	GenLL              bool // generate pkg .ll files
 	DeadcodeDrop       bool // enable Go dead code drop (development builds only)
+	CoroV2             bool // enable minimal stackless LLVM coroutines (Route B)
 	CollectPackageMeta bool // collect package metadata without enabling dead code drop
 	CheckLLFiles       bool // check .ll files valid
 	CheckLinkArgs      bool // check linkargs valid
@@ -286,6 +287,9 @@ func resolveBuildConfig(input *Config) (*Config, error) {
 	}
 	if conf.BuildMode != BuildModeExe {
 		conf.DeadcodeDrop = false
+	}
+	if !conf.CoroV2 && os.Getenv("LLGO_CORO_V2") == "1" {
+		conf.CoroV2 = true
 	}
 	conf.PCLNMode = effectivePCLNMode(conf)
 	conf.PCLNModeSet = true
@@ -562,6 +566,9 @@ func Build(inv Invocation) (result []Package, resultErr error) {
 		// sidecar probing code.
 		tags += ",llgo_pclntab_external"
 	}
+	if conf.CoroV2 {
+		tags += ",llgo_coro_v2"
+	}
 	if conf.Tags != "" {
 		tags += "," + conf.Tags
 	}
@@ -589,6 +596,7 @@ func Build(inv Invocation) (result []Package, resultErr error) {
 		Trace:        IsTraceEnabled(),
 		ExportRename: conf.Target != "",
 		ShadowStack:  useShadowStack(conf.Goarch),
+		CoroV2:       conf.CoroV2,
 	}
 	preloadOptions := frontendOptions
 	llssaInitOnce.Do(func() {
@@ -610,6 +618,7 @@ func Build(inv Invocation) (result []Package, resultErr error) {
 	prog.EnableDeadcodeDrop(conf.deadcodeDropEnabled())
 	prog.EnableGCRoots(wasmGC)
 	prog.EnableCooperativeSafepoints(wasmGC)
+	prog.EnableCoroV2(conf.CoroV2)
 	if conf.PthreadStackSize > 0 {
 		prog.SetPthreadStackSize(uint64(conf.PthreadStackSize))
 	}
@@ -2200,6 +2209,11 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 			return nil, err
 		}
 	}
+	if ctx.buildConf.CoroV2 {
+		if err := llssa.LowerCoroV2Module(ctx.prog, entryPkg.LPkg.Module()); err != nil {
+			return nil, fmt.Errorf("lower corov2 main module failed: %w", err)
+		}
+	}
 	entryObjFile, err := exportObject(ctx, "entry_main", entryPkg.ExportFile, entryPkg.LPkg)
 	if err != nil {
 		return nil, err
@@ -2881,6 +2895,13 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 				return err
 			}
 			aPkg.ObjFiles = append(aPkg.ObjFiles, asmObjFiles...)
+		}
+	}
+
+	// Lower Route B presplit coroutines before LLVM optimization passes.
+	if ctx.buildConf.CoroV2 {
+		if err := llssa.LowerCoroV2Module(ctx.prog, ret.Module()); err != nil {
+			return fmt.Errorf("lower corov2 package %v failed: %w", pkgPath, err)
 		}
 	}
 

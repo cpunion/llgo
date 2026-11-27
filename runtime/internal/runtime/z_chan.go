@@ -1,3 +1,5 @@
+//go:build !llgo || !llgo_coro_v2
+
 /*
  * Copyright (c) 2024 The XGo Authors (xgo.dev). All rights reserved.
  *

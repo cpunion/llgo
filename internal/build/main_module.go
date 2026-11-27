@@ -140,8 +140,9 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 	}
 
 	wasmRuntimeScheduler := needsWasmRuntimeScheduler(ctx)
+	coroV2Scheduler := ctx.buildConf.CoroV2 && ctx.buildConf.BuildMode == BuildModeExe
 	var rtInit llssa.Function
-	if cfg.rtInit || wasmRuntimeScheduler {
+	if cfg.rtInit || wasmRuntimeScheduler || coroV2Scheduler {
 		rtInit = declareNoArgFunc(mainPkg, rtPkgPath+".init")
 	}
 	var processExit llssa.Function
@@ -213,17 +214,31 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		defineWasmMainTask(mainPkg, packageInits, mainInit, mainMain)
 		wasmRunMain = declareNoArgFunc(mainPkg, rtPkgPath+".RunWasmMain")
 	}
+	var coroV2RunMain, coroV2MainTask llssa.Function
+	if coroV2Scheduler {
+		defineWeakCoroV2AsyncStub(mainPkg, "runtime.init$async")
+		defineWeakCoroV2AsyncStub(mainPkg, "syscall.init$async")
+		mainPkg.EmitCoroV2ResumeDestroyHelpers()
+		initNames := make([]string, 0, len(cfg.packageInits)+1)
+		initNames = append(initNames, "runtime.init")
+		initNames = append(initNames, cfg.packageInits...)
+		coroV2MainTask = mainPkg.EmitCoroV2MainTask(initNames, pkgPath+".init", pkgPath+".main")
+		runSig := newSignature([]types.Type{types.Typ[types.UnsafePointer]}, nil)
+		coroV2RunMain = mainPkg.NewFunc(rtPkgPath+".RunCoroV2Main", runSig, llssa.InGo)
+	}
 	entryFn := defineEntryFunction(ctx, mainPkg, argcVar, argvVar, argvValueType, entryFunctions{
-		runtimeStub:  runtimeStub,
-		mainInit:     mainInit,
-		mainMain:     mainMain,
-		wasmRunMain:  wasmRunMain,
-		pyInit:       pyInit,
-		pyFinalize:   pyFinalize,
-		rtInit:       rtInit,
-		processExit:  processExit,
-		abiInit:      abiInit,
-		packageInits: packageInits,
+		runtimeStub:    runtimeStub,
+		mainInit:       mainInit,
+		mainMain:       mainMain,
+		wasmRunMain:    wasmRunMain,
+		coroV2RunMain:  coroV2RunMain,
+		coroV2MainTask: coroV2MainTask,
+		pyInit:         pyInit,
+		pyFinalize:     pyFinalize,
+		rtInit:         rtInit,
+		processExit:    processExit,
+		abiInit:        abiInit,
+		packageInits:   packageInits,
 	})
 
 	if needStart(ctx) {
@@ -432,16 +447,18 @@ func filterAbiSymbol(abiInit int, sym *llssa.AbiSymbol) bool {
 }
 
 type entryFunctions struct {
-	runtimeStub  llssa.Function
-	mainInit     llssa.Function
-	mainMain     llssa.Function
-	wasmRunMain  llssa.Function
-	pyInit       llssa.Function
-	pyFinalize   llssa.Function
-	rtInit       llssa.Function
-	processExit  llssa.Function
-	abiInit      llssa.Function
-	packageInits []llssa.Function
+	runtimeStub    llssa.Function
+	mainInit       llssa.Function
+	mainMain       llssa.Function
+	wasmRunMain    llssa.Function
+	coroV2RunMain  llssa.Function
+	coroV2MainTask llssa.Function
+	pyInit         llssa.Function
+	pyFinalize     llssa.Function
+	rtInit         llssa.Function
+	processExit    llssa.Function
+	abiInit        llssa.Function
+	packageInits   []llssa.Function
 }
 
 // defineEntryFunction creates the program's entry function. The name is
@@ -517,15 +534,19 @@ func emitRuntimeMainBody(b llssa.Builder, fns entryFunctions) {
 	if fns.abiInit != nil {
 		b.Call(fns.abiInit.Expr)
 	}
-	b.Call(fns.runtimeStub.Expr)
-	if fns.wasmRunMain != nil {
-		b.Call(fns.wasmRunMain.Expr)
+	if fns.coroV2RunMain != nil {
+		b.Call(fns.coroV2RunMain.Expr, llssa.MakeRawExpr(fns.coroV2MainTask.LLVMValue(), b.Prog.VoidPtr()))
 	} else {
-		for _, init := range fns.packageInits {
-			b.Call(init.Expr)
+		b.Call(fns.runtimeStub.Expr)
+		if fns.wasmRunMain != nil {
+			b.Call(fns.wasmRunMain.Expr)
+		} else {
+			for _, init := range fns.packageInits {
+				b.Call(init.Expr)
+			}
+			b.Call(fns.mainInit.Expr)
+			b.Call(fns.mainMain.Expr)
 		}
-		b.Call(fns.mainInit.Expr)
-		b.Call(fns.mainMain.Expr)
 	}
 	if fns.pyFinalize != nil {
 		b.Call(fns.pyFinalize.Expr)
@@ -589,6 +610,14 @@ func defineWeakNoArgStub(pkg llssa.Package, name string) llssa.Function {
 	pkg.Module().NamedFunction(name).SetLinkage(llvm.WeakAnyLinkage)
 	b := fn.MakeBody(1)
 	b.Return()
+	return fn
+}
+
+func defineWeakCoroV2AsyncStub(pkg llssa.Package, name string) llssa.Function {
+	fn := pkg.NewCoroV2Func(name, llssa.NoArgsNoRet, nil, false)
+	pkg.Module().NamedFunction(name).SetLinkage(llvm.WeakAnyLinkage)
+	b := fn.MakeBody(1)
+	b.LLVMBuilder().CreateRet(llvm.ConstNull(pkg.Prog.VoidPtr().LLVMType()))
 	return fn
 }
 

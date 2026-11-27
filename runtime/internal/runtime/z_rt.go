@@ -179,7 +179,7 @@ var RecoverMark func()
 const (
 	// LLGoFiles: the frame-pointer helper must live in the runtime core —
 	// programs that never import "runtime" still link Recover.
-	LLGoFiles = "_wrap/fp.c" + platformSetjmpLLGoFiles + platformFaultLLGoFiles + platformLLGoFiles
+	LLGoFiles = "_wrap/fp.c" + platformSetjmpLLGoFiles + platformFaultLLGoFiles + platformLLGoFiles + platformCoroV2LLGoFiles
 )
 
 //go:linkname c_framepointer C.llgo_framepointer
@@ -187,6 +187,10 @@ func c_framepointer() unsafe.Pointer
 
 // Panic panics with a value.
 func Panic(v any) {
+	if coroV2Active() {
+		coroV2PlainPanic(v)
+		return
+	}
 	if v == nil {
 		v = &PanicNilError{}
 	}
@@ -201,6 +205,10 @@ func Panic(v any) {
 	Rethrow(gp.defer_)
 }
 func Goexit() {
+	if coroV2Active() {
+		coroV2PlainGoexit()
+		return
+	}
 	gp := getg()
 	gp.abortPanics()
 	gp.goexit = true

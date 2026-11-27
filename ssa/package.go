@@ -241,6 +241,7 @@ type aProgram struct {
 	enableDeadcodeDrop    bool
 	enableGCRoots         bool
 	enableSafepoints      bool
+	enableCoroV2          bool
 	disableBoundsChecks   bool
 	pthreadStackSize      uint64
 	enableLTOPluginMarker bool
@@ -357,6 +358,7 @@ func (p Program) NewBackendProgram() Program {
 	backend.enableDeadcodeDrop = p.enableDeadcodeDrop
 	backend.enableGCRoots = p.enableGCRoots
 	backend.enableSafepoints = p.enableSafepoints
+	backend.enableCoroV2 = p.enableCoroV2
 	backend.disableBoundsChecks = p.disableBoundsChecks
 	backend.pthreadStackSize = p.pthreadStackSize
 	backend.enableLTOPluginMarker = p.enableLTOPluginMarker
