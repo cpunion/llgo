@@ -39,8 +39,16 @@ func (p Program) CoroV2Enabled() bool {
 // LLVMContext returns the underlying LLVM context.
 func (p Program) LLVMContext() llvm.Context { return p.ctx }
 
-// RetType returns the LLGo return Type for Go signature sig.
-func (p Program) RetType(sig *types.Signature) Type { return p.retType(sig) }
+// coroV2RetType returns the lowered InGo LLGo return Type for Go signature sig,
+// converting returned Go function values into {fn, env} closures just like
+// Program.FuncDecl(..., InGo).
+func (p Program) coroV2RetType(sig *types.Signature) Type {
+	declSig := p.FuncDecl(sig, InGo).raw.Type.(*types.Signature)
+	return p.retType(declSig)
+}
+
+// RetType returns the lowered InGo LLGo return Type for Go signature sig.
+func (p Program) RetType(sig *types.Signature) Type { return p.coroV2RetType(sig) }
 
 // LLVMType returns the underlying LLVM type.
 func (t Type) LLVMType() llvm.Type { return t.ll }
@@ -230,7 +238,7 @@ func (p Package) EmitCoroV2PlainThunk(
 	}
 
 	b.impl.SetInsertPointAtEnd(okBlk)
-	retTy := prog.retType(origSig)
+	retTy := prog.coroV2RetType(origSig)
 	if retTy != prog.Void() && prog.SizeOf(retTy) > 0 {
 		resPtr := thunk.CoroV2ResParam().impl
 		nonNullRes := b.impl.CreateICmp(llvm.IntNE, resPtr, nullPtr, "res.nonnull")
@@ -321,7 +329,7 @@ func (p Package) EmitCoroV2AsyncToPlainBridge(
 	curGFn, curGFnTy := p.declareCoroV2Hook("__llgo_coro_current_g", ptrTy, nil)
 	gVal := b.impl.CreateCall(curGFnTy, curGFn, nil, "cur.g")
 
-	retTy := prog.retType(origSig)
+	retTy := prog.coroV2RetType(origSig)
 	resSlot := llvm.ConstNull(ptrTy)
 	hasNonZeroRet := retTy != prog.Void() && prog.SizeOf(retTy) > 0
 	if hasNonZeroRet {
@@ -642,7 +650,7 @@ func (c *CoroV2Builder) EmitCallAsync(
 ) Expr {
 	b := c.b
 	prog := b.Prog
-	retTy := prog.retType(origSig)
+	retTy := prog.coroV2RetType(origSig)
 
 	ptrTy := prog.VoidPtr().ll
 	resSlot := llvm.ConstNull(ptrTy)
@@ -731,7 +739,7 @@ func (c *CoroV2Builder) EmitCallClosure(
 	b.impl.CreateBr(mergeBlk)
 
 	c.updateCurBlock(mergeBlk)
-	retTy := prog.retType(origSig)
+	retTy := prog.coroV2RetType(origSig)
 	if retTy == prog.Void() {
 		return Nil
 	}
@@ -1055,6 +1063,32 @@ func (b Builder) EmitCoroV2Spawn(parentG llvm.Value, entryFn llvm.Value, argPtr 
 	b.impl.CreateCall(fnTy, fn, []llvm.Value{parentG, entryFn, argPtr}, "")
 }
 
+// EmitReturnExprs packs Go return expressions according to origSig's lowered
+// InGo result types (matching Builder.Return) and branches to corov2.ret.
+func (c *CoroV2Builder) EmitReturnExprs(origSig *types.Signature, results []Expr) {
+	b := c.b
+	prog := b.Prog
+	declSig := prog.FuncDecl(origSig, InGo).raw.Type.(*types.Signature)
+	tret := declSig.Results()
+	switch len(results) {
+	case 0:
+		c.EmitReturn(llvm.Value{})
+	case 1:
+		raw := tret.At(0).Type()
+		ret := checkExpr(results[0], raw, b)
+		c.EmitReturn(ret.impl)
+	default:
+		n := tret.Len()
+		typs := make([]Type, n)
+		for i := 0; i < n; i++ {
+			typs[i] = prog.Type(tret.At(i).Type(), InC)
+		}
+		typ := prog.Struct(typs...)
+		expr := b.aggregateValue(typ, llvmParams(0, results, tret, b)...)
+		c.EmitReturn(expr.impl)
+	}
+}
+
 // EmitReturn branches from the current block to the shared coroutine
 // completion block (corov2.ret), optionally storing retVal into *%res first.
 func (c *CoroV2Builder) EmitReturn(retVal llvm.Value) {
@@ -1092,30 +1126,32 @@ func (c *CoroV2Builder) Finish() {
 
 	freeFn, freeFnTy := b.Pkg.coroV2FreeHook()
 
-	freeBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.free")
-	doneBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.done")
 	markBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.mark")
+	freeCheckBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.free_check")
+	freeBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.free")
 	doneExitBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.done.exit")
 	endBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.end")
 
+	// Mark g.Completed = 1 BEFORE freeing (and zeroing!) the coroutine frame so
+	// resumedSlot and c.gParam are never read after free.
 	b.impl.SetInsertPointAtEnd(c.retBlk)
-	fmem := b.coroV2Intrinsic("llvm.coro.free", ptrTy, []llvm.Value{c.id, c.handle}, "corov2.fmem")
-	fnn := b.impl.CreateICmp(llvm.IntNE, fmem, nullPtr, "corov2.fnn")
-	b.impl.CreateCondBr(fnn, freeBlk, doneBlk)
-
-	b.impl.SetInsertPointAtEnd(freeBlk)
-	b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{c.gParam, fmem}, "")
-	b.impl.CreateBr(doneBlk)
-
-	b.impl.SetInsertPointAtEnd(doneBlk)
 	wasRes := b.impl.CreateLoad(i1Ty, c.resumedSlot, "corov2.was_resumed")
-	b.impl.CreateCondBr(wasRes, markBlk, doneExitBlk)
+	b.impl.CreateCondBr(wasRes, markBlk, freeCheckBlk)
 
 	b.impl.SetInsertPointAtEnd(markBlk)
 	compPtr := b.impl.CreateInBoundsGEP(i8Ty, c.gParam, []llvm.Value{
 		llvm.ConstInt(prog.tyInt32(), CoroV2OffsetCompleted, false),
 	}, "corov2.completed.ptr")
 	b.impl.CreateStore(llvm.ConstInt(i8Ty, 1, false), compPtr)
+	b.impl.CreateBr(freeCheckBlk)
+
+	b.impl.SetInsertPointAtEnd(freeCheckBlk)
+	fmem := b.coroV2Intrinsic("llvm.coro.free", ptrTy, []llvm.Value{c.id, c.handle}, "corov2.fmem")
+	fnn := b.impl.CreateICmp(llvm.IntNE, fmem, nullPtr, "corov2.fnn")
+	b.impl.CreateCondBr(fnn, freeBlk, doneExitBlk)
+
+	b.impl.SetInsertPointAtEnd(freeBlk)
+	b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{c.gParam, fmem}, "")
 	b.impl.CreateBr(doneExitBlk)
 
 	cfreeBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.cleanup.free")

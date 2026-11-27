@@ -1,4 +1,4 @@
-//go:build !baremetal
+//go:build !baremetal && !llgo_coro_v2
 
 // Copyright 2009 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.

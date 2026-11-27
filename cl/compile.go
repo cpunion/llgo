@@ -2865,7 +2865,7 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
 		funcs:            make(map[*ssa.Function]llssa.Function),
 		linkOnceFns:      make(map[*ssa.Function]none),
 		recoverFacts:     ct.recoverAnalysis(),
-		coroV2Analyzer:   ct.coroV2Analyzer(),
+		coroV2Analyzer:   ct.coroV2Analyzer(makeCoroV2Resolver(prog, pkgProg, patches)),
 		addrOfFieldAddrs: collectAddrOfFieldSelectors(files),
 		loaded: map[*types.Package]*pkgInfo{
 			types.Unsafe: {kind: PkgDeclOnly}, // TODO(xsw): PkgNoInit or PkgDeclOnly?

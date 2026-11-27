@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build (darwin || linux) && !llgo_coro_v2
 
 package runtime
 

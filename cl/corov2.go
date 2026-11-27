@@ -70,9 +70,108 @@ func (p *context) coroV2FuncIsAsync(f *ssa.Function) bool {
 		return false
 	}
 	if p.coroV2Analyzer == nil {
-		p.coroV2Analyzer = corov2.NewAnalyzer()
+		p.coroV2Analyzer = corov2.NewAnalyzerWithResolver(makeCoroV2Resolver(p.prog, p.goProg, p.patches))
+	}
+	if len(f.Blocks) == 0 {
+		if _, name, ftype := p.funcName(f); ftype == goFunc && corov2.IsAlwaysSuspendSymbol(name) {
+			return true
+		}
 	}
 	return p.coroV2Analyzer.MaySuspend(f)
+}
+
+// makeCoroV2Resolver builds a concurrency-safe function resolver shared across
+// all package compilation workers. It maps functions in patched stdlib packages
+// (e.g. reflect, runtime -> runtime/internal/lib/*) and bodyless //go:linkname
+// declarations to their real compiled SSA bodies so callers and definitions
+// always compute the exact same MaySuspend bit.
+func makeCoroV2Resolver(llProg llssa.Program, ssaProg *ssa.Program, patches Patches) func(*ssa.Function) *ssa.Function {
+	return func(f *ssa.Function) *ssa.Function {
+		if f == nil {
+			return nil
+		}
+		// 1. Resolve patched packages (e.g. reflect, runtime) using immutable
+		// patch.Alt.Members so concurrent package compilation never races.
+		// Use llssa.PathOf because compiling a patched package rewrites
+		// pkg.Pkg to patch.Types whose raw Path() carries the alt prefix.
+		if f.Pkg != nil && f.Pkg.Pkg != nil && len(patches) > 0 {
+			if patch, ok := patches[llssa.PathOf(f.Pkg.Pkg)]; ok && patch.Alt != nil && patch.Alt != f.Pkg {
+				if resolved := resolveCoroV2InPatchedPkg(ssaProg, patch, f); resolved != nil {
+					return resolved
+				}
+			}
+		}
+		// 2. Resolve bodyless cross-package //go:linkname declarations.
+		if len(f.Blocks) == 0 && f.Parent() == nil && f.Pkg != nil && f.Pkg.Pkg != nil && llProg != nil {
+			orgName := funcName(f.Pkg.Pkg, f, false)
+			if target, ok := llProg.Linkname(orgName); ok {
+				if dot := strings.LastIndexByte(target, '.'); dot > 0 {
+					targetPkgPath := target[:dot]
+					targetShort := target[dot+1:]
+					if patch, ok := patches[targetPkgPath]; ok && patch.Alt != nil {
+						if tf := patch.Alt.Func(targetShort); tf != nil && len(tf.Blocks) > 0 {
+							return tf
+						}
+					}
+					if ssaProg != nil {
+						for _, spkg := range ssaProg.AllPackages() {
+							if spkg != nil && spkg.Pkg != nil && spkg.Pkg.Path() == targetPkgPath {
+								if tf := spkg.Func(targetShort); tf != nil && len(tf.Blocks) > 0 {
+									return tf
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		return f
+	}
+}
+
+func resolveCoroV2InPatchedPkg(prog *ssa.Program, patch Patch, f *ssa.Function) *ssa.Function {
+	if patch.Alt == nil || f == nil {
+		return nil
+	}
+	if f.Signature == nil || f.Signature.Recv() == nil {
+		if tf := patch.Alt.Func(f.Name()); tf != nil {
+			return tf
+		}
+		return nil
+	}
+	recvTy := f.Signature.Recv().Type()
+	named := recvNamedOk(recvTy)
+	if named == nil || named.Obj() == nil {
+		return nil
+	}
+	st := patch.Alt.Type(named.Obj().Name())
+	if st == nil || prog == nil {
+		return nil
+	}
+	origNamed, ok := st.Type().(*types.Named)
+	if !ok {
+		return nil
+	}
+	for i := 0; i < origNamed.NumMethods(); i++ {
+		m := origNamed.Method(i)
+		if m.Name() == f.Name() {
+			if tf := prog.FuncValue(m); tf != nil {
+				return tf
+			}
+			break
+		}
+	}
+	t := types.Type(origNamed)
+	if _, isPtr := types.Unalias(recvTy).(*types.Pointer); isPtr {
+		t = types.NewPointer(t)
+	}
+	if sel := types.NewMethodSet(t).Lookup(origNamed.Obj().Pkg(), f.Name()); sel != nil {
+		if methObj, ok := sel.Obj().(*types.Func); ok {
+			return prog.FuncValue(methObj)
+		}
+	}
+	return nil
 }
 
 func (p *context) coroV2Line(pos token.Pos) uint32 {
@@ -498,22 +597,11 @@ func (p *context) coroV2RunDefers(b llssa.Builder, v *ssa.RunDefers) {
 
 func (p *context) coroV2Return(b llssa.Builder, v *ssa.Return) {
 	st := p.coroV2
-	n := len(v.Results)
-	var retVal llvm.Value
-	if n == 1 {
-		rv := p.compileValue(b, v.Results[0])
-		retVal = rv.LLVMValue()
-	} else if n > 1 {
-		retTy := p.prog.RetType(st.origSig)
-		agg := llvm.Undef(retTy.LLVMType())
-		ib := b.LLVMBuilder()
-		for i, r := range v.Results {
-			rv := p.compileValue(b, r)
-			agg = ib.CreateInsertValue(agg, rv.LLVMValue(), i, "")
-		}
-		retVal = agg
+	results := make([]llssa.Expr, len(v.Results))
+	for i, r := range v.Results {
+		results[i] = p.compileValue(b, r)
 	}
-	st.coro.EmitReturn(retVal)
+	st.coro.EmitReturnExprs(st.origSig, results)
 }
 
 func (p *context) coroV2Panic(b llssa.Builder, v *ssa.Panic) {
@@ -630,6 +718,9 @@ func (p *context) coroV2TrySpecialRuntimeCall(b llssa.Builder, cv *ssa.Function,
 		switch name {
 		case "Gosched":
 			st.coro.EmitYield(line)
+			return true, llssa.Nil
+		case "coroV2Suspend":
+			st.coro.EmitSuspendPoint(line)
 			return true, llssa.Nil
 		case "Goexit":
 			st.coro.EmitGoexit(st.unwindBlk)

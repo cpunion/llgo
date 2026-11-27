@@ -94,6 +94,11 @@ func atomicLoadU64(p *uint64) uint64        { return atomic.LoadUint64(p) }
 func atomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer     { return atomic.LoadPointer(p) }
 func atomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { atomic.StorePointer(p, v) }
 
+func atomicLoadUptr(p *uintptr) uintptr                 { return atomic.LoadUintptr(p) }
+func atomicStoreUptr(p *uintptr, v uintptr)             { atomic.StoreUintptr(p, v) }
+func atomicCasUptr(p *uintptr, old, new uintptr) bool   { return atomic.CompareAndSwapUintptr(p, old, new) }
+func atomicSwapUptr(p *uintptr, new uintptr) uintptr    { return atomic.SwapUintptr(p, new) }
+
 func defaultNowNs() int64 {
 	return time.Now().UnixNano()
 }

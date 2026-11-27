@@ -35,6 +35,9 @@ type Hooks struct {
 	Netpoll func(delayNs int64) *G
 	// WakeNetpoll interrupts a blocking Netpoll call. Optional.
 	WakeNetpoll func()
+	// NetpollHasWaiters reports whether any goroutine is blocked on I/O so the
+	// scheduler can skip OS poll syscalls on pure CPU/channel workloads. Optional.
+	NetpollHasWaiters func() bool
 	// OnBindG is invoked right before executing g on a worker M and with nil
 	// right after, allowing the host runtime to maintain a TLS current-G slot
 	// for Plain functions calling runtime.Panic, go, or NumGoroutine.
@@ -323,6 +326,7 @@ type Scheduler struct {
 	liveGs      int64  // atomic
 	spinningMs  int64  // atomic: workers actively spinning in work-steal loop
 	idleMs      int64  // atomic: workers parked on cond/netpoll
+	netpollBusy uint32 // atomic: 1 while an idle M is inside Hooks.Netpoll
 	pendingWake uint32 // atomic: prevents missed wakeups for Spawn/hadExtra
 	waking      uint32 // atomic: serializes wakeWorker to avoid thundering herd
 	stopped     uint32 // atomic: 1 once RunMain/WaitAll should wind down
@@ -584,6 +588,27 @@ func (s *Scheduler) WakeIfRunnext() {
 	}
 }
 
+// SetNetpollHooks attaches netpoll callbacks after scheduler creation.
+func (s *Scheduler) SetNetpollHooks(poll func(int64) *G, wake func(), hasWaiters func() bool) {
+	s.hooks.Netpoll = poll
+	s.hooks.WakeNetpoll = wake
+	s.hooks.NetpollHasWaiters = hasWaiters
+}
+
+func (s *Scheduler) wakeNetpollIfBusy() {
+	if s.hooks.WakeNetpoll != nil && atomicLoadU32(&s.netpollBusy) != 0 {
+		s.hooks.WakeNetpoll()
+	}
+}
+
+// WakeForNetpoll wakes an idle worker M when a goroutine parks on I/O and no
+// worker is currently polling the OS netpoller.
+func (s *Scheduler) WakeForNetpoll() {
+	if atomicLoadU32(&s.netpollBusy) == 0 && atomicLoadI64(&s.idleMs) > 0 {
+		s.wakeWorker(true)
+	}
+}
+
 func (s *Scheduler) wakeWorker(force bool) {
 	if !force {
 		if atomicLoadI64(&s.idleMs) == 0 || atomicLoadI64(&s.spinningMs) > 0 {
@@ -598,9 +623,7 @@ func (s *Scheduler) wakeWorker(force bool) {
 		}
 		s.mu.unlock()
 		atomicStoreU32(&s.waking, 0)
-		if s.hooks.WakeNetpoll != nil {
-			s.hooks.WakeNetpoll()
-		}
+		s.wakeNetpollIfBusy()
 		return
 	}
 	if atomicLoadI64(&s.idleMs) > 0 {
@@ -608,9 +631,7 @@ func (s *Scheduler) wakeWorker(force bool) {
 		s.cond.signal()
 		s.mu.unlock()
 	}
-	if s.hooks.WakeNetpoll != nil {
-		s.hooks.WakeNetpoll()
-	}
+	s.wakeNetpollIfBusy()
 }
 
 // Ready wakes a parked (or parking) goroutine g. Safe to call concurrently from
@@ -772,10 +793,14 @@ func (s *Scheduler) findRunnable(p *P) *G {
 			return g
 		}
 
-		// 3. Non-blocking netpoll.
-		if s.hooks.Netpoll != nil {
-			if readyList := s.hooks.Netpoll(0); readyList != nil {
-				return s.injectReadyList(p, readyList)
+		// 3. Non-blocking netpoll (skipped completely when no I/O waiters exist).
+		if s.hooks.Netpoll != nil && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
+			if atomicCasU32(&s.netpollBusy, 0, 1) {
+				readyList := s.hooks.Netpoll(0)
+				atomicStoreU32(&s.netpollBusy, 0)
+				if readyList != nil {
+					return s.injectReadyList(p, readyList)
+				}
 			}
 		}
 
@@ -872,9 +897,10 @@ func (s *Scheduler) findRunnable(p *P) *G {
 			s.mu.unlock()
 			continue
 		}
-		if s.hooks.Netpoll != nil && p.id == 0 {
+		if s.hooks.Netpoll != nil && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) && atomicCasU32(&s.netpollBusy, 0, 1) {
 			s.mu.unlock()
 			readyList := s.hooks.Netpoll(waitNs)
+			atomicStoreU32(&s.netpollBusy, 0)
 			atomicAddI64(&s.idleMs, -1)
 			if readyList != nil {
 				return s.injectReadyList(p, readyList)

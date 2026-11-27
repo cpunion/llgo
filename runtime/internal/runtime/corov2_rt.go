@@ -17,7 +17,218 @@ const platformCoroV2LLGoFiles = "; _wrap/corov2_unwind.c"
 var currentCoroG uintptr
 
 var coroSched *corov2.Scheduler
+var coroNetpoller *corov2.Netpoller
+var coroAddrSema corov2.AddrSemaTable
+var coroNotify corov2.NotifyTable
 var coroSysmonStop uint32
+
+// CoroV2TimerHandle bridges stdlib time.NewTimer/Ticker/AfterFunc callbacks
+// from the Plain corov2 timer heap into an Async dispatcher goroutine without
+// ever invoking an Async Go closure from Plain runtime code.
+type CoroV2TimerHandle struct {
+	timer    corov2.Timer
+	next     *CoroV2TimerHandle
+	Payload  unsafe.Pointer
+	Delay    int64
+	queued   bool
+	periodic bool
+}
+
+var (
+	coroTimerMu        uint32 // spinlock protecting fired timer list
+	coroTimerHead      *CoroV2TimerHandle
+	coroTimerTail      *CoroV2TimerHandle
+	coroTimerWaitG     *corov2.G
+	coroTimerSpinState uint32
+)
+
+func coroTimerLock() {
+	for {
+		if _, ok := atomic.CompareAndExchange(&coroTimerMu, 0, 1); ok {
+			return
+		}
+	}
+}
+
+func coroTimerUnlock() {
+	atomic.Store(&coroTimerMu, 0)
+}
+
+func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64) {
+	coroTimerLock()
+	h.Delay = delay
+	var wake *corov2.G
+	if !h.queued {
+		h.queued = true
+		h.next = nil
+		if coroTimerTail == nil {
+			coroTimerHead = h
+		} else {
+			coroTimerTail.next = h
+		}
+		coroTimerTail = h
+		if coroTimerWaitG != nil {
+			wake = coroTimerWaitG
+			coroTimerWaitG = nil
+		}
+	}
+	coroTimerUnlock()
+	if wake != nil && coroSched != nil {
+		coroSched.Ready(wake, nil)
+	}
+}
+
+func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64) bool {
+	if coroSched == nil || h == nil {
+		return false
+	}
+	h.periodic = periodNs > 0
+	hh := h
+	return coroSched.ScheduleInlineTimer(&h.timer, deadlineNs, periodNs, func() {
+		now := coroSched.NowNs()
+		delay := now - deadlineNs
+		if delay < 0 {
+			delay = 0
+		}
+		coroV2PushFiredTimer(hh, delay)
+	})
+}
+
+func CoroV2TimerStop(h *CoroV2TimerHandle) bool {
+	if coroSched == nil || h == nil {
+		return false
+	}
+	return coroSched.StopTimer(&h.timer)
+}
+
+func CoroV2TimerPopFiredOrPark() (*CoroV2TimerHandle, bool) {
+	coroTimerLock()
+	if h := coroTimerHead; h != nil {
+		coroTimerHead = h.next
+		if coroTimerHead == nil {
+			coroTimerTail = nil
+		}
+		h.next = nil
+		h.queued = false
+		coroTimerUnlock()
+		return h, true
+	}
+	g := coroV2CurrentG()
+	if g != nil {
+		g.ArmPark()
+		coroTimerWaitG = g
+	}
+	coroTimerUnlock()
+	return nil, false
+}
+
+func CoroV2MaxProcs() int {
+	if coroSched == nil {
+		return 1
+	}
+	return coroSched.MaxProcs()
+}
+
+func CoroV2NowNs() int64 {
+	if coroSched == nil {
+		return 0
+	}
+	return coroSched.NowNs()
+}
+
+func CoroV2SleepStart(ns int64, t *corov2.Timer) bool {
+	if coroSched == nil {
+		return true
+	}
+	return coroSched.StartSleep(coroV2CurrentG(), ns, t)
+}
+
+func CoroV2AddrSemaAcquireStart(addr *uint32, w *corov2.AddrSemaWaiter, lifo bool) bool {
+	return coroAddrSema.AcquireStart(addr, coroV2CurrentG(), w, lifo)
+}
+
+func CoroV2AddrSemaRelease(addr *uint32) {
+	coroAddrSema.Release(addr, coroV2CurrentG())
+}
+
+func CoroV2NotifyWaitStart(key uintptr, notifyPtr *uint32, ticket uint32, w *corov2.NotifyWaiter) bool {
+	return coroNotify.WaitStart(key, notifyPtr, ticket, coroV2CurrentG(), w)
+}
+
+func CoroV2NotifyOne(key uintptr, waitPtr, notifyPtr *uint32) {
+	coroNotify.NotifyOne(key, waitPtr, notifyPtr, coroV2CurrentG())
+}
+
+func CoroV2NotifyAll(key uintptr, waitPtr, notifyPtr *uint32) {
+	coroNotify.NotifyAll(key, waitPtr, notifyPtr, coroV2CurrentG())
+}
+
+func CoroV2PollOpen(fd uintptr) (uintptr, int) {
+	if coroNetpoller == nil {
+		return 0, corov2.PollErrNotPollable
+	}
+	pd, errno := coroNetpoller.Open(fd)
+	if errno != 0 {
+		return 0, errno
+	}
+	return uintptr(unsafe.Pointer(pd)), 0
+}
+
+func CoroV2PollClose(ctx uintptr) {
+	if coroNetpoller == nil || ctx == 0 {
+		return
+	}
+	coroNetpoller.Close((*corov2.PollDesc)(unsafe.Pointer(ctx)))
+}
+
+func CoroV2PollUnblock(ctx uintptr) {
+	if coroNetpoller == nil || ctx == 0 {
+		return
+	}
+	coroNetpoller.Unblock((*corov2.PollDesc)(unsafe.Pointer(ctx)))
+}
+
+func CoroV2PollReset(ctx uintptr, mode int) int {
+	if coroNetpoller == nil || ctx == 0 {
+		return corov2.PollErrNotPollable
+	}
+	return coroNetpoller.Reset((*corov2.PollDesc)(unsafe.Pointer(ctx)), mode)
+}
+
+func CoroV2PollWaitStart(ctx uintptr, mode int) (int, bool) {
+	if coroNetpoller == nil || ctx == 0 {
+		return corov2.PollErrNotPollable, false
+	}
+	return coroNetpoller.WaitStart((*corov2.PollDesc)(unsafe.Pointer(ctx)), mode, coroV2CurrentG())
+}
+
+func CoroV2PollWaitErr(ctx uintptr, mode int) int {
+	if coroNetpoller == nil || ctx == 0 {
+		return corov2.PollErrNotPollable
+	}
+	return coroNetpoller.WaitErr((*corov2.PollDesc)(unsafe.Pointer(ctx)), mode)
+}
+
+func CoroV2PollWaitCanceledStart(ctx uintptr, mode int) bool {
+	if coroNetpoller == nil || ctx == 0 {
+		return true
+	}
+	return coroNetpoller.WaitCanceled((*corov2.PollDesc)(unsafe.Pointer(ctx)), mode, coroV2CurrentG())
+}
+
+func CoroV2PollSetDeadline(ctx uintptr, d int64, mode int) {
+	if coroNetpoller == nil || ctx == 0 {
+		return
+	}
+	coroNetpoller.SetDeadline((*corov2.PollDesc)(unsafe.Pointer(ctx)), d, mode)
+}
+
+func CoroV2IsPollServerDescriptor(fd uintptr) bool {
+	if coroNetpoller == nil {
+		return false
+	}
+	return coroNetpoller.IsPollServerDescriptor(fd)
+}
 
 //llgo:type C
 type coroV2EntryFunc func(g unsafe.Pointer, res unsafe.Pointer, arg unsafe.Pointer) unsafe.Pointer
@@ -171,6 +382,8 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 		},
 	})
 	coroSched = sched
+	coroNetpoller = corov2.NewNetpoller(sched)
+	sched.SetNetpollHooks(coroNetpoller.Poll, coroNetpoller.Wake, coroNetpoller.HasWaiters)
 	thread.CreateDetached(0, thread.RoutineFunc(coroV2SysmonLoop), c.Pointer(unsafe.Pointer(sched)))
 
 	entry := *(*coroV2MainFunc)(unsafe.Pointer(&mainEntry))

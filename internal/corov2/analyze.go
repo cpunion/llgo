@@ -15,8 +15,9 @@ import (
 // transitive imports, never on whole-program callers, so it is 100% invariant
 // across per-package build caching.
 type Analyzer struct {
-	mu    sync.RWMutex
-	cache map[*ssa.Function]bool
+	mu      sync.RWMutex
+	cache   map[*ssa.Function]bool
+	resolve func(*ssa.Function) *ssa.Function
 }
 
 // NewAnalyzer constructs an empty bottom-up suspension analyzer.
@@ -24,6 +25,26 @@ func NewAnalyzer() *Analyzer {
 	return &Analyzer{
 		cache: make(map[*ssa.Function]bool),
 	}
+}
+
+// NewAnalyzerWithResolver constructs a suspension analyzer that resolves
+// patched stdlib packages and cross-package //go:linkname declarations via
+// resolve before inspecting function bodies.
+func NewAnalyzerWithResolver(resolve func(*ssa.Function) *ssa.Function) *Analyzer {
+	return &Analyzer{
+		cache:   make(map[*ssa.Function]bool),
+		resolve: resolve,
+	}
+}
+
+func (a *Analyzer) resolveFn(fn *ssa.Function) *ssa.Function {
+	if fn == nil || a.resolve == nil {
+		return fn
+	}
+	if r := a.resolve(fn); r != nil {
+		return r
+	}
+	return fn
 }
 
 // MaySuspend reports whether fn must be compiled with the Async coroutine ABI.
@@ -37,6 +58,7 @@ func (a *Analyzer) MaySuspend(fn *ssa.Function) bool {
 	if fn == nil {
 		return false
 	}
+	fn = a.resolveFn(fn)
 	a.mu.RLock()
 	if res, ok := a.cache[fn]; ok {
 		a.mu.RUnlock()
@@ -78,6 +100,7 @@ func (a *Analyzer) analyzeLocked(root *ssa.Function) bool {
 		calleeSuspend := false
 
 		for _, callee := range callees {
+			callee = a.resolveFn(callee)
 			if callee == nil {
 				continue
 			}
@@ -128,6 +151,7 @@ func (a *Analyzer) analyzeLocked(root *ssa.Function) bool {
 						break
 					}
 					for _, c := range mCallees {
+						c = a.resolveFn(c)
 						if c == nil {
 							continue
 						}
@@ -289,7 +313,8 @@ func IsAlwaysSuspendSymbol(sym string) bool {
 		"internal/sync.runtime_SemacquireMutex",
 		"internal/poll.runtime_Semacquire",
 		"internal/poll.runtime_pollWait",
-		"internal/poll.runtime_pollWaitCanceled":
+		"internal/poll.runtime_pollWaitCanceled",
+		"net/textproto.readMIMEHeader":
 		return true
 	}
 	return false
@@ -307,7 +332,7 @@ func isAlwaysSuspendFunc(fn *ssa.Function) bool {
 	switch pkgPath {
 	case "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
 		switch name {
-		case "Gosched", "Goexit",
+		case "Gosched", "Goexit", "coroV2Suspend",
 			"sync_runtime_Semacquire", "poll_runtime_Semacquire",
 			"sync_runtime_SemacquireRWMutexR", "sync_runtime_SemacquireRWMutex",
 			"sync_runtime_SemacquireWaitGroup", "runtime_SemacquireMutex",
@@ -366,7 +391,16 @@ func isNeverSuspendFunc(fn *ssa.Function) bool {
 	if hasFuncDirective(fn, "llgo:nosuspend") {
 		return true
 	}
-	return IsRuntimeCorePkg(funcPkgPath(fn))
+	pkgPath := funcPkgPath(fn)
+	if IsRuntimeCorePkg(pkgPath) {
+		return true
+	}
+	// Plan9 assembly stubs (e.g. chacha8_stub.s) jump directly to leaf Go
+	// fallback symbols using the Plain ABI.
+	if pkgPath == "internal/chacha8rand" && fn.Name() == "block_generic" {
+		return true
+	}
+	return false
 }
 
 func hasFuncDirective(fn *ssa.Function, name string) bool {

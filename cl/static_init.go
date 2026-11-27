@@ -769,8 +769,14 @@ func (p *context) buildStaticInitExprNamed(typ types.Type, node *staticInitNode,
 		if function == nil || ftype != goFunc || function.NeedsEnv() {
 			return llssa.Expr{}, false
 		}
+		fnExpr := function.Expr
+		if p.coroV2Enabled() {
+			if asyncVal, ok := p.coroV2FuncVal(node.function); ok {
+				fnExpr = asyncVal
+			}
+		}
 		return p.prog.ConstStruct(lltyp, []llssa.Expr{
-			function.Expr,
+			fnExpr,
 			p.prog.Nil(p.prog.VoidPtr()),
 		}), true
 	}

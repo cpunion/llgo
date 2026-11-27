@@ -188,6 +188,30 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 	return wasActive
 }
 
+// ScheduleInlineTimer inserts or reschedules a caller-owned Timer struct to
+// fire at absolute monotonic timestamp deadlineNs (with optional periodNs and
+// Plain callback fn). Zero heap allocation.
+func (s *Scheduler) ScheduleInlineTimer(t *Timer, deadlineNs, periodNs int64, fn func()) bool {
+	if t == nil {
+		return false
+	}
+	s.mu.lock()
+	wasActive := s.timers.remove(t)
+	prevEarliest, hadPrev := s.timers.nextDeadline()
+	t.deadline = deadlineNs
+	t.period = periodNs
+	t.fn = fn
+	t.waitG = nil
+	s.timers.push(t)
+	s.syncNextTimerLocked()
+	wake := !hadPrev || deadlineNs < prevEarliest
+	s.mu.unlock()
+	if wake {
+		s.wakeWorker(true)
+	}
+	return wasActive
+}
+
 func (s *Scheduler) fireDueTimers(p *P) int {
 	next := atomicLoadI64(&s.nextTimerNs)
 	if next == 0 {

@@ -45,6 +45,18 @@ type ChanOp struct {
 	Send bool
 }
 
+func ChanTrySend(p *Chan, v unsafe.Pointer, eltSize int) bool {
+	ok, closed := p.TrySend(v, coroV2CurrentG())
+	if closed {
+		panic(errorString("send on closed channel"))
+	}
+	return ok
+}
+
+func ChanTryRecv(p *Chan, v unsafe.Pointer, eltSize int) (recvOK, tryOK bool) {
+	return p.TryRecv(v, coroV2CurrentG())
+}
+
 func ChanSend(p *Chan, v unsafe.Pointer, eltSize int) bool {
 	panic(errorString("corov2: direct ChanSend called outside Async context"))
 }
@@ -54,7 +66,27 @@ func ChanRecv(p *Chan, v unsafe.Pointer, eltSize int) bool {
 }
 
 func TrySelect(ops ...ChanOp) (isel int, recvOK, tryOK bool) {
-	panic(errorString("corov2: direct TrySelect called outside Async context"))
+	n := len(ops)
+	if n == 0 {
+		return -1, false, false
+	}
+	var buf [8]corov2.SelectOp
+	sops := buf[:0]
+	if n > len(buf) {
+		sops = make([]corov2.SelectOp, 0, n)
+	}
+	for i := 0; i < n; i++ {
+		sops = append(sops, corov2.SelectOp{
+			C:    ops[i].C,
+			Val:  ops[i].Val,
+			Send: ops[i].Send,
+		})
+	}
+	chosen, rOK, ok, closed := corov2.SelectTry(coroV2CurrentG(), sops)
+	if closed {
+		panic(errorString("send on closed channel"))
+	}
+	return chosen, rOK, ok
 }
 
 func Select(ops ...ChanOp) (isel int, recvOK bool) {

@@ -23,6 +23,7 @@ import (
 	"go/token"
 	"go/types"
 	"log"
+	"sync"
 	"os"
 	"regexp"
 	"sort"
@@ -1244,17 +1245,18 @@ type CallerTracking struct {
 	base        map[*ssa.Package]map[*ssa.Function]bool
 	extended    map[*ssa.Package]callerTrackingFuncSets
 	recover     *recoverFacts
+	coroV2Once  sync.Once
 	coroV2      *corov2.Analyzer
 	precomputed bool
 }
 
-func (c *CallerTracking) coroV2Analyzer() *corov2.Analyzer {
+func (c *CallerTracking) coroV2Analyzer(resolve func(*ssa.Function) *ssa.Function) *corov2.Analyzer {
 	if c == nil {
-		return corov2.NewAnalyzer()
+		return corov2.NewAnalyzerWithResolver(resolve)
 	}
-	if c.coroV2 == nil {
-		c.coroV2 = corov2.NewAnalyzer()
-	}
+	c.coroV2Once.Do(func() {
+		c.coroV2 = corov2.NewAnalyzerWithResolver(resolve)
+	})
 	return c.coroV2
 }
 

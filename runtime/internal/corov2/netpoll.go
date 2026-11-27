@@ -1,0 +1,496 @@
+package corov2
+
+import "unsafe"
+
+// Error codes matching Go's internal/poll/fd_poll_runtime.go.
+const (
+	PollNoError        = 0
+	PollErrClosing     = 1
+	PollErrTimeout     = 2
+	PollErrNotPollable = 3
+)
+
+// Lock-free PollDesc waiter slot states (matching Go's runtime/netpoll.go).
+const (
+	pdNil   uintptr = 0
+	pdReady uintptr = 1
+	pdWait  uintptr = 2
+)
+
+// PollDesc tracks edge-triggered readiness, parked waiters, and inline
+// read/write deadline timers for one OS file descriptor. PollDesc values are
+// pooled indefinitely in Netpoller.cache so concurrent kernel events can never
+// dereference freed memory.
+type PollDesc struct {
+	fd      int32
+	closing uint32 // atomic: 1 once closing/unblocked
+
+	rg uintptr // atomic: pdNil, pdReady, pdWait, or *G
+	wg uintptr // atomic: pdNil, pdReady, pdWait, or *G
+
+	mu    spinLock
+	rseq  uintptr
+	wseq  uintptr
+	rd    int64 // 0 = no deadline, >0 = monotonic ns deadline, <0 = expired
+	wd    int64
+	rt    Timer
+	wt    Timer
+	sched *Scheduler
+	np    *Netpoller
+	next  *PollDesc // freelist link
+}
+
+// Netpoller integrates OS edge-triggered I/O multiplexing (kqueue/epoll) with
+// the corov2 Scheduler.
+type Netpoller struct {
+	sched *Scheduler
+	os    osNetpoll
+
+	initMu syncOnceState
+	inited uint32 // atomic: 0=uninit, 1=initing, 2=ready, 3=unavailable
+
+	openCount int64 // atomic count of currently open PollDescs
+	waiters   int64 // atomic count of goroutines currently parked in WaitStart
+
+	cacheMu spinLock
+	free    *PollDesc
+	all     []*PollDesc // keeps every PollDesc pinned for conservative GC
+}
+
+type syncOnceState struct {
+	mu spinLock
+}
+
+// NewNetpoller constructs a Netpoller bound to sched.
+func NewNetpoller(sched *Scheduler) *Netpoller {
+	return &Netpoller{sched: sched}
+}
+
+func (np *Netpoller) ensureInit() bool {
+	st := atomicLoadU32(&np.inited)
+	if st == 2 {
+		return true
+	}
+	if st == 3 {
+		return false
+	}
+	np.initMu.mu.lock()
+	st = atomicLoadU32(&np.inited)
+	if st == 2 {
+		np.initMu.mu.unlock()
+		return true
+	}
+	if st == 3 {
+		np.initMu.mu.unlock()
+		return false
+	}
+	if np.os.init() == 0 {
+		atomicStoreU32(&np.inited, 2)
+		np.initMu.mu.unlock()
+		return true
+	}
+	atomicStoreU32(&np.inited, 3)
+	np.initMu.mu.unlock()
+	return false
+}
+
+// HasWaiters reports whether any goroutine is currently blocked waiting for I/O
+// readiness. The scheduler uses this to skip kevent/epoll_wait syscalls on pure
+// compute/channel workloads.
+func (np *Netpoller) HasWaiters() bool {
+	return atomicLoadU32(&np.inited) == 2 && atomicLoadI64(&np.waiters) > 0
+}
+
+// IsPollServerDescriptor reports whether fd is the internal kqueue/epoll/wake fd.
+func (np *Netpoller) IsPollServerDescriptor(fd uintptr) bool {
+	if atomicLoadU32(&np.inited) != 2 {
+		return false
+	}
+	return np.os.isInternalFD(fd)
+}
+
+func (np *Netpoller) allocDesc(fd int32) *PollDesc {
+	np.cacheMu.lock()
+	pd := np.free
+	if pd != nil {
+		np.free = pd.next
+		pd.next = nil
+	} else {
+		pd = &PollDesc{}
+		np.all = append(np.all, pd)
+	}
+	np.cacheMu.unlock()
+
+	pd.mu.lock()
+	pd.fd = fd
+	atomicStoreU32(&pd.closing, 0)
+	atomicStoreUptr(&pd.rg, pdNil)
+	atomicStoreUptr(&pd.wg, pdNil)
+	pd.rseq++
+	pd.wseq++
+	pd.rd = 0
+	pd.wd = 0
+	pd.sched = np.sched
+	pd.np = np
+	pd.mu.unlock()
+	return pd
+}
+
+func (np *Netpoller) freeDesc(pd *PollDesc) {
+	np.cacheMu.lock()
+	pd.next = np.free
+	np.free = pd
+	np.cacheMu.unlock()
+}
+
+// Open registers fd with the OS poller and returns its PollDesc handle.
+func (np *Netpoller) Open(fd uintptr) (*PollDesc, int) {
+	if !np.ensureInit() {
+		return nil, PollErrNotPollable
+	}
+	pd := np.allocDesc(int32(fd))
+	if errno := np.os.open(fd, pd); errno != 0 {
+		np.freeDesc(pd)
+		return nil, errno
+	}
+	atomicAddI64(&np.openCount, 1)
+	return pd, 0
+}
+
+// Close deregisters pd from the OS poller, cancels any timers, and returns pd
+// to the reuse pool.
+func (np *Netpoller) Close(pd *PollDesc) {
+	if pd == nil {
+		return
+	}
+	atomicStoreU32(&pd.closing, 1)
+	pd.mu.lock()
+	pd.rseq++
+	pd.wseq++
+	np.sched.StopTimer(&pd.rt)
+	np.sched.StopTimer(&pd.wt)
+	fd := pd.fd
+	pd.mu.unlock()
+
+	if atomicLoadU32(&np.inited) == 2 {
+		np.os.close(uintptr(fd))
+	}
+	np.unblockWaiters(pd)
+	atomicAddI64(&np.openCount, -1)
+	np.freeDesc(pd)
+}
+
+// Unblock marks pd as closing and wakes all goroutines parked on pd.
+func (np *Netpoller) Unblock(pd *PollDesc) {
+	if pd == nil {
+		return
+	}
+	atomicStoreU32(&pd.closing, 1)
+	pd.mu.lock()
+	pd.rseq++
+	pd.wseq++
+	np.sched.StopTimer(&pd.rt)
+	np.sched.StopTimer(&pd.wt)
+	pd.mu.unlock()
+	np.unblockWaiters(pd)
+}
+
+func (np *Netpoller) unblockWaiters(pd *PollDesc) {
+	rg := np.unblockSlot(&pd.rg, false)
+	wg := np.unblockSlot(&pd.wg, false)
+	if rg != nil {
+		np.sched.Ready(rg, nil)
+	}
+	if wg != nil {
+		np.sched.Ready(wg, nil)
+	}
+}
+
+func (np *Netpoller) checkErr(pd *PollDesc, mode int) int {
+	if atomicLoadU32(&pd.closing) != 0 {
+		return PollErrClosing
+	}
+	if mode == 'r' && atomicLoadI64(&pd.rd) < 0 {
+		return PollErrTimeout
+	}
+	if mode == 'w' && atomicLoadI64(&pd.wd) < 0 {
+		return PollErrTimeout
+	}
+	return PollNoError
+}
+
+// Reset checks for close/timeout errors and clears any stale edge-triggered
+// readiness latch prior to attempting a non-blocking syscall.
+func (np *Netpoller) Reset(pd *PollDesc, mode int) int {
+	if pd == nil {
+		return PollErrNotPollable
+	}
+	if err := np.checkErr(pd, mode); err != PollNoError {
+		return err
+	}
+	if mode == 'r' {
+		atomicStoreUptr(&pd.rg, pdNil)
+	} else if mode == 'w' {
+		atomicStoreUptr(&pd.wg, pdNil)
+	}
+	return PollNoError
+}
+
+// WaitStart attempts to consume a latched readiness notification or parks g on
+// pd for mode ('r' or 'w'). If needPark is true, g has been armed for park and
+// the caller MUST immediately suspend its coroutine, then call WaitErr after
+// resuming.
+func (np *Netpoller) WaitStart(pd *PollDesc, mode int, g *G) (err int, needPark bool) {
+	if pd == nil {
+		return PollErrNotPollable, false
+	}
+	if e := np.checkErr(pd, mode); e != PollNoError {
+		return e, false
+	}
+	gpp := &pd.rg
+	if mode == 'w' {
+		gpp = &pd.wg
+	}
+
+	// Fast path: consume already-arrived readiness notification or reserve pdWait.
+	for {
+		old := atomicLoadUptr(gpp)
+		if old == pdReady {
+			if atomicCasUptr(gpp, pdReady, pdNil) {
+				return np.checkErr(pd, mode), false
+			}
+			continue
+		}
+		if old == pdNil {
+			if atomicCasUptr(gpp, pdNil, pdWait) {
+				break
+			}
+			continue
+		}
+		// Unexpected concurrent waiter on same fd+mode: re-check.
+		return PollNoError, false
+	}
+
+	// Re-check closing/deadline after publishing pdWait.
+	if e := np.checkErr(pd, mode); e != PollNoError {
+		atomicCasUptr(gpp, pdWait, pdNil)
+		return e, false
+	}
+
+	prevWaiters := atomicAddI64(&np.waiters, 1) - 1
+	g.ArmPark()
+	if atomicCasUptr(gpp, pdWait, uintptr(unsafe.Pointer(g))) {
+		if prevWaiters == 0 && np.sched != nil {
+			np.sched.WakeForNetpoll()
+		}
+		return PollNoError, true
+	}
+	// Readiness, close, or deadline raced and transitioned pdWait -> pdReady/pdNil.
+	atomicAddI64(&np.waiters, -1)
+	atomicCasUptr(gpp, pdReady, pdNil)
+	return np.checkErr(pd, mode), false
+}
+
+// WaitErr returns the post-resume status of a WaitStart park.
+func (np *Netpoller) WaitErr(pd *PollDesc, mode int) int {
+	if pd == nil {
+		return PollErrNotPollable
+	}
+	return np.checkErr(pd, mode)
+}
+
+// WaitCanceled drains a canceled read/write wait.
+func (np *Netpoller) WaitCanceled(pd *PollDesc, mode int, g *G) bool {
+	if pd == nil {
+		return true
+	}
+	gpp := &pd.rg
+	if mode == 'w' {
+		gpp = &pd.wg
+	}
+	for {
+		old := atomicLoadUptr(gpp)
+		if old == pdReady {
+			if atomicCasUptr(gpp, pdReady, pdNil) {
+				return true
+			}
+			continue
+		}
+		if old == pdNil {
+			if atomicCasUptr(gpp, pdNil, pdWait) {
+				break
+			}
+			continue
+		}
+		return true
+	}
+	atomicAddI64(&np.waiters, 1)
+	g.ArmPark()
+	if atomicCasUptr(gpp, pdWait, uintptr(unsafe.Pointer(g))) {
+		return false
+	}
+	atomicAddI64(&np.waiters, -1)
+	atomicCasUptr(gpp, pdReady, pdNil)
+	return true
+}
+
+// SetDeadline sets or clears relative read/write deadlines (in ns) on pd.
+// d == 0 clears the deadline; d < 0 marks immediately expired; d > 0 schedules
+// an inline timer firing after d ns.
+func (np *Netpoller) SetDeadline(pd *PollDesc, d int64, mode int) {
+	if pd == nil {
+		return
+	}
+	var abs int64
+	if d > 0 {
+		abs = np.sched.NowNs() + d
+		if abs <= 0 {
+			abs = 1<<63 - 1
+		}
+	} else if d < 0 {
+		abs = -1
+	}
+
+	var rg, wg *G
+	pd.mu.lock()
+	if atomicLoadU32(&pd.closing) != 0 {
+		pd.mu.unlock()
+		return
+	}
+	if mode == 'r' || mode == 'r'+'w' {
+		pd.rseq++
+		seq := pd.rseq
+		atomicStoreI64(&pd.rd, abs)
+		if abs > 0 {
+			p := pd
+			np.sched.ScheduleInlineTimer(&pd.rt, abs, 0, func() {
+				np.deadlineFired(p, seq, true)
+			})
+		} else {
+			np.sched.StopTimer(&pd.rt)
+			if abs < 0 {
+				rg = np.unblockSlot(&pd.rg, false)
+			}
+		}
+	}
+	if mode == 'w' || mode == 'r'+'w' {
+		pd.wseq++
+		seq := pd.wseq
+		atomicStoreI64(&pd.wd, abs)
+		if abs > 0 {
+			p := pd
+			np.sched.ScheduleInlineTimer(&pd.wt, abs, 0, func() {
+				np.deadlineFired(p, seq, false)
+			})
+		} else {
+			np.sched.StopTimer(&pd.wt)
+			if abs < 0 {
+				wg = np.unblockSlot(&pd.wg, false)
+			}
+		}
+	}
+	pd.mu.unlock()
+
+	if rg != nil {
+		np.sched.Ready(rg, nil)
+	}
+	if wg != nil {
+		np.sched.Ready(wg, nil)
+	}
+}
+
+func (np *Netpoller) deadlineFired(pd *PollDesc, seq uintptr, isRead bool) {
+	var woken *G
+	pd.mu.lock()
+	if isRead {
+		if pd.rseq == seq && atomicLoadI64(&pd.rd) > 0 {
+			atomicStoreI64(&pd.rd, -1)
+			woken = np.unblockSlot(&pd.rg, false)
+		}
+	} else {
+		if pd.wseq == seq && atomicLoadI64(&pd.wd) > 0 {
+			atomicStoreI64(&pd.wd, -1)
+			woken = np.unblockSlot(&pd.wg, false)
+		}
+	}
+	pd.mu.unlock()
+	if woken != nil {
+		np.sched.Ready(woken, nil)
+	}
+}
+
+func (np *Netpoller) unblockSlot(gpp *uintptr, ioready bool) *G {
+	for {
+		old := atomicLoadUptr(gpp)
+		if old == pdReady {
+			return nil
+		}
+		if old == pdNil && !ioready {
+			// Closing/timeout does not need to latch pdReady (checkErr reports it).
+			return nil
+		}
+		newVal := pdNil
+		if ioready && (old == pdNil || old == pdWait) {
+			newVal = pdReady
+		}
+		if atomicCasUptr(gpp, old, newVal) {
+			if old == pdWait || old == pdNil {
+				return nil
+			}
+			atomicAddI64(&np.waiters, -1)
+			return (*G)(unsafe.Pointer(old))
+		}
+	}
+}
+
+func (np *Netpoller) ready(pd *PollDesc, wakeR, wakeW bool, head, tail *G) (*G, *G) {
+	if pd == nil {
+		return head, tail
+	}
+	if wakeR {
+		if g := np.unblockSlot(&pd.rg, true); g != nil {
+			// Coordinate with the 2-phase park FSM so we never run g before its
+			// caller chain finishes unwinding into commitPark.
+			if atomicSwapU32(&g.parkState, parkWoken) == parked {
+				head, tail = appendReadyG(g, head, tail)
+			}
+		}
+	}
+	if wakeW {
+		if g := np.unblockSlot(&pd.wg, true); g != nil {
+			if atomicSwapU32(&g.parkState, parkWoken) == parked {
+				head, tail = appendReadyG(g, head, tail)
+			}
+		}
+	}
+	return head, tail
+}
+
+func appendReadyG(g, head, tail *G) (*G, *G) {
+	g.next = nil
+	if tail == nil {
+		return g, g
+	}
+	tail.next = g
+	return head, g
+}
+
+// Poll polls OS I/O events. delayNs == 0 is non-blocking; > 0 waits up to
+// delayNs; < 0 waits until an I/O event or Wake arrives.
+func (np *Netpoller) Poll(delayNs int64) *G {
+	if atomicLoadU32(&np.inited) != 2 {
+		return nil
+	}
+	if delayNs == 0 && atomicLoadI64(&np.waiters) == 0 {
+		return nil
+	}
+	return np.os.poll(np, delayNs)
+}
+
+// Wake interrupts a blocking Poll call.
+func (np *Netpoller) Wake() {
+	if atomicLoadU32(&np.inited) != 2 {
+		return
+	}
+	np.os.wake()
+}
