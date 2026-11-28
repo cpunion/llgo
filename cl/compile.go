@@ -229,7 +229,8 @@ type context struct {
 	coroV2Analyzer   *corov2.Analyzer
 	coroV2           *coroV2FuncState
 	coroV2LiveBlocks []bool
-	coroV2GoSeq    int
+	coroV2ReadOnly   map[*ssa.Function]bool
+	coroV2GoSeq      int
 }
 
 func (p *context) rewriteValue(name string) (string, bool) {
@@ -727,8 +728,6 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		if f.Recover != nil && (!p.coroV2Enabled() || isCoroAsync) { // set recover block
 			fn.SetRecover(fn.Block(f.Recover.Index))
 		}
-		dbgEnabled := p.options.Debug
-		dbgSymsEnabled := p.options.DebugSymbols && (f == nil || f.Origin() == nil)
 		p.inits = append(p.inits, func() {
 			oldFn, oldGoFn, oldMethodNilDerefChecks, oldCallerFrameMark := p.fn, p.goFn, p.methodNilDerefChecks, p.callerFrameMark
 			oldRecvNilDerefChecks := p.recvNilDerefChecks
@@ -737,21 +736,29 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			oldGCRoots, oldGCClosureRoot := p.gcRoots, p.gcClosureRoot
 			oldSafepointEntry, oldSafepoints := p.safepointEntry, p.safepoints
 			oldCoroV2, oldCoroV2Live := p.coroV2, p.coroV2LiveBlocks
-			p.fn = fn
-			p.goFn = f
-			p.coroV2 = nil
-			p.coroV2LiveBlocks = nil
-			if p.coroV2Enabled() && !isCoroAsync && !isCgo {
-				p.coroV2LiveBlocks = corov2.LiveBlocks(f)
+			oldDebug, oldDebugSyms := p.options.Debug, p.options.DebugSymbols
+
+			var fastWrapBlks []bool
+			var slowFn llssa.Function
+			if isCoroAsync && !isCgo && !hasCtx && !disableInline && !noInlineDirective && !runtimeStackNoInline && !pcLineNoInline && !usesRecover {
+				if fb := p.coroV2FastWrapperPlan(f); fb != nil {
+					fastWrapBlks = fb
+					slowFn = pkg.NewCoroV2SlowFunc(declName+".slow", sig, p.needsLinkOnce(f))
+					slowFn.MakeBlocks(nblk)
+					if f.Recover != nil {
+						slowFn.SetRecover(slowFn.Block(f.Recover.Index))
+					}
+					if p.prog.FuncInfoMetadataEnabled() {
+						goName := fn.Name()
+						if pkgTypes != nil {
+							goName = funcName(pkgTypes, f, false)
+						}
+						pos := p.funcInfoPosition(f)
+						pkg.EmitFuncInfo(slowFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
+					}
+				}
 			}
-			p.callerFrameMark = llssa.Nil
-			p.locality.function = localityFunction{}
-			p.state = state // restore pkgState when compiling funcBody
-			if f.Recover != nil && (!p.coroV2Enabled() || isCoroAsync) {
-				p.recoverSlots = make(map[*ssa.Alloc]none)
-			} else {
-				p.recoverSlots = nil
-			}
+
 			defer func() {
 				p.fn, p.goFn, p.methodNilDerefChecks, p.callerFrameMark = oldFn, oldGoFn, oldMethodNilDerefChecks, oldCallerFrameMark
 				p.recvNilDerefChecks = oldRecvNilDerefChecks
@@ -761,67 +768,113 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosureRoot
 				p.safepointEntry, p.safepoints = oldSafepointEntry, oldSafepoints
 				p.coroV2, p.coroV2LiveBlocks = oldCoroV2, oldCoroV2Live
+				p.options.Debug, p.options.DebugSymbols = oldDebug, oldDebugSyms
 			}()
-			p.phis = nil
-			if dbgSymsEnabled {
-				p.debugDIVars = make(map[*types.Var]llssa.DIVar)
-				p.debugAllocVars = collectDebugAllocVariables(f)
-			} else {
-				p.debugDIVars = nil
-				p.debugAllocVars = nil
-			}
-			dbgGoSSADump(f)
-			dbgInstrln("==> FuncBody", name)
-			b := fn.NewBuilder()
-			if dbgEnabled {
-				pos := p.goProg.Fset.Position(f.Pos())
-				bodyPos := p.getFuncBodyPos(f)
-				b.DebugFunction(fn, debugFunctionScope(f), pos, bodyPos)
-			}
-			p.prepareExportedLocalContext(f)
-			p.bvals = make(map[ssa.Value]llssa.Expr)
-			p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(f, p.options.ReceiverNilChecks)
-			p.prepareCooperativeSafepoints(f, isCgo)
-			p.prepareGCRoots(f, hasCtx)
-			if isCoroAsync && !isCgo {
-				p.beginCoroV2Func(b, fn, f, sig)
-			}
-			p.initGCRoots(b, f)
-			off := make([]int, len(f.Blocks))
-			if isCgo {
-				p.cgoArgs = make([]llssa.Expr, len(f.Params))
-				for i, param := range f.Params {
-					p.cgoArgs[i] = p.compileValue(b, param)
+
+			compileBody := func(targetFn llssa.Function, mode int) {
+				// mode: 0 = normal, 1 = fast-wrapper, 2 = slow-companion
+				p.fn = targetFn
+				p.goFn = f
+				p.coroV2 = nil
+				p.coroV2LiveBlocks = nil
+				if mode == 1 {
+					p.coroV2LiveBlocks = fastWrapBlks
+					p.options.Debug = false
+					p.options.DebugSymbols = false
+				} else {
+					p.options.Debug = oldDebug
+					p.options.DebugSymbols = oldDebugSyms
+					if p.coroV2Enabled() && !isCoroAsync && !isCgo {
+						p.coroV2LiveBlocks = corov2.LiveBlocks(f)
+					}
 				}
-			} else {
-				for i, block := range f.Blocks {
-					off[i] = p.compilePhis(b, block)
+				p.callerFrameMark = llssa.Nil
+				p.locality.function = localityFunction{}
+				p.state = state // restore pkgState when compiling funcBody
+				if f.Recover != nil && mode != 1 && (!p.coroV2Enabled() || isCoroAsync) {
+					p.recoverSlots = make(map[*ssa.Alloc]none)
+				} else {
+					p.recoverSlots = nil
 				}
-			}
-			p.blkInfos = blocks.Infos(f.Blocks)
-			i := 0
-			for {
-				block := f.Blocks[i]
-				doModInit := (i == 1 && isInit)
-				p.compileBlock(b, block, off[i], doModInit)
+				p.phis = nil
+				curDbg := p.options.Debug
+				curDbgSyms := p.options.DebugSymbols && (f == nil || f.Origin() == nil)
+				if curDbgSyms {
+					p.debugDIVars = make(map[*types.Var]llssa.DIVar)
+					p.debugAllocVars = collectDebugAllocVariables(f)
+				} else {
+					p.debugDIVars = nil
+					p.debugAllocVars = nil
+				}
+				if mode != 2 {
+					dbgGoSSADump(f)
+					dbgInstrln("==> FuncBody", name)
+				}
+				b := targetFn.NewBuilder()
+				if curDbg {
+					pos := p.goProg.Fset.Position(f.Pos())
+					bodyPos := p.getFuncBodyPos(f)
+					b.DebugFunction(targetFn, debugFunctionScope(f), pos, bodyPos)
+				}
+				p.prepareExportedLocalContext(f)
+				p.bvals = make(map[ssa.Value]llssa.Expr)
+				p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(f, p.options.ReceiverNilChecks)
+				p.prepareCooperativeSafepoints(f, isCgo)
+				p.prepareGCRoots(f, hasCtx)
+				if isCoroAsync && !isCgo {
+					switch mode {
+					case 1:
+						p.beginCoroV2FastWrapper(b, targetFn, slowFn, f, sig, fastWrapBlks)
+					case 2:
+						p.beginCoroV2FuncEx(b, targetFn, f, sig, false)
+					default:
+						p.beginCoroV2Func(b, targetFn, f, sig)
+					}
+				}
+				p.initGCRoots(b, f)
+				off := make([]int, len(f.Blocks))
 				if isCgo {
-					// just process first block for performance
-					break
+					p.cgoArgs = make([]llssa.Expr, len(f.Params))
+					for i, param := range f.Params {
+						p.cgoArgs[i] = p.compileValue(b, param)
+					}
+				} else {
+					for i, block := range f.Blocks {
+						off[i] = p.compilePhis(b, block)
+					}
 				}
-				if i = p.blkInfos[i].Next; i < 0 {
-					break
+				p.blkInfos = blocks.Infos(f.Blocks)
+				i := 0
+				for {
+					block := f.Blocks[i]
+					doModInit := (i == 1 && isInit)
+					p.compileBlock(b, block, off[i], doModInit)
+					if isCgo {
+						// just process first block for performance
+						break
+					}
+					if i = p.blkInfos[i].Next; i < 0 {
+						break
+					}
 				}
+				for _, phi := range p.phis {
+					phi()
+				}
+				if isCoroAsync && !isCgo {
+					p.finishCoroV2Func(b, f)
+				}
+				b.EndBuild()
 			}
-			for _, phi := range p.phis {
-				phi()
-			}
-			if isCoroAsync && !isCgo {
-				p.finishCoroV2Func(b, f)
+
+			if fastWrapBlks != nil {
+				compileBody(slowFn, 2)
+				compileBody(fn, 1)
+			} else {
+				compileBody(fn, 0)
 			}
 			for _, childInit := range childInits {
 				childInit()
 			}
-			b.EndBuild()
 		})
 	}
 	return fn, nil, goFunc
@@ -1866,6 +1919,9 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 		liveEdges := make([]ssa.Value, 0, len(preds))
 		for i, pred := range preds {
 			if live != nil && (!live[pred.Index] || !corov2.LiveEdge(pred, v.Block())) {
+				continue
+			}
+			if st != nil && st.fastWrapBlks != nil && v.Block().Dominates(pred) {
 				continue
 			}
 			bblks = append(bblks, p.fn.Block(pred.Index))

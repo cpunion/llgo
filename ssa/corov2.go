@@ -200,6 +200,20 @@ func (p Package) NewCoroV2Func(
 	return fn
 }
 
+// NewCoroV2SlowFunc declares the private/internal coroutine companion for a
+// zero-frame Two-Phase Fast-Path wrapper. It shares the exact $async ABI and
+// is marked noinline so LLVM keeps coroutine frame setup out of the fast entry.
+func (p Package) NewCoroV2SlowFunc(
+	name string, origSig *types.Signature, instantiated bool,
+) Function {
+	fn := p.NewCoroV2Func(name, origSig, nil, instantiated)
+	if !instantiated {
+		fn.impl.SetLinkage(llvm.InternalLinkage)
+	}
+	fn.Inline(NoInline)
+	return fn
+}
+
 // EmitCoroV2PlainThunk emits a tiny non-coroutine $async adapter wrapping a
 // Plain function so it can be called uniformly through funcvals, closures,
 // interface method tables, and init/main dispatch.
@@ -790,6 +804,19 @@ func (b Builder) EmitCoroV2TailCallAsync(
 	if !envVal.IsNil() {
 		prog.markClosureEnvCall(hdl, 0)
 	}
+	b.impl.CreateRet(hdl)
+}
+
+// EmitCoroV2TailForward forwards every raw LLVM parameter of fn verbatim to
+// slowFn (which has the identical $async LLVM signature) as a tail call.
+func (b Builder) EmitCoroV2TailForward(fn, slowFn Function) {
+	n := fn.impl.ParamsCount()
+	args := make([]llvm.Value, n)
+	for i := 0; i < n; i++ {
+		args[i] = fn.impl.Param(i)
+	}
+	hdl := b.impl.CreateCall(slowFn.Type.ll, slowFn.impl, args, "corov2.slow")
+	hdl.SetTailCall(true)
 	b.impl.CreateRet(hdl)
 }
 

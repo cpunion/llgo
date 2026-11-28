@@ -50,6 +50,14 @@ type coroV2FuncState struct {
 	lazyEnterRaw  llvm.BasicBlock
 	lazyEnterBlk  llssa.BasicBlock
 	fastLpadBlk   llvm.BasicBlock
+
+	// Two-Phase Read-Only Fast-Path Wrapper: fn is a plain non-coroutine $async
+	// function executing an acyclic read-only guard -> pure commit fast DAG,
+	// tail-calling fastSlowFn (the unmodified coroutine) on any fallback edge.
+	fastWrapBlks    []bool
+	fastFallbackRaw llvm.BasicBlock
+	fastFallbackBlk llssa.BasicBlock
+	fastSlowFn      llssa.Function
 }
 
 type coroV2DeferKind uint8
@@ -319,25 +327,31 @@ func (p *context) coroV2FuncVal(v *ssa.Function) (llssa.Expr, bool) {
 }
 
 func (p *context) beginCoroV2Func(b llssa.Builder, fn llssa.Function, f *ssa.Function, sig *types.Signature) {
+	p.beginCoroV2FuncEx(b, fn, f, sig, true)
+}
+
+func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.Function, sig *types.Signature, allowLazy bool) {
 	ctx := p.prog.LLVMContext()
 	b.SetBlock(fn.Block(0))
 
-	if tailCalls, ok := p.coroV2TailOnlyCalls(f); ok {
-		b.EmitCoroV2TailPersonality(fn)
-		lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.tail.lpad")
-		fn.SetCoroV2Lpad(lpadBlk)
-		if !isCoroV2RecoverTransparent(f) {
-			b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
+	if allowLazy {
+		if tailCalls, ok := p.coroV2TailOnlyCalls(f); ok {
+			b.EmitCoroV2TailPersonality(fn)
+			lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.tail.lpad")
+			fn.SetCoroV2Lpad(lpadBlk)
+			if !isCoroV2RecoverTransparent(f) {
+				b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
+			}
+			p.coroV2 = &coroV2FuncState{
+				fn:        fn,
+				goFn:      f,
+				origSig:   sig,
+				lpadBlk:   lpadBlk,
+				tailOnly:  true,
+				tailCalls: tailCalls,
+			}
+			return
 		}
-		p.coroV2 = &coroV2FuncState{
-			fn:        fn,
-			goFn:      f,
-			origSig:   sig,
-			lpadBlk:   lpadBlk,
-			tailOnly:  true,
-			tailCalls: tailCalls,
-		}
-		return
 	}
 
 	goName := fn.Name()
@@ -347,42 +361,44 @@ func (p *context) beginCoroV2Func(b llssa.Builder, fn llssa.Function, f *ssa.Fun
 	pos := p.funcInfoPosition(f)
 	desc := p.pkg.EmitCoroV2FrameDesc(goName, pos.Filename)
 
-	if fastBlks, slowEntry := p.coroV2LazyEntryPlan(f); slowEntry != nil {
-		if !isCoroV2RecoverTransparent(f) {
-			b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
-		}
-		enterRaw := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.enter")
-		fastLpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.fast.lpad")
-		lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.lpad")
-		unwindBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.unwind")
+	if allowLazy {
+		if fastBlks, slowEntry := p.coroV2LazyEntryPlan(f); slowEntry != nil {
+			if !isCoroV2RecoverTransparent(f) {
+				b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
+			}
+			enterRaw := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.enter")
+			fastLpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.fast.lpad")
+			lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.lpad")
+			unwindBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.unwind")
 
-		coro := b.BeginCoroV2At(fn, fn.Block(0).FirstLLVMBlock(), enterRaw, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
-		st := &coroV2FuncState{
-			coro:          coro,
-			fn:            fn,
-			goFn:          f,
-			origSig:       sig,
-			lpadBlk:       lpadBlk,
-			unwindBlk:     unwindBlk,
-			fastBlks:      fastBlks,
-			lazySlowEntry: slowEntry,
-			lazyEnterRaw:  enterRaw,
-			lazyEnterBlk:  fn.WrapCoroV2RawBlock(enterRaw),
-			fastLpadBlk:   fastLpadBlk,
-		}
-		p.coroV2 = st
+			coro := b.BeginCoroV2At(fn, fn.Block(0).FirstLLVMBlock(), enterRaw, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
+			st := &coroV2FuncState{
+				coro:          coro,
+				fn:            fn,
+				goFn:          f,
+				origSig:       sig,
+				lpadBlk:       lpadBlk,
+				unwindBlk:     unwindBlk,
+				fastBlks:      fastBlks,
+				lazySlowEntry: slowEntry,
+				lazyEnterRaw:  enterRaw,
+				lazyEnterBlk:  fn.WrapCoroV2RawBlock(enterRaw),
+				fastLpadBlk:   fastLpadBlk,
+			}
+			p.coroV2 = st
 
-		// Initialize defer state slots inside coro.BodyStart() so fast paths
-		// never touch deferHead/deferInUnw/deferRetIdx, then jump into slowEntry.
-		if funcHasDefer(f) {
-			st.initDeferSlots(b)
-		}
-		b.LLVMBuilder().CreateBr(fn.Block(slowEntry.Index).FirstLLVMBlock())
+			// Initialize defer state slots inside coro.BodyStart() so fast paths
+			// never touch deferHead/deferInUnw/deferRetIdx, then jump into slowEntry.
+			if funcHasDefer(f) {
+				st.initDeferSlots(b)
+			}
+			b.LLVMBuilder().CreateBr(fn.Block(slowEntry.Index).FirstLLVMBlock())
 
-		// Restore builder to function entry block (block 0) and attach fastLpad.
-		b.SetBlock(fn.Block(0))
-		fn.SetCoroV2Lpad(fastLpadBlk)
-		return
+			// Restore builder to function entry block (block 0) and attach fastLpad.
+			b.SetBlock(fn.Block(0))
+			fn.SetCoroV2Lpad(fastLpadBlk)
+			return
+		}
 	}
 
 	coro := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
@@ -953,10 +969,487 @@ func coroV2ValueStaysInBlocks(root ssa.Value, allowedBlks []bool) bool {
 }
 
 func (p *context) coroV2BlockTarget(from, to *ssa.BasicBlock) llssa.BasicBlock {
-	if st := p.coroV2; st != nil && st.fastBlks != nil && st.fastBlks[from.Index] && to == st.lazySlowEntry {
-		return st.lazyEnterBlk
+	if st := p.coroV2; st != nil {
+		if st.fastWrapBlks != nil {
+			if !st.fastWrapBlks[to.Index] || to.Dominates(from) {
+				return st.fastFallbackBlk
+			}
+			return p.fn.Block(to.Index)
+		}
+		if st.fastBlks != nil && st.fastBlks[from.Index] && to == st.lazySlowEntry {
+			return st.lazyEnterBlk
+		}
 	}
 	return p.fn.Block(to.Index)
+}
+
+// beginCoroV2FastWrapper configures fn as a plain non-coroutine $async entry
+// wrapper that runs the verified acyclic fast DAG (fastBlks) with zero frame
+// allocation and tail-forwards to slowFn on any fallback edge.
+func (p *context) beginCoroV2FastWrapper(b llssa.Builder, fn, slowFn llssa.Function, f *ssa.Function, sig *types.Signature, fastBlks []bool) {
+	ctx := p.prog.LLVMContext()
+	b.SetBlock(fn.Block(0))
+	b.EmitCoroV2TailPersonality(fn)
+	lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.fast.lpad")
+	fallbackRaw := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.fast.slow")
+	fn.SetCoroV2Lpad(lpadBlk)
+	if !isCoroV2RecoverTransparent(f) {
+		b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
+	}
+	p.coroV2 = &coroV2FuncState{
+		fn:              fn,
+		goFn:            f,
+		origSig:         sig,
+		lpadBlk:         lpadBlk,
+		tailOnly:        true,
+		fastWrapBlks:    fastBlks,
+		fastFallbackRaw: fallbackRaw,
+		fastFallbackBlk: fn.WrapCoroV2RawBlock(fallbackRaw),
+		fastSlowFn:      slowFn,
+	}
+}
+
+// coroV2FastWrapperPlan computes a provably-bounded, safely-reversible
+// Two-Phase Read-Only Fast-Path DAG for Async function f:
+//   - guardBlks: strictly acyclic, strictly read-only blocks (zero non-local
+//     writes, zero heap allocations, zero async/defer/panic/loop ops). Any edge
+//     leaving the fast DAG safely tail-calls the unmodified coroutine slowFn.
+//   - commitBlks: strictly acyclic pure blocks from which every path ends in
+//     *ssa.Return inside commitBlks (no fallback possible, so Plain writes are
+//     safe and return directly via EmitCoroV2TailReturn with zero frame).
+//
+// Returns nil when f is already tailOnly, has no non-error fast-return path,
+// exceeds the compact size budget, or fails any soundness check.
+func (p *context) coroV2FastWrapperPlan(f *ssa.Function) []bool {
+	if f == nil || len(f.Blocks) < 2 || f.Recover != nil {
+		return nil
+	}
+	if f.Name() == "init" || strings.HasPrefix(f.Name(), "init$") {
+		return nil
+	}
+	if p.pkg != nil && p.pkg.Path() == "main" && f.Name() == "main" {
+		return nil
+	}
+	if p.functionUsesRecover(f) {
+		return nil
+	}
+	if _, ok := p.coroV2TailOnlyCalls(f); ok {
+		return nil
+	}
+
+	n := len(f.Blocks)
+	isSpecialRuntime := func(cv *ssa.Function) bool {
+		if cv == nil || cv.Pkg == nil || cv.Pkg.Pkg == nil {
+			return false
+		}
+		switch cv.Pkg.Pkg.Path() {
+		case "runtime", "github.com/xgo-dev/llgo/runtime/internal/lib/runtime",
+			"github.com/xgo-dev/llgo/runtime/internal/runtime":
+			switch cv.Name() {
+			case "Gosched", "coroV2Suspend", "Goexit":
+				return true
+			}
+		case "time", "github.com/xgo-dev/llgo/runtime/internal/lib/time":
+			if cv.Name() == "Sleep" {
+				return true
+			}
+		}
+		return false
+	}
+
+	blockPure := func(blk *ssa.BasicBlock) bool {
+		if blk == f.Recover {
+			return false
+		}
+		for _, ins := range blk.Instrs {
+			switch iv := ins.(type) {
+			case *ssa.Defer, *ssa.RunDefers, *ssa.Send, *ssa.Select, *ssa.Panic, *ssa.Range, *ssa.Next:
+				return false
+			case *ssa.UnOp:
+				if iv.Op == token.ARROW {
+					return false
+				}
+			case *ssa.Call:
+				if iv.Call.Method != nil {
+					return false
+				}
+				if p.funcKind(iv.Call.Value) == fnIgnore {
+					continue
+				}
+				switch cv := iv.Call.Value.(type) {
+				case *ssa.Builtin:
+					if cv.Name() == "recover" || cv.Name() == "ssa:deferstack" {
+						return false
+					}
+				case *ssa.Function:
+					if isSpecialRuntime(cv) {
+						return false
+					}
+					_, _, ftype := p.funcName(cv)
+					switch ftype {
+					case llgoAlloca, llgoAllocaCStr, llgoAllocaCStrs, llgoSigsetjmp:
+						return false
+					case goFunc:
+						if p.coroV2FuncIsAsync(cv) {
+							return false
+						}
+					}
+				default:
+					if _, ok := iv.Call.Value.Type().Underlying().(*types.Signature); ok {
+						if !p.type_(iv.Call.Value.Type(), llssa.InGo).IsFuncPtr() {
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	pure := make([]bool, n)
+	ro := make([]bool, n)
+	for _, blk := range f.Blocks {
+		if !blockPure(blk) {
+			continue
+		}
+		pure[blk.Index] = true
+		isRO := true
+		for _, ins := range blk.Instrs {
+			if !p.coroV2InstrIsReadOnly(ins, 0) {
+				isRO = false
+				break
+			}
+		}
+		ro[blk.Index] = isRO
+	}
+	if !ro[0] {
+		return nil
+	}
+
+	// 1. Forward BFS from b0 along live non-back-edges through (ro || pure) to
+	// identify candidate blocks, then restrict to blocks that can enter via ro.
+	errType := types.Universe.Lookup("error").Type()
+	isSuccessRet := func(ret *ssa.Return, allowed []bool) bool {
+		res := f.Signature.Results()
+		if res == nil || res.Len() == 0 {
+			return true
+		}
+		lastT := res.At(res.Len() - 1).Type()
+		if !types.Identical(lastT, errType) {
+			return true
+		}
+		v := ret.Results[len(ret.Results)-1]
+		if c, ok := v.(*ssa.Const); ok {
+			return c.IsNil()
+		}
+		if phi, ok := v.(*ssa.Phi); ok {
+			pb := phi.Block()
+			for i, pred := range pb.Preds {
+				if allowed != nil && (!allowed[pred.Index] || pb.Dominates(pred) || !corov2.LiveEdge(pred, pb)) {
+					continue
+				}
+				if c, ok := phi.Edges[i].(*ssa.Const); ok && c.IsNil() {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// 2. Compute commitBlks: acyclic pure blocks from which EVERY live outgoing
+	// edge stays inside commitBlks and terminates in *ssa.Return.
+	commit := make([]bool, n)
+	changed := true
+	for changed {
+		changed = false
+		for _, blk := range f.Blocks {
+			if !pure[blk.Index] || commit[blk.Index] {
+				continue
+			}
+			if len(blk.Succs) == 0 {
+				if len(blk.Instrs) > 0 {
+					if _, isRet := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return); isRet {
+						commit[blk.Index] = true
+						changed = true
+					}
+				}
+				continue
+			}
+			allC := true
+			hasLiveSucc := false
+			for _, s := range blk.Succs {
+				if !corov2.LiveEdge(blk, s) {
+					continue
+				}
+				hasLiveSucc = true
+				if s.Dominates(blk) || !commit[s.Index] {
+					allC = false
+					break
+				}
+			}
+			if allC && hasLiveSucc {
+				commit[blk.Index] = true
+				changed = true
+			}
+		}
+	}
+	if commit[0] {
+		return nil
+	}
+
+	// 3. Forward BFS from b0 along live non-back-edges through (ro || commit).
+	reachFast := make([]bool, n)
+	reachFast[0] = true
+	q := []*ssa.BasicBlock{f.Blocks[0]}
+	for len(q) > 0 {
+		cur := q[0]
+		q = q[1:]
+		for _, s := range cur.Succs {
+			if !corov2.LiveEdge(cur, s) || s.Dominates(cur) || reachFast[s.Index] {
+				continue
+			}
+			if ro[s.Index] || commit[s.Index] {
+				reachFast[s.Index] = true
+				q = append(q, s)
+			}
+		}
+	}
+
+	// 4. Backward reachability to at least one success-Return commit block.
+	useful := make([]bool, n)
+	for _, blk := range f.Blocks {
+		if !reachFast[blk.Index] || !commit[blk.Index] || len(blk.Instrs) == 0 {
+			continue
+		}
+		if ret, ok := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return); ok && isSuccessRet(ret, reachFast) {
+			useful[blk.Index] = true
+		}
+	}
+	changed = true
+	for changed {
+		changed = false
+		for _, blk := range f.Blocks {
+			if !reachFast[blk.Index] || useful[blk.Index] {
+				continue
+			}
+			for _, s := range blk.Succs {
+				if corov2.LiveEdge(blk, s) && !s.Dominates(blk) && useful[s.Index] {
+					useful[blk.Index] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	if !useful[0] {
+		return nil
+	}
+	// Close useful forward over commit subgraphs so no commit block can ever
+	// exit to fallbackBlk after side effects have occurred.
+	changed = true
+	for changed {
+		changed = false
+		for _, blk := range f.Blocks {
+			if !useful[blk.Index] || !commit[blk.Index] {
+				continue
+			}
+			for _, s := range blk.Succs {
+				if corov2.LiveEdge(blk, s) && !s.Dominates(blk) && !useful[s.Index] {
+					if !commit[s.Index] {
+						return nil
+					}
+					useful[s.Index] = true
+					changed = true
+				}
+			}
+		}
+	}
+
+	// 5. Verify strict acyclicity (handles even irreducible goto cycles),
+	// presence of a fallback edge, Phi predecessor availability, and size budget.
+	color := make([]uint8, n)
+	var hasCycle func(b *ssa.BasicBlock) bool
+	hasCycle = func(b *ssa.BasicBlock) bool {
+		color[b.Index] = 1
+		for _, s := range b.Succs {
+			if !corov2.LiveEdge(b, s) || !useful[s.Index] || s.Dominates(b) {
+				continue
+			}
+			if color[s.Index] == 1 {
+				return true
+			}
+			if color[s.Index] == 0 && hasCycle(s) {
+				return true
+			}
+		}
+		color[b.Index] = 2
+		return false
+	}
+	if hasCycle(f.Blocks[0]) {
+		return nil
+	}
+
+	fastCount, totalInstrs := 0, 0
+	hasFallback := false
+	for _, blk := range f.Blocks {
+		if !useful[blk.Index] {
+			continue
+		}
+		fastCount++
+		totalInstrs += len(blk.Instrs)
+		if !commit[blk.Index] && !ro[blk.Index] {
+			return nil
+		}
+		for _, s := range blk.Succs {
+			if !corov2.LiveEdge(blk, s) {
+				continue
+			}
+			if !useful[s.Index] || s.Dominates(blk) {
+				if commit[blk.Index] {
+					return nil
+				}
+				hasFallback = true
+			}
+		}
+		for _, ins := range blk.Instrs {
+			phi, ok := ins.(*ssa.Phi)
+			if !ok {
+				break
+			}
+			validPreds := 0
+			for _, pred := range blk.Preds {
+				if useful[pred.Index] && !blk.Dominates(pred) && corov2.LiveEdge(pred, blk) {
+					validPreds++
+				}
+			}
+			if validPreds == 0 {
+				return nil
+			}
+			_ = phi
+		}
+	}
+	if !hasFallback || fastCount > 28 || totalInstrs > 180 {
+		return nil
+	}
+	return useful
+}
+
+func coroV2IsLocalStackAddr(v ssa.Value) bool {
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Alloc:
+			return !x.Heap
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func (p *context) coroV2InstrIsReadOnly(ins ssa.Instruction, depth int) bool {
+	switch iv := ins.(type) {
+	case *ssa.Store:
+		return coroV2IsLocalStackAddr(iv.Addr)
+	case *ssa.Alloc:
+		return !iv.Heap
+	case *ssa.MapUpdate, *ssa.Go, *ssa.Defer, *ssa.RunDefers, *ssa.Send, *ssa.Select,
+		*ssa.Panic, *ssa.Range, *ssa.Next,
+		*ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeChan, *ssa.MakeClosure, *ssa.MakeInterface:
+		return false
+	case *ssa.Convert:
+		// Disallow string <-> []byte/[]rune conversions in guard blocks so no
+		// heap allocation can occur before committing to the fast path.
+		src := iv.X.Type().Underlying()
+		dst := iv.Type().Underlying()
+		_, srcStr := src.(*types.Basic)
+		_, dstStr := dst.(*types.Basic)
+		_, srcSl := src.(*types.Slice)
+		_, dstSl := dst.(*types.Slice)
+		if (srcStr && dstSl) || (srcSl && dstStr) {
+			return false
+		}
+		return true
+	case *ssa.UnOp:
+		return iv.Op != token.ARROW
+	case *ssa.Call:
+		if iv.Call.Method != nil {
+			return false
+		}
+		if p.funcKind(iv.Call.Value) == fnIgnore {
+			return true
+		}
+		switch cv := iv.Call.Value.(type) {
+		case *ssa.Builtin:
+			switch cv.Name() {
+			case "len", "cap", "min", "max", "complex", "real", "imag":
+				return true
+			default:
+				return false
+			}
+		case *ssa.Function:
+			_, _, ftype := p.funcName(cv)
+			if ftype != goFunc {
+				return false
+			}
+			if p.coroV2FuncIsAsync(cv) {
+				return false
+			}
+			return p.coroV2FuncIsReadOnly(cv, depth+1)
+		default:
+			return false
+		}
+	default:
+		return true
+	}
+}
+
+func (p *context) coroV2FuncIsReadOnly(f *ssa.Function, depth int) bool {
+	if f == nil || p.coroV2FuncIsAsync(f) {
+		return false
+	}
+	if p.coroV2ReadOnly == nil {
+		p.coroV2ReadOnly = make(map[*ssa.Function]bool, 64)
+	}
+	if res, ok := p.coroV2ReadOnly[f]; ok {
+		return res
+	}
+	if f.Pkg != nil && f.Pkg.Pkg != nil {
+		pp := f.Pkg.Pkg.Path()
+		if pp == "sync/atomic" || pp == "internal/runtime/atomic" {
+			ok := strings.HasPrefix(f.Name(), "Load")
+			p.coroV2ReadOnly[f] = ok
+			return ok
+		}
+	}
+	if len(f.Blocks) == 0 {
+		ok := f.Pkg != nil && f.Pkg.Pkg != nil && f.Pkg.Pkg.Path() == "internal/bytealg"
+		p.coroV2ReadOnly[f] = ok
+		return ok
+	}
+	if depth > 4 {
+		return false
+	}
+	// Mark false conservatively while inspecting to break any cycle.
+	p.coroV2ReadOnly[f] = false
+	live := corov2.LiveBlocks(f)
+	for _, blk := range f.Blocks {
+		if !live[blk.Index] {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			if !p.coroV2InstrIsReadOnly(ins, depth) {
+				return false
+			}
+		}
+	}
+	p.coroV2ReadOnly[f] = true
+	return true
 }
 
 // coroV2WireLazySlowPhi wires incoming edges for a *ssa.Phi in st.lazySlowEntry,
@@ -1082,6 +1575,10 @@ func (p *context) finishCoroV2Func(b llssa.Builder, f *ssa.Function) {
 	ptrTy := prog.VoidPtr().LLVMType()
 	i32Ty := prog.Int32().LLVMType()
 	if st.tailOnly {
+		if !st.fastFallbackRaw.IsNil() {
+			b.SetCoroV2ScratchBlock(st.fastFallbackRaw)
+			b.EmitCoroV2TailForward(st.fn, st.fastSlowFn)
+		}
 		ib.SetInsertPointAtEnd(st.lpadBlk)
 		lpTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
 		lp := ib.CreateLandingPad(lpTy, 0, "corov2.tail.lp")
