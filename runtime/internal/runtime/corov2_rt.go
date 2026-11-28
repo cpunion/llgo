@@ -460,6 +460,13 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 		if atomic.Load(&coroSysmonStop) != 0 {
 			break
 		}
+		if sched.IsDone() {
+			// Keep preempting any lingering daemon goroutine during RunMain
+			// shutdown even after main exited and LiveGoroutines() dropped to 1.
+			sched.PreemptAll()
+			sleepUs = 20
+			continue
+		}
 		elapsedUs += uint32(sleepUs)
 		anySyscall := sched.RetakeSyscalls(lastTicks, sameCount)
 		maxSleep := c.Uint(2_000)

@@ -964,6 +964,11 @@ func (s *Scheduler) runWorkers() {
 	}
 }
 
+// IsDone reports whether the scheduler has entered shutdown.
+func (s *Scheduler) IsDone() bool {
+	return s.isDone()
+}
+
 func (s *Scheduler) isDone() bool {
 	if atomicLoadU32(&s.stopped) != 0 {
 		return true
@@ -1160,6 +1165,14 @@ func (s *Scheduler) execG(p *P, g *G) {
 		atomicStoreU32(&g.Preempt, 0)
 	}
 	atomicStorePtr(&p.curG, unsafe.Pointer(g))
+	if s.isDone() {
+		// Dekker barrier with mainDone/Stop + PreemptAll: if shutdown started
+		// before p.curG was visible to PreemptAll (or while Preempt was being
+		// cleared above), abort before starting/resuming g.
+		atomicStorePtr(&p.curG, nil)
+		g.curP = nil
+		return
+	}
 	if s.hooks.OnBindG != nil {
 		s.hooks.OnBindG(g)
 	}
@@ -1193,6 +1206,9 @@ func (s *Scheduler) execG(p *P, g *G) {
 		// synchronously without suspending again, immediately unwind into its
 		// parent frame without round-tripping through the scheduler runq.
 		for g.Top != nil {
+			if s.isDone() {
+				break
+			}
 			frame := g.Top
 			g.Top = frame.Parent
 			frame.Parent = nil

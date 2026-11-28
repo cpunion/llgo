@@ -687,3 +687,48 @@ func Test100kParkedGoroutinesAndWakeup(t *testing.T) {
 	}
 	t.Logf("100k parked corov2 Gs (with Go test mockFrame overhead): HeapAlloc delta = %.1f MiB", deltaMiB)
 }
+
+// TestRunMainPreemptsTightLoopDaemonAcrossManyPs reproduces the issue30977
+// shutdown race: a tight-loop daemon goroutine (yielding only when g.Preempt!=0)
+// runs concurrently with a short main goroutine across 16 Ps. Without the
+// Dekker shutdown check in execG, main's one-shot PreemptAll() can miss the
+// daemon while it transitions through findRunnable/execG, deadlocking RunMain.
+func TestRunMainPreemptsTightLoopDaemonAcrossManyPs(t *testing.T) {
+	for iter := 0; iter < 50; iter++ {
+		sched := newTestScheduler(t, 16)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sched.RunMain(func(mainG *G) unsafe.Pointer {
+				// Spawn tight-loop daemon that only yields when Preempt != 0.
+				sched.Spawn(mainG, func(dg *G) unsafe.Pointer {
+					return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+						for atomic.LoadUint32(&g.Preempt) == 0 {
+							runtime.Gosched()
+						}
+						g.MarkYield()
+						self.pc--
+						return true
+					})(dg)
+				})
+				// Main yields several times to force cross-P handoff, then exits.
+				steps := 0
+				return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+					steps++
+					if steps < 8 {
+						g.MarkYield()
+						self.pc--
+						return true
+					}
+					return false
+				})(mainG)
+			})
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			sched.Stop()
+			t.Fatalf("iter %d: RunMain hung waiting for tight-loop daemon to be preempted", iter)
+		}
+	}
+}
