@@ -106,6 +106,23 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 			{symbol: runtimeMainSymbol, name: runtimeMainSymbol},
 			{symbol: processEntrySymbol, name: runtimeGoexitName},
 		}
+		if ctx.prog.CoroV2Enabled() {
+			tailRecords = append(tailRecords, funcInfoRecord{
+				symbol: runtimeMainSymbol + "$async",
+				name:   runtimeMainSymbol,
+			})
+			// Every corov2 goroutine runs directly beneath (*Scheduler).execG,
+			// which plays the role of runtime.goexit in Go tracebacks.
+			const coroV2ExecGSymbol = "github.com/xgo-dev/llgo/runtime/internal/corov2.(*Scheduler).execG"
+			rewritten := make([]funcInfoRecord, len(funcInfo))
+			copy(rewritten, funcInfo)
+			for i := range rewritten {
+				if rewritten[i].symbol == coroV2ExecGSymbol {
+					rewritten[i].name = runtimeGoexitName
+				}
+			}
+			funcInfo = rewritten
+		}
 		funcInfo = append(funcInfo, tailRecords...)
 		// Entry sites are emitted after these generated functions have bodies.
 		// Keep matching metadata in this module so the generic site emitter can

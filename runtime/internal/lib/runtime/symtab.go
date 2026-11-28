@@ -560,10 +560,7 @@ func applyFuncInfo(sym *pcSymbol, rawFunction string) {
 			sym.file = file
 		}
 	}
-	line := int(rec.line)
-	if GOOS == "windows" {
-		line = int(rec.line & runtimeFuncInfoLineMask)
-	}
+	line := int(rec.line & runtimeFuncInfoLineMask)
 	if rec.line != 0 {
 		sym.startLine = int(rec.line)
 		if sym.line == 0 {
@@ -1180,6 +1177,7 @@ func runtimePCFindRange(index runtimePCFindIndex, n int, pc uintptr) (int, int, 
 // runtimeFuncPCFrameIndex mirrors runtime.findfunc: use the compact bucket
 // table to jump near the containing function, then scan the sorted frame table
 // inside that narrow range.
+//llgo:nosuspend
 func runtimeFuncPCFrameIndex(pc uintptr) int {
 	if runtimeFuncPCFramesPrebuilt {
 		return prebuiltFrameIndex(pc)
@@ -1206,6 +1204,7 @@ func runtimeFuncPCFrameIndex(pc uintptr) int {
 	return runtimeFuncPCFrameIndexBinary(frames, pc)
 }
 
+//llgo:nosuspend
 func runtimeFuncPCFrameIndexBinary(frames []runtimeFuncPCFrame, pc uintptr) int {
 	lo, hi := 0, len(frames)
 	for lo < hi {
@@ -1244,6 +1243,7 @@ func runtimeFuncPCFrameIndexUnsafe(base *runtimeFuncPCFrame, n int, pc uintptr) 
 // prebuiltFrameIndex is runtimeFuncPCFrameIndex over the zero-copy ftab:
 // bucket narrowing via the shared find index, then binary search on
 // entryOff. Returns the index of the last entry with PC <= pc, or -1.
+//llgo:nosuspend
 func prebuiltFrameIndex(pc uintptr) int {
 	n := prebuiltFrameCount()
 	if n <= 0 || pc < runtimePrebuiltBase {
@@ -1514,12 +1514,8 @@ func pcSymbolForFuncInfoIndex(pc, entry uintptr, funcIndex uint32) (pcSymbol, bo
 		return pcSymbol{}, false
 	}
 	fn := funcInfoAt(uintptr(funcIndex) - 1)
-	line := int(fn.line)
-	startLine := line
-	if GOOS == "windows" {
-		line = int(fn.line & runtimeFuncInfoLineMask)
-		startLine = int(fn.line)
-	}
+	line := int(fn.line & runtimeFuncInfoLineMask)
+	startLine := int(fn.line)
 	return pcSymbol{
 		pc:        pc,
 		entry:     entry,
@@ -1538,11 +1534,36 @@ func pcSymbolForFuncInfoIndex(pc, entry uintptr, funcIndex uint32) (pcSymbol, bo
 // pcLineFrameForPC's entry check, so exact-entry queries keep their
 // declaration line. This is the single place the pc/pc-1 statement rule
 // lives; FuncForPC and CallersFrames must agree on it.
+//llgo:nosuspend
+func isWrapperPC(pc uintptr) bool {
+	if pc == 0 || !runtimeFuncPCFramesBuilt() {
+		return false
+	}
+	var funcIndex uint32
+	if runtimeFuncPCFramesPrebuilt {
+		idx := prebuiltFrameIndex(pc)
+		if idx < 0 {
+			return false
+		}
+		funcIndex = prebuiltFrame(idx).funcIndex
+	} else {
+		idx := runtimeFuncPCFrameIndex(pc)
+		if idx < 0 {
+			return false
+		}
+		funcIndex = runtimeFuncPCFrames[idx].funcIndex
+	}
+	if funcIndex == 0 || uintptr(funcIndex) > runtimeFuncInfoCount {
+		return false
+	}
+	return funcInfoAt(uintptr(funcIndex)-1).line&runtimeFuncInfoLineWrapper != 0
+}
+
 func refinePCSymbolLine(sym pcSymbol, pc uintptr) pcSymbol {
-	if lineSym, ok := pcLineFrameForPC(pc, sym.entry); ok {
+	if lineSym, ok := pcLineFrameForPC(pc, sym.entry, sym.function); ok {
 		return mergePCLineSymbol(sym, lineSym)
 	}
-	if lineSym, ok := pcLineFrameForPC(pc-1, sym.entry); ok {
+	if lineSym, ok := pcLineFrameForPC(pc-1, sym.entry, sym.function); ok {
 		lineSym.pc = pc
 		return mergePCLineSymbol(sym, lineSym)
 	}
@@ -1650,10 +1671,7 @@ func initRuntimePCLineFramesOnce() {
 				fc.function = publicFunctionName(funcInfoJoinName(fn.symbolPkg, fn.symbolName))
 			}
 			fc.file = funcInfoJoinFile(fn.fileRoot, fn.fileName)
-			fc.line = int(fn.line)
-			if GOOS == "windows" {
-				fc.line = int(fn.line & runtimeFuncInfoLineMask)
-			}
+			fc.line = int(fn.line & runtimeFuncInfoLineMask)
 			fc.resolved = true
 		}
 		entry := fc.entry
@@ -1955,7 +1973,7 @@ func runtimePCLineFrameIndexInRange(frames []runtimePCLineFrame, pc uintptr, exa
 	return idx
 }
 
-func pcLineFrameForPC(pc, entry uintptr) (pcSymbol, bool) {
+func pcLineFrameForPC(pc, entry uintptr, funcName string) (pcSymbol, bool) {
 	if pc == 0 {
 		return pcSymbol{}, false
 	}
@@ -1967,10 +1985,9 @@ func pcLineFrameForPC(pc, entry uintptr) (pcSymbol, bool) {
 	}
 	frame := frames[idx]
 	// When the caller knows the function entry, only accept a site from the
-	// same function. A site with an unresolved entry cannot prove it belongs
-	// to the queried function, so it must be rejected too — otherwise a
-	// nearest-below hit from a neighboring function leaks its file/line.
-	if entry != 0 && frame.entry != entry {
+	// same function. Split coroutine .resume entries share the logical Go
+	// function name with their ramp entry, so allow matching on funcName.
+	if entry != 0 && frame.entry != entry && (funcName == "" || frame.function != funcName) {
 		return pcSymbol{}, false
 	}
 	return pcSymbol{
@@ -2125,12 +2142,12 @@ func frameSymbolUncached(pc uintptr) pcSymbol {
 		}
 	}
 	sym := addrInfoSymbol(pc)
-	if lineSym, ok := pcLineFrameForPC(pc, sym.entry); ok {
+	if lineSym, ok := pcLineFrameForPC(pc, sym.entry, sym.function); ok {
 		return mergePCLineSymbol(sym, lineSym)
 	}
 	if sym.entry == 0 || pc > sym.entry {
 		if callSym := addrInfoSymbol(pc - 1); callSym.ok {
-			if lineSym, ok := pcLineFrameForPC(pc-1, callSym.entry); ok {
+			if lineSym, ok := pcLineFrameForPC(pc-1, callSym.entry, callSym.function); ok {
 				lineSym.pc = pc
 				return mergePCLineSymbol(callSym, lineSym)
 			}
@@ -2184,12 +2201,7 @@ func (ci *Frames) Next() (frame Frame, more bool) {
 		}
 		sym := frameSymbol(lookupPC)
 		sym.pc = pc
-		if GOOS == "windows" {
-			// Win64 keeps the wrapper marker in the high bit of the private
-			// start-line field while walking. Public Frames expose only the Go
-			// source line, matching the standard runtime API.
-			sym.startLine = int(uint32(sym.startLine) & runtimeFuncInfoLineMask)
-		}
+		sym.startLine = int(uint32(sym.startLine) & runtimeFuncInfoLineMask)
 		if !sym.ok {
 			ci.frames = append(ci.frames, Frame{
 				PC:        pc,

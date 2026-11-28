@@ -141,7 +141,7 @@ func Select(cases []SelectCase) (chosen int, recv Value, recvOK bool) {
 		select {}
 	}
 
-	isel, ok := runtime.Select(ops...)
+	isel, ok := reflectSelect(ops)
 	chosen = indexes[isel]
 	if metas[isel].isRec {
 		return chosen, metas[isel].v, ok

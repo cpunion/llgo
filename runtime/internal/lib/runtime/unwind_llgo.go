@@ -19,6 +19,20 @@ func init() {
 	rtdebug.PanicRecovered = clearFaultTraceback
 	rtdebug.PanicPCSnapshot = capturePanicPCs
 	rtdebug.RecoverMark = recoverMark
+	rtdebug.CoroV2SetPanicHooks(coroV2CapturePanicPCs, panicTraceback)
+}
+
+//llgo:nosuspend
+func coroV2CapturePanicPCs() {
+	fp := uintptr(c_framepointer())
+	if fp == 0 {
+		return
+	}
+	var pcs [64]uintptr
+	n := fpWalkFrom(fp, pcs[:])
+	if n > 0 {
+		rtdebug.StorePanicPCs(pcs[:n])
+	}
 }
 
 // capturePanicPCs runs at panic time, before any longjmp unwinding, and
@@ -198,9 +212,15 @@ func panicTraceback(skip int) bool {
 		return false
 	}
 	// A stored panic snapshot (Go panic or hardware fault, including
-	// faults inside C code) carries the frames the longjmp unwinding
-	// already removed; splice them in like Callers does.
+	// faults inside C code) carries the frames the longjmp/coro unwinding
+	// already removed; splice them in like Callers does, or use the
+	// snapshot directly when the stack has already unwound to the scheduler.
 	view := spliceCallers(pcs[:n])
+	if snap := rtdebug.PanicPCs(); len(snap) > 0 && len(view) == n && &view[0] == &pcs[0] {
+		if trimmed := trimPlumbingPCs(snap); len(trimmed) > 0 {
+			view = trimmed
+		}
+	}
 	print("goroutine 1 [running]:\n")
 	frames := CallersFrames(view)
 	skippingPlumbing := true

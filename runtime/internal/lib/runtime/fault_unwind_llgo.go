@@ -38,6 +38,7 @@ func c_memReadable(p unsafe.Pointer) int32
 //go:linkname c_faultCaptureDone C.llgo_fault_capture_done
 func c_faultCaptureDone()
 
+//llgo:nosuspend
 func memReadable(addr uintptr) bool {
 	return c_memReadable(unsafe.Pointer(addr)) != 0
 }
@@ -53,6 +54,7 @@ func recoverMark() {
 	rtdebug.MarkPanicRecoverFPs(fp, 0)
 }
 
+//llgo:nosuspend
 func panicSplicePCs() []uintptr {
 	pcs := rtdebug.PanicPCs()
 	if len(pcs) == 0 {
@@ -91,6 +93,12 @@ func fpCallers(skip int, pc []uintptr) int {
 		return 0
 	}
 	initRuntimeFuncPCFrames()
+	return fpCallersWalk(skip+1, pc)
+}
+
+//go:noinline
+//llgo:nosuspend
+func fpCallersWalk(skip int, pc []uintptr) int {
 	fp := uintptr(c_framepointer())
 	n := 0
 	const maxFrames = 4096
@@ -100,11 +108,13 @@ func fpCallers(skip int, pc []uintptr) int {
 		if ret < minLegalPC || !prebuiltTextContains(ret) {
 			break
 		}
-		if skip > 0 {
-			skip--
-		} else {
-			pc[n] = ret
-			n++
+		if !isWrapperPC(ret - 1) {
+			if skip > 0 {
+				skip--
+			} else {
+				pc[n] = ret
+				n++
+			}
 		}
 		if prev <= fp || prev-fp > maxFPStride || prev&(unsafe.Sizeof(uintptr(0))-1) != 0 {
 			break
@@ -134,6 +144,7 @@ var (
 	faultNameIdx [64]int32
 )
 
+//llgo:nosuspend
 func onFault(pc, fp uintptr, sig int32) {
 	faultActive = 1
 	faultN = 0
@@ -200,6 +211,7 @@ func faultTracebackActive() bool {
 // (a fault context's fp). Chain-discipline guards only: it runs in signal
 // context where the first-use frame tables cannot be built, so the
 // program-text bound is applied at print time.
+//llgo:nosuspend
 func fpWalkFrom(fp uintptr, pc []uintptr) int {
 	n := 0
 	const maxFrames = 4096

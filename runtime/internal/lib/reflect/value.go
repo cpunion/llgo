@@ -1193,7 +1193,7 @@ func (v Value) recv(nb bool) (val Value, ok bool) {
 		ok, tryOK = runtime.ChanTryRecv(ch, p, int(t.Size()))
 		selected = tryOK
 	} else {
-		ok = runtime.ChanRecv(ch, p, int(t.Size()))
+		ok = reflectChanRecv(ch, p, int(t.Size()))
 	}
 	if !selected {
 		val = Value{}
@@ -1235,7 +1235,7 @@ func (v Value) send(x Value, nb bool) (selected bool) {
 	if nb {
 		return runtime.ChanTrySend(ch, p, int(tt.Elem.Size()))
 	}
-	if !runtime.ChanSend(ch, p, int(tt.Elem.Size())) {
+	if !reflectChanSend(ch, p, int(tt.Elem.Size())) {
 		panic("send on closed channel")
 	}
 	return true
@@ -2266,6 +2266,7 @@ func (v Value) NumField() int {
 func (v Value) Call(in []Value) []Value {
 	v.mustBe(Func)
 	v.mustBeExported()
+	reflectBeforeDirectCall()
 	return v.call("Call", in)
 }
 
@@ -2279,6 +2280,7 @@ func (v Value) Call(in []Value) []Value {
 func (v Value) CallSlice(in []Value) []Value {
 	v.mustBe(Func)
 	v.mustBeExported()
+	reflectBeforeDirectCall()
 	return v.call("CallSlice", in)
 }
 
@@ -2586,17 +2588,12 @@ func (v Value) call(op string, in []Value) (out []Value) {
 		args = append(args, toFFIArg(arg, typ))
 	}
 
-	sig, err := ffi.NewSignature(toFFIRetType(ft.Out), ffiArgs...)
+	origRetType := toFFIRetType(ft.Out)
+	var err error
+	ret, err = reflectInvokeFFI(origRetType, ffiArgs, fn, env, args)
 	if err != nil {
 		panic(err)
 	}
-	if sig.RType != ffi.TypeVoid {
-		v := runtime.AllocZ(sig.RType.Size)
-		// libffi expects rvalue to point to the return value storage.
-		ret = v
-	}
-
-	ffi.CallWithEnv(sig, fn, env, ret, args...)
 	tout := toRuntimeTypes(ft.Out)
 	switch n := len(tout); n {
 	case 0:
@@ -2606,7 +2603,7 @@ func (v Value) call(op string, in []Value) (out []Value) {
 		return []Value{out}
 	default:
 		out = make([]Value, n)
-		alignment := uintptr(sig.RType.Alignment)
+		alignment := uintptr(origRetType.Alignment)
 		var off uintptr
 		for i, tout := range tout {
 			out[i] = NewAt(toType(tout), add(ret, off, "")).Elem()

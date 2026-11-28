@@ -235,6 +235,14 @@ func readFuncInfo(mod llvm.Module) []funcInfoRecord {
 			rec.flags = uint32(fields[6].ZExtValue())
 		}
 		out = append(out, rec)
+		if strings.HasSuffix(rec.symbol, "$async") {
+			resumeSym := rec.symbol + ".resume"
+			if rf := mod.NamedFunction(resumeSym); !rf.IsNil() && !rf.IsDeclaration() {
+				rrec := rec
+				rrec.symbol = resumeSym
+				out = append(out, rrec)
+			}
+		}
 	}
 	return out
 }

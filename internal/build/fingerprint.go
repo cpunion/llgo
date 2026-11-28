@@ -139,6 +139,7 @@ type commonSection struct {
 	DisableBoundsChecks     bool         `yaml:"DISABLE_BOUNDS_CHECKS,omitempty"`
 	SaturatingFloatToUint32 bool         `yaml:"SATURATING_FLOAT_TO_UINT32,omitempty"`
 	LocalContext            bool         `yaml:"LOCAL_CONTEXT,omitempty"`
+	CoroV2                  bool         `yaml:"CORO_V2,omitempty"`
 	CC                      string       `yaml:"CC,omitempty"`
 	CCArgs                  []string     `yaml:"CC_ARGS,omitempty"`
 	CCIdentity              string       `yaml:"CC_IDENTITY,omitempty"`
@@ -160,7 +161,7 @@ func (s *commonSection) empty() bool {
 		s.TargetTriple == "" && s.CRTFlavor == "" && s.CXXRuntime == "" &&
 		s.SDKVersion == "" && s.CRTVersion == "" && s.ToolsetVersion == "" &&
 		!s.GoGlobalDCE && !s.EnableLTOPlugin && !s.EmitDWARF && !s.EmitCodeView && s.PCLNMode == "" &&
-		!s.DisableBoundsChecks && !s.SaturatingFloatToUint32 && !s.LocalContext &&
+		!s.DisableBoundsChecks && !s.SaturatingFloatToUint32 && !s.LocalContext && !s.CoroV2 &&
 		s.CC == "" && len(s.CCArgs) == 0 && s.CCIdentity == "" && s.CXX == "" &&
 		len(s.CXXArgs) == 0 && s.CXXIdentity == "" && len(s.CCFlags) == 0 &&
 		len(s.CFlags) == 0 && len(s.LDFlags) == 0 && s.Linker == "" &&

@@ -172,3 +172,59 @@ func sync_runtime_notifyListCheck(size uintptr) {
 		panic("sync.notifyList size mismatch")
 	}
 }
+
+//go:linkname reflect_chanSend reflect.coroV2ChanSend
+func reflect_chanSend(ch *internalruntime.Chan, v unsafe.Pointer, _ int) bool {
+	var w corov2.Waiter
+	done, closed := internalruntime.CoroV2ChanSendStart(ch, v, &w)
+	if !done {
+		coroV2Suspend()
+		closed = w.Status.PanicOnWake()
+	}
+	return !closed
+}
+
+//go:linkname reflect_chanRecv reflect.coroV2ChanRecv
+func reflect_chanRecv(ch *internalruntime.Chan, dst unsafe.Pointer, _ int) bool {
+	var w corov2.Waiter
+	recvOK, done := internalruntime.CoroV2ChanRecvStart(ch, dst, &w)
+	if !done {
+		coroV2Suspend()
+		recvOK = w.Status.RecvOK()
+	}
+	return recvOK
+}
+
+//go:linkname reflect_select reflect.coroV2Select
+func reflect_select(ops []internalruntime.ChanOp) (int, bool) {
+	n := len(ops)
+	sops := make([]corov2.SelectOp, n)
+	for i := 0; i < n; i++ {
+		sops[i] = corov2.SelectOp{
+			C:    ops[i].C,
+			Val:  ops[i].Val,
+			Send: ops[i].Send,
+		}
+	}
+	var state corov2.SelectState
+	waiters := make([]corov2.Waiter, n)
+	chosen, recvOK, done, sendClosed := internalruntime.CoroV2SelectStart(sops, &state, waiters)
+	if !done {
+		coroV2Suspend()
+		internalruntime.CoroV2SelectCleanup(waiters)
+		chosen = state.Chosen
+		recvOK = state.Status.RecvOK()
+		sendClosed = state.Status.PanicOnWake()
+	}
+	if sendClosed {
+		panic("send on closed channel")
+	}
+	return chosen, recvOK
+}
+
+//go:linkname reflect_coroV2CallAfter reflect.coroV2CallAfter
+func reflect_coroV2CallAfter(hdl unsafe.Pointer) {
+	if hdl != nil {
+		coroV2Suspend()
+	}
+}

@@ -167,28 +167,7 @@ func finalizerFuncType(t *abi.Type) *abi.FuncType {
 	return st.Fields[0].Typ.FuncType()
 }
 
-func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
-	face := (*eface)(unsafe.Pointer(&entry.fn))
-	c := (*finalizerClosure)(face.data)
-	var ret unsafe.Pointer
-	if entry.retSize != 0 {
-		ret = llruntime.AllocU(entry.retSize)
-	}
-	arg := entry.arg
-	if !hasInterfaceArg {
-		ptr := entry.arg
-		arg = unsafe.Pointer(&ptr)
-	}
-	if entry.explicitEnv {
-		ffi.CallWithEnv(entry.sig, c.fn, c.env, ret, unsafe.Pointer(&c.env), arg)
-	} else {
-		ffi.CallWithEnv(entry.sig, c.fn, c.env, ret, arg)
-	}
-	KeepAlive(entry.fn)
-	KeepAlive(entry.sig)
-	KeepAlive(entry.argTypes)
-}
-
+//llgo:nosuspend
 func setFinalizerCallback(ptr unsafe.Pointer, cb unsafe.Pointer) {
 	entry := (*finalizerEntry)(cb)
 	if entry.prevFn != nil {

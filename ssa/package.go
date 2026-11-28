@@ -525,6 +525,20 @@ func (p Program) HasLinknameTarget(target string) bool {
 	return false
 }
 
+// LinknameSources returns all local symbol names whose //go:linkname points to
+// target (excluding self-linknames).
+func (p Program) LinknameSources(target string) []string {
+	p.packageSyntax.mu.RLock()
+	defer p.packageSyntax.mu.RUnlock()
+	var out []string
+	for name, link := range p.packageSyntax.linknames {
+		if link == target && name != target {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 type closureEnvDirectiveKey struct {
 	fset *token.FileSet
 	name string

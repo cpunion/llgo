@@ -166,13 +166,13 @@ func finalizer(ptr unsafe.Pointer, cb unsafe.Pointer) {
 	}
 	if e.id == 0 {
 		if atomic.Load(&e.state) != cleanupStopped {
-			e.fn()
+			coroV2RunOrEnqueueCleanup(e.fn)
 		}
 		return
 	}
 	_, run := atomic.CompareAndExchange(&e.state, cleanupActive, cleanupRunning)
 	if run {
-		e.fn()
+		coroV2RunOrEnqueueCleanup(e.fn)
 	}
 	atomic.Store(&e.state, cleanupDone)
 	freeCleanupSlot(e)

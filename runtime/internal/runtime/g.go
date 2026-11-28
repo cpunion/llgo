@@ -19,6 +19,9 @@ package runtime
 // SetPanicOnFault updates the fault behavior requested by the current
 // goroutine and reports its previous value.
 func SetPanicOnFault(in bool) (out bool) {
+	if coroV2Active() {
+		return coroV2SetPanicOnFault(in)
+	}
 	gp := getg()
 	out = gp.paniconfault
 	gp.paniconfault = in
@@ -41,5 +44,10 @@ func ClearThreadDefer() {
 }
 
 func goid() uint64 {
+	if coroV2Active() {
+		if id := coroV2Goid(); id != 0 {
+			return id
+		}
+	}
 	return getg().goid
 }

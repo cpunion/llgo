@@ -54,6 +54,7 @@ func collectAndRunFinalizers() {
 	// allocation to invoke the callbacks that feed runFinalizers.
 	bdwgc.InvokeFinalizers()
 	runFinalizers()
+	runCoroV2Cleanups()
 }
 
 func saturatingSub(x, y uintptr) uintptr {

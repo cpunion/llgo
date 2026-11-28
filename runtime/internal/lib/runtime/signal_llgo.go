@@ -7,6 +7,7 @@ import (
 	_ "unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
 )
 
@@ -130,7 +131,7 @@ func ensureSignalInit() {
 		case sigInitUninit:
 			if latomic.CompareAndSwapUint32(&sigInitState, sigInitUninit, sigInitBusy) {
 				sigMu.Init(nil)
-				sigCond.Init(nil)
+				signalCondInit()
 				sigWaitMu.Init(nil)
 				sigStates = make(map[uint32]*sigState)
 				sigReadFD = c_signalInit()
@@ -149,13 +150,16 @@ func ensureSignalInit() {
 func signalReadLoop() {
 	for {
 		var value c.Int
-		if c_signalRecv(sigReadFD, &value) != 0 {
+		llruntime.CoroV2EnterSyscall()
+		rc := c_signalRecv(sigReadFD, &value)
+		llruntime.CoroV2ExitSyscall()
+		if rc != 0 {
 			panic("runtime: failed to read signal pipe")
 		}
 		if value == 0 {
 			sigMu.Lock()
 			sigBarrierAck++
-			sigCond.Broadcast()
+			signalCondBroadcast()
 			sigMu.Unlock()
 			continue
 		}
@@ -173,7 +177,7 @@ func signalCallback(sig uint32) {
 	// Stop has since changed sigStates; os/signal keeps stopping channels
 	// registered until signalWaitUntilIdle observes the barrier below.
 	sigQueue[sig/32] |= 1 << (sig & 31)
-	sigCond.Broadcast()
+	signalCondBroadcast()
 	sigMu.Unlock()
 }
 
@@ -297,8 +301,8 @@ func signal_recv() uint32 {
 
 		for signalBitsEmpty(&sigQueue) {
 			sigReceiving = true
-			sigCond.Broadcast()
-			sigCond.Wait(&sigMu)
+			signalCondBroadcast()
+			signalCondWait()
 		}
 		sigReceiving = false
 		sigRecv = sigQueue
@@ -325,7 +329,7 @@ func signalWaitUntilIdle() {
 	sigMu.Lock()
 	for sigBarrierAck < wantAck || !signalBitsEmpty(&sigQueue) ||
 		!signalBitsEmpty(&sigRecv) || !sigReceiving {
-		sigCond.Wait(&sigMu)
+		signalCondWait()
 	}
 	sigMu.Unlock()
 }

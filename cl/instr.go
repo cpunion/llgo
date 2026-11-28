@@ -2550,7 +2550,12 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 			hasVArg = fnHasVArg
 		}
 		args := p.compileValues(b, call.Args, hasVArg)
-		ret = p.emitDo(b, act, ds, true, fn, llssa.Builder.Call, args...)
+		if p.coroV2Enabled() && act == llssa.Call {
+			origSig := p.patchType(mthd.Type()).(*types.Signature)
+			ret = b.EmitCoroV2PlainCallIfaceMethod(fn, origSig, args)
+		} else {
+			ret = p.emitDo(b, act, ds, true, fn, llssa.Builder.Call, args...)
+		}
 		if reflectCheck.Kind&llssa.ReflectTypeMethodByName != 0 && reflectCheck.Name == "" {
 			b.MarkReflectTypeMethodByNameExpr(ret, 1)
 		}
@@ -2730,7 +2735,12 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 	default:
 		fn := p.compileValue(b, cv)
 		args := p.compileDynamicCallValues(b, call, kind)
-		ret = p.emitDo(b, act, ds, mayRecover, fn, llssa.Builder.Call, args...)
+		if p.coroV2Enabled() && act == llssa.Call && isCoroV2AbiClosureVal(p.pkg.Path(), cv) {
+			origSig := p.patchType(call.Signature()).(*types.Signature)
+			ret = b.EmitCoroV2PlainCallAsyncClosure(fn, origSig, args)
+		} else {
+			ret = p.emitDo(b, act, ds, mayRecover, fn, llssa.Builder.Call, args...)
+		}
 	}
 	return
 }

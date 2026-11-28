@@ -176,9 +176,16 @@ func (b Builder) imethod(intf Expr, method *types.Func, recoverToken bool) Expr 
 	tclosure := prog.Type(sig, InGo)
 	i := iMethodOf(rawIntf, method)
 	b.recordUseIfaceMethod(rawIntf, i)
-	data := b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
 	impl := intf.impl
-	itab := Expr{b.faceItab(impl), prog.VoidPtrPtr()}
+	var itab, data Expr
+	if prog.CoroV2Enabled() {
+		itab = Expr{b.faceItab(impl), prog.VoidPtrPtr()}
+		b.AssertNilDeref(itab)
+		data = b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
+	} else {
+		data = b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
+		itab = Expr{b.faceItab(impl), prog.VoidPtrPtr()}
+	}
 	pfn := b.Advance(itab, prog.IntVal(uint64(i+3), prog.Int()))
 	var fn Expr
 	if prog.enableGoGlobalDCE && !recoverToken {

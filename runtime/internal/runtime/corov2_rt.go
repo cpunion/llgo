@@ -163,6 +163,12 @@ func CoroV2NowNs() int64 {
 	return coroSched.NowNs()
 }
 
+// CoroV2CurrentGPtr returns the current coroutine G pointer for dynamic FFI
+// dispatch (e.g. reflect.Value.Call).
+func CoroV2CurrentGPtr() unsafe.Pointer {
+	return unsafe.Pointer(currentCoroG)
+}
+
 func CoroV2SleepStart(ns int64, t *corov2.Timer) bool {
 	if coroSched == nil {
 		return true
@@ -301,16 +307,78 @@ func coroV2NumGoroutine() int {
 
 func coroV2Gosched() {}
 
+//llgo:type C
+type CoroV2SnapshotFunc func()
+
+//llgo:type C
+type CoroV2TracebackFunc func(skip int) bool
+
+var (
+	coroV2SnapshotHook  CoroV2SnapshotFunc
+	coroV2TracebackHook CoroV2TracebackFunc
+)
+
+func CoroV2SetPanicHooks(snapshot CoroV2SnapshotFunc, traceback CoroV2TracebackFunc) {
+	coroV2SnapshotHook = snapshot
+	coroV2TracebackHook = traceback
+}
+
+func coroV2SetPanicOnFault(in bool) bool {
+	gp := coroV2CurrentG()
+	if gp == nil {
+		return false
+	}
+	out := gp.PanicOnFault != 0
+	if in {
+		gp.PanicOnFault = 1
+	} else {
+		gp.PanicOnFault = 0
+	}
+	return out
+}
+
+func coroV2Goid() uint64 {
+	if gp := coroV2CurrentG(); gp != nil {
+		return gp.ID
+	}
+	return 0
+}
+
+func coroV2PanicActive() bool {
+	gp := coroV2CurrentG()
+	if gp == nil {
+		return false
+	}
+	return (gp.Panicking != 0 && gp.Goexiting == 0) || gp.HasActiveDeferPanic()
+}
+
+func coroV2SavePanicSnapshot() {
+	p := panicPCStoreForG()
+	if p.armed != 0 {
+		p.armed = 0
+		return
+	}
+	if coroV2SnapshotHook != nil {
+		coroV2SnapshotHook()
+	}
+}
+
 func coroV2PlainPanic(v any) {
 	if v == nil {
 		v = &PanicNilError{}
 	}
+	coroV2SavePanicSnapshot()
 	gp := coroV2CurrentG()
 	if gp == nil {
 		TracePanic(v)
 		c.Exit(2)
 	}
 	gp.BeginPanic(v)
+	if gp.FaultJmp != nil && PanicPCsAreFault() {
+		jb := (*SigjmpBuf)(gp.FaultJmp)
+		gp.FaultJmp = nil
+		Siglongjmp(jb, 1)
+	}
 	llgoCoroForcedUnwind()
 	// Should not return unless no Async frame was on the stack.
 	coroV2UnhandledPanic(gp)
@@ -327,6 +395,19 @@ func coroV2PlainGoexit() {
 
 func coroV2UnhandledPanic(gp *corov2.G) {
 	TracePanic(gp.GetPanicVal())
+	if coroV2TracebackHook != nil && gp != nil {
+		savedG := currentCoroG
+		currentCoroG = uintptr(unsafe.Pointer(gp))
+		savedPan := gp.Panicking
+		gp.Panicking = 0
+		ok := coroV2TracebackHook(0)
+		gp.Panicking = savedPan
+		currentCoroG = savedG
+		if ok {
+			c.Exit(2)
+		}
+	}
+	print("goroutine ", gp.ID, " [running]:\n")
 	trace := gp.GetPanicTrace()
 	for i := 0; i < len(trace); i++ {
 		tf := trace[i]
@@ -358,9 +439,12 @@ func coroV2DetectMaxProcs() int {
 }
 
 func coroV2WorkerThreadStart(arg unsafe.Pointer) unsafe.Pointer {
+	var localCtx LocalContext
+	prev := EnterLocalContext(&localCtx)
 	fnPtr := (*func())(arg)
 	fn := *fnPtr
 	fn()
+	LeaveLocalContext(&localCtx, prev)
 	return nil
 }
 
@@ -481,10 +565,95 @@ func coroV2CurrentGHook() unsafe.Pointer {
 	return unsafe.Pointer(currentCoroG)
 }
 
+func CoroV2ClearPendingRecover() {
+	if g := coroV2CurrentG(); g != nil {
+		g.BindRecover()
+	}
+}
+
+type coroV2CleanupNode struct {
+	fn   func()
+	next *coroV2CleanupNode
+}
+
+var (
+	coroCleanupMu        uint32
+	coroCleanupHead      *coroV2CleanupNode
+	coroCleanupTail      *coroV2CleanupNode
+	coroCleanupDrainer   unsafe.Pointer
+	coroCleanupScheduled uint32
+)
+
+func coroCleanupLock() {
+	for {
+		if _, ok := atomic.CompareAndExchange(&coroCleanupMu, 0, 1); ok {
+			return
+		}
+	}
+}
+
+func coroCleanupUnlock() {
+	atomic.Store(&coroCleanupMu, 0)
+}
+
+func CoroV2RegisterCleanupDrainer(entry unsafe.Pointer) {
+	coroCleanupDrainer = entry
+}
+
+func coroV2RunOrEnqueueCleanup(fn func()) {
+	if fn == nil {
+		return
+	}
+	if !coroV2Active() {
+		fn()
+		return
+	}
+	node := &coroV2CleanupNode{fn: fn}
+	coroCleanupLock()
+	if coroCleanupTail == nil {
+		coroCleanupHead = node
+	} else {
+		coroCleanupTail.next = node
+	}
+	coroCleanupTail = node
+	coroCleanupUnlock()
+	if drainer := coroCleanupDrainer; drainer != nil && coroSched != nil {
+		if _, ok := atomic.CompareAndExchange(&coroCleanupScheduled, 0, 1); ok {
+			coroSched.SpawnEntry(nil, drainer, nil)
+		}
+	}
+}
+
+func CoroV2PopCleanup() (func(), bool) {
+	coroCleanupLock()
+	n := coroCleanupHead
+	if n == nil {
+		atomic.Store(&coroCleanupScheduled, 0)
+		coroCleanupUnlock()
+		return nil, false
+	}
+	coroCleanupHead = n.next
+	if coroCleanupHead == nil {
+		coroCleanupTail = nil
+	}
+	coroCleanupUnlock()
+	return n.fn, true
+}
+
 //go:linkname coroV2AllocHook __llgo_coro_alloc
 func coroV2AllocHook(gp unsafe.Pointer, size, align uintptr) unsafe.Pointer {
+	if gp == nil {
+		return AllocZ(size)
+	}
 	g := (*corov2.G)(gp)
-	return g.AllocFrameSlow(size, align, AllocU)
+	ptr := g.AllocFrameSlow(size, align, AllocU)
+	if d := g.OvfDepth(); d >= 8 && (d&7) == 0 {
+		// Deep recursion crossed 8 overflow slabs: request one trampoline yield
+		// so the C call stack unwinds back to the scheduler loop (prevents OS
+		// stack overflow on unbounded Go recursion such as peano.go).
+		atomic.Store(&g.Preempt, 1)
+	}
+	return ptr
 }
 
 //go:linkname coroV2SpawnHook __llgo_coro_spawn
@@ -501,11 +670,13 @@ func coroV2PanicHook(gp unsafe.Pointer, v any) {
 	if v == nil {
 		v = &PanicNilError{}
 	}
+	coroV2SavePanicSnapshot()
 	(*corov2.G)(gp).BeginPanic(v)
 }
 
 //go:linkname coroV2PanicStrHook __llgo_coro_panic_str
 func coroV2PanicStrHook(gp unsafe.Pointer, msg string) {
+	coroV2SavePanicSnapshot()
 	(*corov2.G)(gp).BeginPanic(errorString(msg))
 }
 

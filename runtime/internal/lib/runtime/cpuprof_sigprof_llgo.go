@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
 )
 
@@ -124,6 +125,7 @@ func SetCPUProfileRate(hz int) {
 }
 
 //go:linkname runtime_pprof_readProfile runtime/pprof.readProfile
+//llgo:nosuspend
 func runtime_pprof_readProfile() (data []uint64, tags []unsafe.Pointer, eof bool) {
 	if latomic.CompareAndSwapUint32(&cpuProfilePeriodPending, 1, 0) {
 		return cpuProfilePeriodRecord[:], cpuProfilePeriodTags[:], false
@@ -171,6 +173,8 @@ func runtime_pprof_readProfile() (data []uint64, tags []unsafe.Pointer, eof bool
 		// Hosted profile writers other than Darwin expect readProfile to block.
 		// Keep the wait out of the native sampling path and poll every 10 ms
 		// (the default 100 Hz period); Darwin already sleeps between reads.
+		llruntime.CoroV2EnterSyscall()
 		c.Usleep(cpuProfilePollUsec)
+		llruntime.CoroV2ExitSyscall()
 	}
 }

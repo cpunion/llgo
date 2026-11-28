@@ -343,10 +343,16 @@ func (g *G) inlineBounds() (base, start unsafe.Pointer, startOff uintptr, endAdd
 func (g *G) InitInlineArena() {
 	_, start, startOff, endAddr := g.inlineBounds()
 	g.ovfCur = nil
+	g.ovfDepth = 0
 	g.ovfNextCap = 2048
 	g.inlineTop = uint16(startOff)
 	g.SlabCur = start
 	g.SlabEnd = endAddr
+}
+
+// OvfDepth returns the current number of chained overflow frame slabs on g.
+func (g *G) OvfDepth() uint16 {
+	return g.ovfDepth
 }
 
 // AllocFrameSlow handles coroutine frame allocations that overflow g's inline
@@ -410,6 +416,7 @@ func (g *G) AllocFrameSlow(size, align uintptr, allocFn func(uintptr) unsafe.Poi
 		s.end = baseAddr + slabCap
 	}
 	g.ovfCur = s
+	g.ovfDepth++
 	ptr := s.start
 	g.SlabCur = unsafe.Add(ptr, size)
 	g.SlabEnd = s.end
@@ -445,6 +452,9 @@ func (g *G) FreeFrameSlow(ptr unsafe.Pointer, size uintptr, freeFn func(unsafe.P
 		// allocs) and continue unwinding to the parent slab.
 		if uintptr(g.SlabCur) == startAddr {
 			g.ovfCur = s.prev
+			if g.ovfDepth > 0 {
+				g.ovfDepth--
+			}
 			s.prev = nil
 			s.top = startAddr - uintptr(s.base)
 			if s.cap <= DefaultMaxSlab && (g.ovfSpare == nil || s.cap > g.ovfSpare.cap) {
@@ -530,6 +540,7 @@ func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
 		g.InitInlineArena()
 	} else {
 		g.ovfNextCap = 0
+		g.ovfDepth = 0
 		g.inlineTop = 0
 		g.SlabCur = nil
 		g.SlabEnd = 0

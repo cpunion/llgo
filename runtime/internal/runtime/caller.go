@@ -316,6 +316,9 @@ func PanicRecoverFPs() (uintptr, uintptr) {
 
 // PanicActive reports whether a panic is in flight (not yet recovered).
 func PanicActive() bool {
+	if coroV2Active() {
+		return coroV2PanicActive()
+	}
 	return getg().panic_ != nil
 }
 

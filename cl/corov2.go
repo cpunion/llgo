@@ -32,8 +32,9 @@ type coroV2FuncState struct {
 	deferInUnw   llvm.Value // alloca i1
 	deferRetIdx  llvm.Value // alloca i32
 	runDefersBlk llvm.BasicBlock
-	deferSites   []coroV2DeferSite
-	deferConts   []llvm.BasicBlock
+	deferSites      []coroV2DeferSite
+	deferConts      []llvm.BasicBlock
+	faultJmpEmitted bool
 }
 
 type coroV2DeferKind uint8
@@ -101,26 +102,76 @@ func makeCoroV2Resolver(llProg llssa.Program, ssaProg *ssa.Program, patches Patc
 				}
 			}
 		}
-		// 2. Resolve bodyless cross-package //go:linkname declarations.
-		if len(f.Blocks) == 0 && f.Parent() == nil && f.Pkg != nil && f.Pkg.Pkg != nil && llProg != nil {
+		// 2. Resolve cross-package //go:linkname declarations (forward and
+		// reverse linknames on bodyless declarations, plus skipped runtime/cgo
+		// overrides implemented in runtime).
+		if f.Parent() == nil && f.Pkg != nil && f.Pkg.Pkg != nil && llProg != nil &&
+			(len(f.Blocks) == 0 || f.Pkg.Pkg.Path() == "runtime/cgo") {
 			orgName := funcName(f.Pkg.Pkg, f, false)
-			if target, ok := llProg.Linkname(orgName); ok {
-				if dot := strings.LastIndexByte(target, '.'); dot > 0 {
-					targetPkgPath := target[:dot]
-					targetShort := target[dot+1:]
-					if patch, ok := patches[targetPkgPath]; ok && patch.Alt != nil {
-						if tf := patch.Alt.Func(targetShort); tf != nil && len(tf.Blocks) > 0 {
-							return tf
+			// 2a. Reverse linknames (e.g. testing.testingSynctestTest ->
+			// testing/synctest.testingSynctestTest, runtime.synctest_run ->
+			// internal/synctest.Run, runtime.cgoNewHandle -> runtime/cgo.NewHandle).
+			lookupByFullName := func(full string) *ssa.Function {
+				dot := strings.LastIndexByte(full, '.')
+				if dot <= 0 {
+					return nil
+				}
+				pkgPath := full[:dot]
+				short := full[dot+1:]
+				if patch, ok := patches[pkgPath]; ok && patch.Alt != nil {
+					if tf := patch.Alt.Func(short); tf != nil && len(tf.Blocks) > 0 {
+						return tf
+					}
+				}
+				if ssaProg != nil {
+					for _, spkg := range ssaProg.AllPackages() {
+						if spkg != nil && spkg.Pkg != nil && spkg.Pkg.Path() == pkgPath {
+							if tf := spkg.Func(short); tf != nil && len(tf.Blocks) > 0 {
+								return tf
+							}
+							break
 						}
 					}
-					if ssaProg != nil {
-						for _, spkg := range ssaProg.AllPackages() {
-							if spkg != nil && spkg.Pkg != nil && spkg.Pkg.Path() == targetPkgPath {
-								if tf := spkg.Func(targetShort); tf != nil && len(tf.Blocks) > 0 {
-									return tf
-								}
-								break
-							}
+				}
+				return nil
+			}
+			// 2a. Explicit forward linknames on bodyless declarations take
+			// precedence (e.g. internal/runtime/maps.typedmemmove ->
+			// runtime/internal/runtime.Typedmemmove). Do NOT fall through to
+			// reverse linknames if a distinct forward target is declared.
+			if len(f.Blocks) == 0 {
+				if target, ok := llProg.Linkname(orgName); ok && target != orgName {
+					if tf := lookupByFullName(target); tf != nil {
+						return tf
+					}
+					return f
+				}
+			}
+			// 2b. Reverse linknames (e.g. testing.testingSynctestTest ->
+			// testing/synctest.testingSynctestTest, runtime.synctest_run ->
+			// internal/synctest.Run, runtime.cgoNewHandle -> runtime/cgo.NewHandle).
+			for _, src := range llProg.LinknameSources(orgName) {
+				if tf := lookupByFullName(src); tf != nil && tf != f {
+					return tf
+				}
+			}
+			// runtime/cgo is skipped by LLGo and implemented in runtime's
+			// cgo_handle_llgo.go via reverse //go:linkname. Resolve it even
+			// when the caller does not directly import runtime.
+			if f.Pkg.Pkg.Path() == "runtime/cgo" {
+				if rtPatch, ok := patches["runtime"]; ok && rtPatch.Alt != nil {
+					switch orgName {
+					case "runtime/cgo.NewHandle":
+						if tf := rtPatch.Alt.Func("cgoNewHandle"); tf != nil && len(tf.Blocks) > 0 {
+							return tf
+						}
+					case "runtime/cgo.Handle.Value":
+						if tf := rtPatch.Alt.Func("cgoHandleValue"); tf != nil && len(tf.Blocks) > 0 {
+							return tf
+						}
+					case "runtime/cgo.Handle.Delete":
+						if tf := rtPatch.Alt.Func("cgoHandleDelete"); tf != nil && len(tf.Blocks) > 0 {
+							return tf
 						}
 					}
 				}
@@ -241,6 +292,14 @@ func (p *context) coroV2FuncVal(v *ssa.Function) (llssa.Expr, bool) {
 		envVar = types.NewVar(token.NoPos, nil, "$env", plainFn.EnvType().RawType())
 	}
 	thunk := p.pkg.EmitCoroV2PlainThunk(asyncName, sig, plainFn, envVar, true)
+	if p.prog.FuncInfoMetadataEnabled() && len(v.Blocks) > 0 {
+		goName := name
+		if pkgTypes != nil {
+			goName = funcName(pkgTypes, v, false)
+		}
+		pos := p.funcInfoPosition(v)
+		p.pkg.EmitFuncInfoFlags(thunk.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column, llssa.FuncInfoFlagWrapper)
+	}
 	return llssa.MakeCoroV2FuncValExpr(p.prog, thunk, sig), true
 }
 
@@ -272,9 +331,13 @@ func (p *context) beginCoroV2Func(b llssa.Builder, fn llssa.Function, f *ssa.Fun
 	p.coroV2 = st
 
 	// If this function calls recover(), claim any pending direct-defer token
-	// right at entry before nested calls can clear or steal it.
+	// right at entry before nested calls can clear or steal it. Otherwise clear
+	// PendingRecover so a deferred function without recover() cannot leak its
+	// token to nested callees (Go spec + GOROOT issue73916/recover.go).
 	if p.functionUsesRecover(f) {
 		st.recoverTok = coro.EmitBindRecover()
+	} else if !isCoroV2RecoverTransparent(f) {
+		coro.EmitClearPendingRecover()
 	}
 
 	// Pre-allocate defer state slots if the function contains any Defer/RunDefers.
@@ -290,8 +353,13 @@ func funcHasDefer(f *ssa.Function) bool {
 			continue
 		}
 		for _, ins := range blk.Instrs {
-			if _, ok := ins.(*ssa.Defer); ok {
+			switch iv := ins.(type) {
+			case *ssa.Defer:
 				return true
+			case *ssa.Call:
+				if bi, ok := iv.Call.Value.(*ssa.Builtin); ok && bi.Name() == "ssa:deferstack" {
+					return true
+				}
 			}
 		}
 	}
@@ -383,9 +451,25 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 	siteID := ib.CreateLoad(i32Ty, idPtr, "defer.id")
 	savedTok := st.coro.EmitArmRecover()
 
-	sw := ib.CreateSwitch(siteID, deferAfterBlk, len(st.deferSites))
+	sw := ib.CreateSwitch(siteID, deferAfterBlk, len(st.deferSites)+1)
 	savedLpad := st.lpadBlk
 	st.fn.SetCoroV2Lpad(deferLpadBlk)
+
+	// siteID == 0: external closure defer node pushed via ssa:deferstack
+	// (Go 1.23+ range-over-func loop-body defers).
+	extCaseBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.ext")
+	sw.AddCase(llvm.ConstInt(i32Ty, 0, false), extCaseBlk)
+	b.SetCoroV2ScratchBlock(extCaseBlk)
+	extClosTy := prog.Type(llssa.NoArgsNoRet, llssa.InGo)
+	extNodeTy := prog.Struct(prog.VoidPtr(), prog.Uint32(), extClosTy)
+	extNodeVal := b.Load(llssa.MakeRawExpr(nodePtr, prog.Pointer(extNodeTy)))
+	extFn := b.Field(extNodeVal, 2)
+	deferPos := p.deferRunPos(token.NoPos)
+	p.lastPCLineFile = ""
+	p.lastPCLineLine = 0
+	p.emitPCLineLabel(b, deferPos)
+	st.coro.EmitCallClosure(extFn, llssa.NoArgsNoRet, nil, endLine, deferAfterBlk)
+	ib.CreateBr(deferAfterBlk)
 
 	for _, site := range st.deferSites {
 		caseBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.case."+strconv.Itoa(int(site.id)))
@@ -405,6 +489,9 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 			args[i] = b.Field(nodeVal, argOff+i)
 		}
 
+		p.lastPCLineFile = ""
+		p.lastPCLineLine = 0
+		p.emitPCLineLabel(b, deferPos)
 		switch site.kind {
 		case coroDeferDirectPlain:
 			b.Call(site.fnExpr, args...)
@@ -415,7 +502,13 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 		case coroDeferIface:
 			st.coro.EmitCallIfaceMethod(dynFn, site.origSig, args, site.line, deferAfterBlk)
 		case coroDeferBuiltin:
-			b.Call(llssa.Builtin(site.builtinName), args...)
+			if site.builtinName == "recover" {
+				if !st.recoverTok.IsNil() {
+					st.coro.EmitRecover(st.recoverTok)
+				}
+			} else {
+				b.Call(llssa.Builtin(site.builtinName), args...)
+			}
 		}
 		curBlk := ib.GetInsertBlock()
 		last := curBlk.LastInstruction()
@@ -477,6 +570,10 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 }
 
 func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
+	if v.DeferStack != nil {
+		p.coroV2DeferExternal(b, v)
+		return
+	}
 	st := p.coroV2
 	st.initDeferSlots(b)
 	call := &v.Call
@@ -583,6 +680,182 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 	}
 	ib.CreateStore(nodeVal, nodePtr)
 	ib.CreateStore(nodePtr, st.deferHead)
+	if st.goFn.Recover != nil && !st.faultJmpEmitted && v.Block() == st.goFn.Blocks[0] {
+		st.faultJmpEmitted = true
+		st.coro.EmitArmFaultJmp(st.unwindBlk)
+	}
+}
+
+// coroV2DeferExternal lowers `defer call` targeting an explicit outer
+// ssa:deferstack (used by Go 1.23+ range-over-func loop-body defers) by
+// pushing a siteID==0 closure node onto the outer coroutine's deferHead list.
+func (p *context) coroV2DeferExternal(b llssa.Builder, v *ssa.Defer) {
+	call := &v.Call
+	line := p.coroV2Line(v.Pos())
+	stackPtr := p.compileValue(b, v.DeferStack)
+
+	var (
+		kind        coroV2DeferKind
+		fnExpr      llssa.Expr
+		dynFn       llssa.Expr
+		origSig     *types.Signature
+		builtinName string
+		args        []llssa.Expr
+		hasDynFn    bool
+	)
+
+	if mthd := call.Method; mthd != nil {
+		kind = coroDeferIface
+		o := p.compileValue(b, call.Value)
+		dynFn = b.Imethod(o, mthd)
+		origSig = p.patchType(mthd.Type()).(*types.Signature)
+		hasVArg := fnNormal
+		if llssa.HasNameValist(call.Signature()) {
+			hasVArg = fnHasVArg
+		}
+		args = p.compileValues(b, call.Args, hasVArg)
+		hasDynFn = true
+	} else {
+		fnKind := p.funcKind(call.Value)
+		if fnKind == fnIgnore {
+			return
+		}
+		switch cv := call.Value.(type) {
+		case *ssa.Builtin:
+			kind = coroDeferBuiltin
+			builtinName = cv.Name()
+			args = p.compileValues(b, call.Args, fnKind)
+		case *ssa.Function:
+			aFn, _, ftype := p.compileFunction(cv)
+			args = p.compileValues(b, call.Args, fnKind)
+			origSig = p.patchType(cv.Signature).(*types.Signature)
+			if ftype == goFunc && p.coroV2FuncIsAsync(cv) {
+				kind = coroDeferDirectAsync
+				fnExpr = aFn.Expr
+			} else {
+				kind = coroDeferDirectPlain
+				fnExpr = aFn.Expr
+			}
+		default:
+			kind = coroDeferClosure
+			dynFn = p.compileValue(b, call.Value)
+			origSig = p.patchType(call.Signature()).(*types.Signature)
+			args = p.compileDynamicCallValues(b, call, fnKind)
+			hasDynFn = true
+		}
+	}
+
+	ib := b.LLVMBuilder()
+	ptrTy := p.prog.VoidPtr().LLVMType()
+	extClosTy := p.prog.Type(llssa.NoArgsNoRet, llssa.InGo)
+
+	var closVal llvm.Value
+	if kind == coroDeferClosure && len(args) == 0 {
+		closVal = dynFn.LLVMValue()
+	} else {
+		var fieldTypes []llssa.Type
+		var fieldVals []llvm.Value
+		if hasDynFn {
+			fieldTypes = append(fieldTypes, dynFn.Type)
+			fieldVals = append(fieldVals, dynFn.LLVMValue())
+		}
+		for _, a := range args {
+			fieldTypes = append(fieldTypes, a.Type)
+			fieldVals = append(fieldVals, a.LLVMValue())
+		}
+		var envPtr llvm.Value = llvm.ConstNull(ptrTy)
+		var envVar *types.Var
+		var recTy llssa.Type
+		if len(fieldTypes) > 0 {
+			recTy = p.prog.Struct(fieldTypes...)
+			recAlloc := b.AllocU(recTy)
+			recVal := llvm.Undef(recTy.LLVMType())
+			for i, fv := range fieldVals {
+				recVal = ib.CreateInsertValue(recVal, fv, i, "")
+			}
+			ib.CreateStore(recVal, recAlloc.LLVMValue())
+			envPtr = recAlloc.LLVMValue()
+			envVar = types.NewVar(token.NoPos, nil, "$env", types.Typ[types.UnsafePointer])
+		}
+
+		p.coroV2GoSeq++
+		wrapName := fmt.Sprintf("%s._llgo_coro_defer$%d$async", p.pkg.Path(), p.coroV2GoSeq)
+		wrapFn := p.pkg.NewCoroV2Func(wrapName, llssa.NoArgsNoRet, envVar, false)
+		wrapFn.MakeBlocks(1)
+
+		wb := wrapFn.NewBuilder()
+		wb.SetBlock(wrapFn.Block(0))
+		desc := p.pkg.EmitCoroV2FrameDesc(wrapName, p.funcInfoPosition(p.goFn).Filename)
+		wc := wb.BeginCoroV2(wrapFn, wrapFn.CoroV2GParam(), wrapFn.CoroV2ResParam(), desc, true)
+
+		ctx := p.prog.LLVMContext()
+		wLpad := ctx.AddBasicBlock(wrapFn.LLVMValue(), "corov2.extdefer.lpad")
+		wUnw := ctx.AddBasicBlock(wrapFn.LLVMValue(), "corov2.extdefer.unwind")
+		wrapFn.SetCoroV2Lpad(wLpad)
+
+		var unpackedDyn llssa.Expr
+		unpackedArgs := make([]llssa.Expr, len(args))
+		if len(fieldTypes) > 0 {
+			rawEnv := wrapFn.LLVMValue().Param(0)
+			recExpr := llssa.MakeRawExpr(rawEnv, p.prog.Pointer(recTy))
+			recVal := wb.Load(recExpr)
+			off := 0
+			if hasDynFn {
+				unpackedDyn = wb.Field(recVal, 0)
+				off = 1
+			}
+			for i := range args {
+				unpackedArgs[i] = wb.Field(recVal, off+i)
+			}
+		}
+
+		switch kind {
+		case coroDeferDirectPlain:
+			wb.Call(fnExpr, unpackedArgs...)
+		case coroDeferDirectAsync:
+			wc.EmitCallAsync(fnExpr.LLVMValue(), fnExpr.LLVMType(), llvm.Value{}, origSig, unpackedArgs, line, wUnw)
+		case coroDeferClosure:
+			wc.EmitCallClosure(unpackedDyn, origSig, unpackedArgs, line, wUnw)
+		case coroDeferIface:
+			wc.EmitCallIfaceMethod(unpackedDyn, origSig, unpackedArgs, line, wUnw)
+		case coroDeferBuiltin:
+			if builtinName == "recover" {
+				wc.EmitRecover(wc.EmitBindRecover())
+			} else {
+				wb.Call(llssa.Builtin(builtinName), unpackedArgs...)
+			}
+		}
+		wc.EmitReturn(llvm.Value{})
+
+		wib := wb.LLVMBuilder()
+		wib.SetInsertPointAtEnd(wLpad)
+		lpTy := ctx.StructType([]llvm.Type{ptrTy, p.prog.Int32().LLVMType()}, false)
+		lp := wib.CreateLandingPad(lpTy, 0, "lp")
+		lp.SetCleanup(true)
+		wib.CreateBr(wUnw)
+
+		wib.SetInsertPointAtEnd(wUnw)
+		wc.EmitPushTrace(line)
+		wc.EmitReturn(llvm.Value{})
+
+		wc.Finish()
+		wb.EndBuild()
+
+		closVal = llvm.Undef(extClosTy.LLVMType())
+		closVal = ib.CreateInsertValue(closVal, wrapFn.LLVMValue(), 0, "")
+		closVal = ib.CreateInsertValue(closVal, envPtr, 1, "")
+	}
+
+	extNodeTy := p.prog.Struct(p.prog.VoidPtr(), p.prog.Uint32(), extClosTy)
+	nodePtr := b.AllocU(extNodeTy).LLVMValue()
+	oldHead := ib.CreateLoad(ptrTy, stackPtr.LLVMValue(), "extdefer.old")
+
+	nodeVal := llvm.Undef(extNodeTy.LLVMType())
+	nodeVal = ib.CreateInsertValue(nodeVal, oldHead, 0, "")
+	nodeVal = ib.CreateInsertValue(nodeVal, llvm.ConstInt(p.prog.Uint32().LLVMType(), 0, false), 1, "")
+	nodeVal = ib.CreateInsertValue(nodeVal, closVal, 2, "")
+	ib.CreateStore(nodeVal, nodePtr)
+	ib.CreateStore(nodePtr, stackPtr.LLVMValue())
 }
 
 func coroV2BlockInLoop(start *ssa.BasicBlock) bool {
@@ -631,11 +904,30 @@ func (p *context) coroV2Return(b llssa.Builder, v *ssa.Return) {
 	for i, r := range v.Results {
 		results[i] = p.compileValue(b, r)
 	}
+	if p.returnNeedsImplicitRunDefers(v) {
+		ib := b.LLVMBuilder()
+		slots := make([]llvm.Value, len(results))
+		for i, r := range results {
+			if p.prog.SizeOf(r.Type) > 0 {
+				slot := st.coro.EntryAlloca(r.LLVMType(), "corov2.ret.spill")
+				ib.CreateStore(r.LLVMValue(), slot)
+				slots[i] = slot
+			}
+		}
+		p.coroV2RunDefers(b, nil)
+		ib = b.LLVMBuilder()
+		for i, r := range results {
+			if !slots[i].IsNil() {
+				results[i] = llssa.MakeRawExpr(ib.CreateLoad(r.LLVMType(), slots[i], "corov2.ret.val"), r.Type)
+			}
+		}
+	}
 	st.coro.EmitReturnExprs(st.origSig, results)
 }
 
 func (p *context) coroV2Panic(b llssa.Builder, v *ssa.Panic) {
 	arg := p.compileValue(b, v.X)
+	p.emitPCLineLabel(b, v.Pos())
 	p.coroV2.coro.EmitPanic(arg, p.coroV2.unwindBlk)
 }
 
@@ -684,6 +976,7 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 	line := p.coroV2Line(call.Pos())
 
 	if mthd := call.Method; mthd != nil {
+		reflectCheck := p.reflectTypeMethodCheck(call, mthd)
 		o := p.compileValue(b, call.Value)
 		im := b.Imethod(o, mthd)
 		hasVArg := fnNormal
@@ -692,7 +985,9 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 		}
 		args := p.compileValues(b, call.Args, hasVArg)
 		origSig := p.patchType(mthd.Type()).(*types.Signature)
-		return st.coro.EmitCallIfaceMethod(im, origSig, args, line, st.unwindBlk), true
+		ret := st.coro.EmitCallIfaceMethod(im, origSig, args, line, st.unwindBlk)
+		b.EmitReflectTypeMethodCheckedLoad(ret, reflectCheck)
+		return ret, true
 	}
 
 	kind := p.funcKind(call.Value)
@@ -704,6 +999,10 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 	case *ssa.Builtin:
 		if cv.Name() == "recover" {
 			return p.coroV2Recover(b), true
+		}
+		if cv.Name() == "ssa:deferstack" {
+			st.initDeferSlots(b)
+			return llssa.MakeRawExpr(st.deferHead, p.prog.VoidPtr()), true
 		}
 		return llssa.Nil, false
 
@@ -718,8 +1017,14 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 			return llssa.Nil, false
 		}
 		args := p.compileValues(b, call.Args, kind)
+		var reflectCheck llssa.ReflectMethodCheck
+		if p.pkg.Path() != "reflect" {
+			reflectCheck = b.CheckReflect(aFn.Expr, args)
+		}
 		origSig := p.patchType(cv.Signature).(*types.Signature)
-		return st.coro.EmitCallAsync(aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, args, line, st.unwindBlk), true
+		ret := st.coro.EmitCallAsync(aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, args, line, st.unwindBlk)
+		b.EmitReflectValueMethodCheckedLoad(ret, reflectCheck)
+		return ret, true
 
 	default:
 		// Indirect function value / closure call. C function pointers
@@ -1067,17 +1372,56 @@ func unwrapBoundNoArgPtrMethod(boundFn *ssa.Function, mc *ssa.MakeClosure) *ssa.
 }
 
 // coroV2MaybePreemptBackEdge inserts a 1-load cooperative preemption check
-// before any loop back-edge in an Async function.
-func (p *context) coroV2MaybePreemptBackEdge(fromIdx int, succs []*ssa.BasicBlock, pos token.Pos) {
-	if p.coroV2 == nil {
+// before any true loop back-edge (target dominates source) in an Async function.
+func (p *context) coroV2MaybePreemptBackEdge(from *ssa.BasicBlock, pos token.Pos) {
+	if p.coroV2 == nil || from == nil {
 		return
 	}
-	for _, s := range succs {
-		if s.Index <= fromIdx {
+	for _, s := range from.Succs {
+		if s.Dominates(from) {
 			p.coroV2.coro.EmitPreemptCheck(p.coroV2Line(pos))
 			return
 		}
 	}
+}
+
+// isCoroV2AbiClosureVal reports whether a Plain closure call invokes a Go
+// closure supplied by non-runtime packages (abi.Type.Equal, abi.MapType.Hasher,
+// tls.slot.destructor, or clite/debug.StackTrace callback) using the universal
+// Async closure ABI.
+func isCoroV2AbiClosureVal(pkgPath string, v ssa.Value) bool {
+	if pkgPath == "github.com/xgo-dev/llgo/runtime/internal/clite/debug" {
+		return true
+	}
+	unop, ok := v.(*ssa.UnOp)
+	if !ok || unop.Op != token.MUL {
+		return false
+	}
+	fa, ok := unop.X.(*ssa.FieldAddr)
+	if !ok {
+		return false
+	}
+	ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	strct, ok := named.Underlying().(*types.Struct)
+	if !ok || fa.Field < 0 || fa.Field >= strct.NumFields() {
+		return false
+	}
+	fieldName := strct.Field(fa.Field).Name()
+	switch named.Obj().Pkg().Path() {
+	case "github.com/xgo-dev/llgo/runtime/abi":
+		return (named.Obj().Name() == "Type" && fieldName == "Equal") ||
+			(named.Obj().Name() == "MapType" && fieldName == "Hasher")
+	case "github.com/xgo-dev/llgo/runtime/internal/clite/tls":
+		return named.Obj().Name() == "slot" && fieldName == "destructor"
+	}
+	return false
 }
 
 func (p *context) coroV2CallHasPatchInit(b llssa.Builder) {
@@ -1091,4 +1435,97 @@ func (p *context) coroV2CallHasPatchInit(b llssa.Builder) {
 	// Plain init calling Plain hasPatch init.
 	plainOld := p.pkg.NewFunc(initFnNameOfHasPatch(base), llssa.NoArgsNoRet, llssa.InC)
 	b.Call(plainOld.Expr)
+}
+
+// isCoroV2KnownNonNilAddr reports whether v is guaranteed non-nil at runtime
+// (stack/heap Alloc, Global, closure FreeVar cell, bounds-checked slice
+// IndexAddr, or FieldAddr/IndexAddr derived from one).
+func isCoroV2KnownNonNilAddr(v ssa.Value) bool {
+	switch v := v.(type) {
+	case *ssa.Alloc, *ssa.Global, *ssa.FreeVar:
+		return true
+	case *ssa.FieldAddr:
+		return isCoroV2KnownNonNilAddr(v.X)
+	case *ssa.IndexAddr:
+		if _, isSlice := types.Unalias(v.X.Type()).Underlying().(*types.Slice); isSlice {
+			return true
+		}
+		return isCoroV2KnownNonNilAddr(v.X)
+	}
+	return false
+}
+
+// emitCoroV2NilDerefCheck emits a cold software nil check before a pointer
+// load or store in Route B mode so nil dereferences unwind deterministically
+// through LLVM invoke landing pads rather than relying on asynchronous
+// hardware-signal unwinding past epilogues or Async coroutine frames.
+// isCoroV2RecoverTransparent reports whether fn is a compiler- or reflect-owned
+// forwarding frame that must not clear g.PendingRecover on entry (so direct
+// `defer i.M()` / `defer reflect.MakeFunc(...)()` / `defer rv.Method(0).Interface().(func())()`
+// still permit recover() in the target). reflect.Value.Call / CallSlice clear
+// PendingRecover explicitly because indirect reflect calls must not recover.
+func isCoroV2RecoverTransparent(fn *ssa.Function) bool {
+	if isRecoverTransparentWrapper(fn) {
+		return true
+	}
+	if fn == nil {
+		return false
+	}
+	pkgObj := fn.Pkg
+	for cur := fn; pkgObj == nil && cur != nil; cur = cur.Parent() {
+		pkgObj = cur.Pkg
+	}
+	if pkgObj == nil || pkgObj.Pkg == nil {
+		return false
+	}
+	pkgPath := llssa.PathOf(pkgObj.Pkg)
+	if pkgPath == "reflect" || pkgPath == "github.com/xgo-dev/llgo/runtime/internal/lib/reflect" {
+		// Value.Call and Value.CallSlice explicitly clear PendingRecover via
+		// reflectBeforeDirectCall(); all other reflect helpers on the MakeFunc /
+		// methodValueCall forwarding path (ffiToValue, toFFIArg, reflectInvokeFFI,
+		// valueInterface/makeMethodValue closures, Value.call, etc.) must preserve
+		// PendingRecover for direct `defer rv.Method(0).Interface().(func())()`.
+		return fn.Name() != "Call" && fn.Name() != "CallSlice"
+	}
+	return false
+}
+
+func (p *context) emitCoroV2NilDerefCheck(b llssa.Builder, addr ssa.Value, ptr llssa.Expr, pos token.Pos) {
+	if !p.coroV2Enabled() || isCoroV2KnownNonNilAddr(addr) || isWrapNilCheckCall(addr) {
+		return
+	}
+	if p.pkg != nil && corov2.IsRuntimeCorePkg(p.pkg.Path()) {
+		return
+	}
+	switch a := addr.(type) {
+	case *ssa.FieldAddr:
+		if isPointerGoType(a.X.Type()) {
+			checkPos := a.Pos()
+			if !checkPos.IsValid() {
+				checkPos = pos
+			}
+			p.emitCoroV2NilDerefCheck(b, a.X, p.compileValue(b, a.X), checkPos)
+		}
+		return
+	case *ssa.IndexAddr:
+		if isPointerGoType(a.X.Type()) {
+			checkPos := a.Pos()
+			if !checkPos.IsValid() {
+				checkPos = pos
+			}
+			p.emitCoroV2NilDerefCheck(b, a.X, p.compileValue(b, a.X), checkPos)
+		}
+		return
+	}
+	if pos.IsValid() && p.shouldTrackCallerFrames() {
+		b.AssertNilDerefWithHook(ptr, func() {
+			p.lastPCLineFile = ""
+			p.lastPCLineLine = 0
+			p.emitPCLineLabel(b, pos)
+		})
+		p.lastPCLineFile = ""
+		p.lastPCLineLine = 0
+		return
+	}
+	b.AssertNilDeref(ptr)
 }

@@ -388,12 +388,20 @@ func (b Builder) AtomicCmpXchg(ptr, old, new Expr) Expr {
 }
 
 func (b Builder) AssertNilDeref(ptr Expr) {
+	b.AssertNilDerefWithHook(ptr, nil)
+}
+
+// AssertNilDerefWithHook is like AssertNilDeref, invoking onNil inside the cold
+// nil-dereference block immediately before calling runtime.AssertNilDeref (used
+// to anchor PC-line metadata inside the cold block immune to block reordering).
+func (b Builder) AssertNilDerefWithHook(ptr Expr, onNil func()) {
 	if ptr.impl.C == nil {
 		return
 	}
 	if ptr.impl.IsConstant() && !ptr.impl.IsNull() {
 		return
 	}
+	origBlk := b.blk
 	nilPtr := llvm.ConstNull(ptr.impl.Type())
 	isNil := Expr{llvm.CreateICmp(b.impl, llvm.IntEQ, ptr.impl, nilPtr), b.Prog.Bool()}
 	// Keep the successful path free of an opaque runtime call. In particular,
@@ -402,12 +410,18 @@ func (b Builder) AssertNilDeref(ptr Expr) {
 	blks := b.Func.MakeBlocks(2)
 	b.If(isNil, blks[0], blks[1])
 	b.SetBlockEx(blks[0], AtEnd, false)
+	if onNil != nil {
+		onNil()
+	}
 	b.Call(b.Pkg.rtFunc("AssertNilDeref"), b.Prog.BoolVal(true))
 	// Like the bounds-check failure path, this cannot return normally. Keep
 	// a post-call instruction for panic return-address line information.
 	b.Jump(blks[0])
 	b.SetBlockEx(blks[1], AtEnd, false)
-	b.blk.last = blks[1].last
+	b.blk = origBlk
+	if origBlk != nil {
+		origBlk.last = blks[1].last
+	}
 }
 
 func (b Builder) NilDerefCheck(ptr Expr) Expr {

@@ -127,15 +127,25 @@ func (b Builder) abiCommonFields(t types.Type, name string, hasUncommon bool, gl
 	case "":
 		equal = prog.Nil(prog.Type(equalFunc, InGo))
 	case "structequal", "arrayequal":
-		equal = b.Pkg.rtEnvFunc(name)
+		if prog.CoroV2Enabled() {
+			equal = b.Pkg.coroV2RtThunk(name, true)
+		} else {
+			equal = b.Pkg.rtEnvFunc(name)
+		}
 		b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
 		env := b.abiType(t)
 		equal = b.aggregateValue(prog.Type(equalFunc, InGo), equal.impl, env.impl)
 	default:
-		equal = b.Pkg.rtFunc(name)
-		b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
-		typ := b.Prog.Type(equal.raw.Type, InGo)
-		equal = checkExpr(equal, typ.raw.Type, b)
+		if prog.CoroV2Enabled() {
+			equal = b.Pkg.coroV2RtThunk(name, false)
+			b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
+			equal = b.aggregateValue(prog.Type(equalFunc, InGo), equal.impl, prog.Nil(prog.VoidPtr()).impl)
+		} else {
+			equal = b.Pkg.rtFunc(name)
+			b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
+			typ := b.Prog.Type(equal.raw.Type, InGo)
+			equal = checkExpr(equal, typ.raw.Type, b)
+		}
 	}
 	fields = append(fields, equal.impl)
 	// GCData     *byte
@@ -322,7 +332,12 @@ func (b Builder) abiExtendedFields(t types.Type, name string, global llvm.Value)
 		if flags&2 != 0 {
 			elemSize = prog.abi.PtrSize
 		}
-		hash := b.Pkg.rtEnvFunc("typehash")
+		var hash Expr
+		if prog.CoroV2Enabled() {
+			hash = b.Pkg.coroV2RtThunk("typehash", true)
+		} else {
+			hash = b.Pkg.rtEnvFunc("typehash")
+		}
 		b.Pkg.recordAbiTypeFakeUse(global, hash.impl)
 		env := b.abiType(t.Key())
 		hasher := b.aggregateValue(prog.Type(hashFunc, InGo), hash.impl, env.impl)

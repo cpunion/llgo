@@ -92,3 +92,21 @@ func TrySelect(ops ...ChanOp) (isel int, recvOK, tryOK bool) {
 func Select(ops ...ChanOp) (isel int, recvOK bool) {
 	panic(errorString("corov2: direct Select called outside Async context"))
 }
+
+// CoroV2ChanSendStart / CoroV2ChanRecvStart / CoroV2SelectStart / CoroV2SelectCleanup
+// back blocking reflect.Value.Send / Recv / Select via runtime/internal/lib/runtime.
+func CoroV2ChanSendStart(c *Chan, v unsafe.Pointer, w *corov2.Waiter) (done, closed bool) {
+	return c.SendStart(coroV2CurrentG(), v, w)
+}
+
+func CoroV2ChanRecvStart(c *Chan, dst unsafe.Pointer, w *corov2.Waiter) (recvOK, done bool) {
+	return c.RecvStart(coroV2CurrentG(), dst, w)
+}
+
+func CoroV2SelectStart(ops []corov2.SelectOp, state *corov2.SelectState, waiters []corov2.Waiter) (chosen int, recvOK, done, sendClosed bool) {
+	return corov2.SelectStart(coroV2CurrentG(), ops, state, waiters)
+}
+
+func CoroV2SelectCleanup(waiters []corov2.Waiter) {
+	corov2.SelectCleanup(waiters)
+}

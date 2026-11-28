@@ -10,6 +10,9 @@ import "unsafe"
 
 //go:linkname coroV2FreeHook __llgo_coro_free
 func coroV2FreeHook(gp, ptr unsafe.Pointer, size uintptr) {
+	if gp == nil {
+		return
+	}
 	(*G)(gp).FreeFrameSlow(ptr, size, nil)
 }
 

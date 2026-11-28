@@ -907,6 +907,7 @@ func (s *Scheduler) compWorkerLoop() {
 // Stop signals all worker loops to terminate cleanly.
 func (s *Scheduler) Stop() {
 	atomicStoreU32(&s.stopped, 1)
+	s.PreemptAll()
 	s.mu.lock()
 	s.cond.broadcast()
 	s.mu.unlock()
@@ -1214,6 +1215,7 @@ func (s *Scheduler) execG(p *P, g *G) {
 		if isMain {
 			g.ResetArena(false, s.hooks.FreeSlab)
 			atomicStoreU32(&s.mainDone, 1)
+			s.PreemptAll()
 			s.mu.lock()
 			s.cond.broadcast()
 			s.mu.unlock()

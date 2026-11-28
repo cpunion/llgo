@@ -33,10 +33,11 @@ import (
 )
 
 type funcData struct {
-	ftyp *funcType
-	tout []*abi.Type
-	fn   func(args []Value) (results []Value)
-	nin  int
+	ftyp     *funcType
+	tout     []*abi.Type
+	fn       func(args []Value) (results []Value)
+	nin      int
+	retAlign uintptr
 
 	recoverFrom unsafe.Pointer
 	recoverTo   unsafe.Pointer
@@ -54,10 +55,6 @@ func makeFunc(typ Type, fn func(args []Value) (results []Value), recoverTo unsaf
 	t := typ.common()
 	ftyp := (*funcType)(unsafe.Pointer(t))
 	ins := ftyp.In
-	sig, err := toFFISig(ins, ftyp.Out)
-	if err != nil {
-		panic(err)
-	}
 	outs := toRuntimeTypes(ftyp.Out)
 	closure := ffi.NewClosure()
 	userdata := &funcData{
@@ -69,7 +66,7 @@ func makeFunc(typ Type, fn func(args []Value) (results []Value), recoverTo unsaf
 		recoverTo:   recoverTo,
 	}
 
-	err = closure.Bind(sig, makeFuncCallback(len(ftyp.Out)), unsafe.Pointer(userdata))
+	sig, err := makeFuncBind(closure, ins, ftyp.Out, userdata)
 	if err != nil {
 		panic("libffi error: " + err.Error())
 	}

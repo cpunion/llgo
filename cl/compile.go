@@ -655,11 +655,19 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		}
 	}
 	if p.coroV2Enabled() && !isCoroAsync && p.coroV2NeedsAsyncThunk(pkgTypes, f, sig, isInit) {
-		pkg.EmitCoroV2PlainThunk(name+"$async", sig, fn, ctx, p.needsLinkOnce(f))
+		thunk := pkg.EmitCoroV2PlainThunk(name+"$async", sig, fn, ctx, p.needsLinkOnce(f))
+		if p.prog.FuncInfoMetadataEnabled() && len(f.Blocks) > 0 {
+			goName := name
+			if pkgTypes != nil {
+				goName = funcName(pkgTypes, f, false)
+			}
+			pos := p.funcInfoPosition(f)
+			pkg.EmitFuncInfoFlags(thunk.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column, llssa.FuncInfoFlagWrapper)
+		}
 	}
 	if p.coroV2Enabled() && isCoroAsync && len(f.Blocks) > 0 && !hasCtx && !corov2.IsAlwaysSuspendSymbol(name) {
 		natural := funcName(pkgTypes, f, false)
-		if name != natural {
+		if name != natural || name == "reflect.Value.abiType" || name == "reflect.Value.abiTypeSlow" {
 			// Cross-package //go:linkname target whose bodyless caller uses
 			// the Plain ABI: also expose a Plain bridge at `name`.
 			pkg.EmitCoroV2AsyncToPlainBridge(name, sig, fn)
@@ -692,7 +700,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				goName = funcName(pkgTypes, f, false)
 			}
 			pos := p.funcInfoPosition(f)
-			if p.prog.Target().GOOS == "windows" && isRecoverTransparentWrapper(f) {
+			if (p.prog.Target().GOOS == "windows" || p.coroV2Enabled()) && isRecoverTransparentWrapper(f) {
 				pkg.EmitFuncInfoFlags(fn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column, llssa.FuncInfoFlagWrapper)
 			} else {
 				pkg.EmitFuncInfo(fn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
@@ -1615,7 +1623,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	case *ssa.Call:
 		p.checkMethodCallReceiver(b, &v.Call)
 		ret = p.call(b, llssa.Call, &v.Call)
-		if p.rangeFuncCallNeedsDeferDrain(&v.Call) {
+		if !p.coroV2Enabled() && p.rangeFuncCallNeedsDeferDrain(&v.Call) {
 			b.DeferStackDrain()
 		}
 	case *ssa.BinOp:
@@ -1756,6 +1764,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 					p.assertNilDerefBase(b, v.X)
 					b.AssertNilDeref(x)
 				}
+				p.emitCoroV2NilDerefCheck(b, v.X, x, v.Pos())
 			}
 			ret = b.UnOp(v.Op, x)
 			if v.Op == token.MUL && p.isRecoverSlotAddr(v.X) {
@@ -1771,8 +1780,14 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		lltyp := p.type_(t, llssa.InGo)
 		if p.coroV2Enabled() && lltyp.IsFuncPtr() {
 			if fn, ok := v.X.(*ssa.Function); ok {
-				if aFn, _, _ := p.compileFunction(fn); aFn != nil {
-					ret = b.ChangeType(lltyp, aFn.Expr)
+				if aFn, _, ftype := p.compileFunction(fn); aFn != nil {
+					expr := aFn.Expr
+					if ftype == goFunc && p.coroV2FuncIsAsync(fn) {
+						_, plainName, _ := p.funcName(fn)
+						sig := p.patchType(fn.Signature).(*types.Signature)
+						expr = p.pkg.EmitCoroV2AsyncToPlainBridge(plainName, sig, aFn).Expr
+					}
+					ret = b.ChangeType(lltyp, expr)
 					break
 				}
 			}
@@ -1788,8 +1803,14 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		lltyp := p.type_(t, llssa.InGo)
 		if p.coroV2Enabled() && lltyp.IsFuncPtr() {
 			if fn, ok := v.X.(*ssa.Function); ok {
-				if aFn, _, _ := p.compileFunction(fn); aFn != nil {
-					ret = b.Convert(lltyp, aFn.Expr)
+				if aFn, _, ftype := p.compileFunction(fn); aFn != nil {
+					expr := aFn.Expr
+					if ftype == goFunc && p.coroV2FuncIsAsync(fn) {
+						_, plainName, _ := p.funcName(fn)
+						sig := p.patchType(fn.Signature).(*types.Signature)
+						expr = p.pkg.EmitCoroV2AsyncToPlainBridge(plainName, sig, aFn).Expr
+					}
+					ret = b.Convert(lltyp, expr)
 					break
 				}
 			}
@@ -2388,12 +2409,13 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		if p.prog.Target().GOOS == "windows" && !isKnownNonNilAddr(va) && !isWrapNilCheckCall(va) {
 			p.recordPanicSite(b, v.Pos())
 		}
+		p.emitCoroV2NilDerefCheck(b, va, ptr, v.Pos())
 		store := b.Store(ptr, val)
 		if p.isRecoverSlotAddr(va) {
 			store.SetVolatile(true)
 		}
 	case *ssa.Jump:
-		p.coroV2MaybePreemptBackEdge(v.Block().Index, v.Block().Succs, v.Pos())
+		p.coroV2MaybePreemptBackEdge(v.Block(), v.Pos())
 		jmpb := p.jumpTo(v)
 		b.Jump(jmpb)
 	case *ssa.Return:
@@ -2434,7 +2456,7 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		p.leaveExportedLocalContext(b)
 		b.Return(results...)
 	case *ssa.If:
-		p.coroV2MaybePreemptBackEdge(v.Block().Index, v.Block().Succs, v.Pos())
+		p.coroV2MaybePreemptBackEdge(v.Block(), v.Pos())
 		fn := p.fn
 		succs := v.Block().Succs
 		if p.coroV2LiveBlocks != nil {
@@ -2559,7 +2581,17 @@ func (p *context) compileValue(b llssa.Builder, v ssa.Value) llssa.Expr {
 			v = ssawrap.MakeCallWrapper(p.goProg, v)
 		}
 		if p.coroV2Enabled() {
-			if expr, ok := p.coroV2FuncVal(v); ok {
+			if p.inCFunc {
+				if p.coroV2FuncIsAsync(v) {
+					aFn, _, ftype := p.compileFunction(v)
+					if ftype == goFunc && aFn != nil {
+						_, plainName, _ := p.funcName(v)
+						sig := p.patchType(v.Signature).(*types.Signature)
+						bridge := p.pkg.EmitCoroV2AsyncToPlainBridge(plainName, sig, aFn)
+						return bridge.Expr
+					}
+				}
+			} else if expr, ok := p.coroV2FuncVal(v); ok {
 				return expr
 			}
 		}

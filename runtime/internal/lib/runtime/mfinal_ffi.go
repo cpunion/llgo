@@ -3,8 +3,6 @@
 package runtime
 
 import (
-	"unsafe"
-
 	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llgo/runtime/internal/ffi"
 )
@@ -127,26 +125,4 @@ func finalizerFFIReturnType(results []*abi.Type) *ffi.Type {
 		}
 		return ffi.StructOf(fields...)
 	}
-}
-
-func newFinalizerFFISignature(ft *abi.FuncType, explicitEnv bool, argType *ffi.Type) (*ffi.Signature, []*ffi.Type, uintptr) {
-	paramTypes := make([]*ffi.Type, 0, 2)
-	if explicitEnv {
-		paramTypes = append(paramTypes, ffi.TypePointer)
-	}
-	paramTypes = append(paramTypes, argType)
-	sig, err := ffi.NewSignature(finalizerFFIReturnType(ft.Out), paramTypes...)
-	if err != nil {
-		panic(err)
-	}
-	if sig.RType == ffi.TypeVoid {
-		return sig, paramTypes, 0
-	}
-	retSize := sig.RType.Size
-	if argSize := unsafe.Sizeof(uintptr(0)); retSize < argSize {
-		// Conservatively reserve one word for every non-void result. In
-		// particular, libffi writes sub-register scalar results as ffi_arg.
-		retSize = argSize
-	}
-	return sig, paramTypes, retSize
 }

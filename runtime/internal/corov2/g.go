@@ -70,14 +70,22 @@ type gPanicState struct {
 // code (Preempt, Panicking, Goexiting, Completed, SlabCur, SlabEnd) are pinned
 // at the top of the struct so LLVM loads them with small immediate offsets from %g.
 type G struct {
-	// Hot compiler-visible fields (offsets 0..23 on 64-bit):
-	Preempt   uint32         // offset 0: non-zero requests cooperative yield at loop backedge
-	Panicking uint8          // offset 4: non-zero while unwinding a panic or Goexit
-	Goexiting uint8          // offset 5: non-zero when unwind was initiated by runtime.Goexit
-	Completed uint8          // offset 6: set to 1 when a resumed coroutine frame finishes
-	Status    uint8          // offset 7: GRunnable / GRunning / GWaiting / GDead
-	SlabCur   unsafe.Pointer // offset 8:  16-byte aligned inline LIFO arena bump cursor
-	SlabEnd   uintptr        // offset 16: end address of current arena slab (uintptr avoids past-end GC retention)
+	// Hot compiler-visible fields (offsets 0..32 on 64-bit):
+	Preempt        uint32         // offset 0: non-zero requests cooperative yield at loop backedge
+	Panicking      uint8          // offset 4: non-zero while unwinding a panic or Goexit
+	Goexiting      uint8          // offset 5: non-zero when unwind was initiated by runtime.Goexit
+	Completed      uint8          // offset 6: set to 1 when a resumed coroutine frame finishes
+	PanicOnFault   uint8          // offset 7: per-goroutine runtime/debug.SetPanicOnFault state
+	SlabCur        unsafe.Pointer // offset 8:  16-byte aligned inline LIFO arena bump cursor
+	SlabEnd        uintptr        // offset 16: end address of current arena slab (uintptr avoids past-end GC retention)
+	FaultJmp       unsafe.Pointer // offset 24: active sigjmp_buf* when PanicOnFault != 0 inside a recovering frame
+	PendingRecover uint8          // offset 32 (8+3*ptrSize): 1 while a direct deferred call has not yet entered a frame
+	IsMain         bool
+	yielded        bool
+	Status         uint8 // GRunnable / GRunning / GWaiting / GDead
+	inSyscall      uint8 // 1 if this G owns p.inSyscall==1 (prevents comp-M ExitSyscall deadlock)
+	_pad0          uint8
+	ovfDepth       uint16 // current overflow slab chain depth (triggers trampoline unwind on deep recursion)
 
 	// Per-G overflow slab stack (nil while frames fit inside inlineBuf).
 	ovfCur   *arenaSlab
@@ -103,13 +111,10 @@ type G struct {
 	parkState  uint32 // atomic parkNone/parkArmed/parked/parkWoken
 	ovfNextCap uint16 // next overflow slab size (capped at DefaultMaxSlab)
 	inlineTop  uint16 // saved byte offset inside inlineBuf while on an overflow slab
-	IsMain     bool
-	yielded    bool
-	inSyscall  uint8 // 1 if this G owns p.inSyscall==1 (prevents comp-M ExitSyscall deadlock)
 
-	// Embedded inline base slab (208-224 usable 16-byte-aligned bytes; total
+	// Embedded inline base slab (208-216 usable 16-byte-aligned bytes; total
 	// sizeof(G) <= 384 bytes) so small goroutines require zero extra allocations.
-	inlineBuf [28]uint64
+	inlineBuf [27]uint64
 }
 
 func (g *G) ensurePanicState() *gPanicState {
@@ -217,6 +222,7 @@ func (g *G) AllocRecoverToken() uintptr {
 func (g *G) ArmRecover() uintptr {
 	// Zero-allocation fast path for normal (non-panicking) defers.
 	if g.Panicking == 0 && (g.panicState == nil || len(g.panicState.deferPanics) == 0) {
+		g.PendingRecover = 0
 		if g.panicState != nil {
 			g.panicState.recoverToken = 0
 			g.panicState.pendingRecoverToken = 0
@@ -235,9 +241,11 @@ func (g *G) ArmRecover() uintptr {
 		sp.token = tok
 		ps.recoverToken = tok
 		ps.pendingRecoverToken = tok
+		g.PendingRecover = 1
 	} else {
 		ps.recoverToken = 0
 		ps.pendingRecoverToken = 0
+		g.PendingRecover = 0
 	}
 	ps.deferPanics = append(ps.deferPanics, sp)
 	g.Panicking = 0
@@ -248,13 +256,15 @@ func (g *G) ArmRecover() uintptr {
 }
 
 // BindRecover claims the pending recover token at the entry of a deferred
-// function that contains a recover() call. Clearing PendingRecoverToken here
+// function that contains a recover() call. Clearing PendingRecover here
 // ensures nested calls made by that deferred function cannot recover the outer
 // panic.
 func (g *G) BindRecover() uintptr {
-	if g.panicState == nil {
+	if g.PendingRecover == 0 || g.panicState == nil {
+		g.PendingRecover = 0
 		return 0
 	}
+	g.PendingRecover = 0
 	tok := g.panicState.pendingRecoverToken
 	g.panicState.pendingRecoverToken = 0
 	return tok
@@ -263,6 +273,7 @@ func (g *G) BindRecover() uintptr {
 // DisarmRecover restores or supersedes the outer panic/Goexit after a deferred
 // call finishes.
 func (g *G) DisarmRecover(saved uintptr) {
+	g.PendingRecover = 0
 	if saved == 0 {
 		return
 	}
@@ -305,13 +316,30 @@ func (g *G) TryRecover(token uintptr) (any, bool) {
 	}
 	if n := len(ps.deferPanics); n > 0 {
 		sp := &ps.deferPanics[n-1]
-		if sp.panicking != 0 && sp.goexiting == 0 && !sp.recovered && sp.token == token {
-			val := sp.val
-			sp.recovered = true
-			sp.val = nil
-			sp.trace = nil
-			ps.recoverToken = 0
-			return val, true
+		if sp.panicking != 0 {
+			if sp.goexiting == 0 && !sp.recovered && sp.token == token {
+				val := sp.val
+				sp.recovered = true
+				sp.val = nil
+				sp.trace = nil
+				ps.recoverToken = 0
+				return val, true
+			}
+			return nil, false
+		}
+		// Deferred builtin `defer recover()` inside a deferred function that
+		// did not panic itself (or already recovered its own panic): check
+		// the enclosing deferred panic frame bound to token.
+		if n >= 2 {
+			outer := &ps.deferPanics[n-2]
+			if outer.panicking != 0 && outer.goexiting == 0 && !outer.recovered && outer.token == token {
+				val := outer.val
+				outer.recovered = true
+				outer.val = nil
+				outer.trace = nil
+				ps.recoverToken = 0
+				return val, true
+			}
 		}
 		return nil, false
 	}
@@ -324,6 +352,21 @@ func (g *G) TryRecover(token uintptr) (any, bool) {
 	ps.recoverToken = 0
 	ps.panicTrace = ps.panicTrace[:0]
 	return val, true
+}
+
+// HasActiveDeferPanic reports whether g is currently executing a deferred
+// function that was entered for an active panic (including after recover()
+// within that same deferred function, until the defer returns).
+func (g *G) HasActiveDeferPanic() bool {
+	if g.panicState == nil {
+		return false
+	}
+	for i := len(g.panicState.deferPanics) - 1; i >= 0; i-- {
+		if g.panicState.deferPanics[i].panicking != 0 && g.panicState.deferPanics[i].goexiting == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // PushTrace records an unwound frame onto g.PanicTrace.

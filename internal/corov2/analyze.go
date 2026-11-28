@@ -340,12 +340,12 @@ func inspectCall(call *ssa.CallCommon) (mustSuspend bool, staticCallee *ssa.Func
 		return true, nil
 	}
 	if b, ok := call.Value.(*ssa.Builtin); ok {
-		if b.Name() == "recover" {
+		if b.Name() == "recover" || b.Name() == "ssa:deferstack" {
 			return true, nil
 		}
 		return false, nil
 	}
-	if callee := call.StaticCallee(); callee != nil {
+	if callee, ok := call.Value.(*ssa.Function); ok {
 		return false, callee
 	}
 	// Indirect function value / closure call uses uniform Async ABI.
@@ -403,7 +403,18 @@ func IsAlwaysSuspendSymbol(sym string) bool {
 		"internal/poll.runtime_Semacquire",
 		"internal/poll.runtime_pollWait",
 		"internal/poll.runtime_pollWaitCanceled",
-		"net/textproto.readMIMEHeader":
+		"net/textproto.readMIMEHeader",
+		"reflect.coroV2ChanSend",
+		"reflect.coroV2ChanRecv",
+		"reflect.coroV2Select",
+		"reflect.coroV2CallAfter",
+		"os/signal.signal_recv",
+		"os/signal.signalWaitUntilIdle",
+		"runtime.signal_recv",
+		"runtime.signalWaitUntilIdle",
+		"internal/synctest.Run",
+		"internal/synctest.inBubble",
+		"testing/synctest.testingSynctestTest":
 		return true
 	}
 	return false
@@ -428,11 +439,17 @@ func isAlwaysSuspendFunc(fn *ssa.Function) bool {
 			"sync_runtime_SemacquireMutex", "internal_sync_runtime_SemacquireMutex",
 			"sync_runtime_notifyListWait",
 			"poll_runtime_pollWait", "poll_runtime_pollWaitCanceled",
-			"timeSleep":
+			"timeSleep",
+			"reflect_chanSend", "reflect_chanRecv", "reflect_select", "reflect_coroV2CallAfter":
 			return true
 		}
 	case "github.com/xgo-dev/llgo/runtime/internal/lib/time":
 		return name == "Sleep"
+	case "github.com/xgo-dev/llgo/runtime/internal/lib/reflect", "reflect":
+		switch name {
+		case "reflectChanSend", "reflectChanRecv", "reflectSelect", "reflectCoroV2CallAfter":
+			return true
+		}
 	}
 	return false
 }

@@ -23,6 +23,7 @@ import (
 	"go/token"
 	"go/types"
 	"log"
+	"strings"
 
 	"github.com/xgo-dev/llvm"
 )
@@ -1620,10 +1621,14 @@ const (
 	ReflectMethodMask     = ReflectMethodByIndex | ReflectMethodByName | ReflectMethodDynamic | reflectTypeMethodMask
 )
 
+func (b Builder) CheckReflect(fn Expr, args []Expr) ReflectMethodCheck {
+	return b.checkReflect(fn, args)
+}
+
 func (b Builder) checkReflect(fn Expr, args []Expr) (check ReflectMethodCheck) {
 	pkg := b.Pkg
 	reflectKind := 0
-	switch fn.Name() {
+	switch strings.TrimSuffix(fn.Name(), "$async") {
 	case "reflect.ArrayOf":
 		reflectKind = ReflectArrayOf
 	case "reflect.ChanOf":
