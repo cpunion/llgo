@@ -6,12 +6,14 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/cl"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
@@ -1283,4 +1285,165 @@ func callDynamicAndAsync(fd int, p []byte, bias int) int {
 	if strings.Contains(userIR, `$corov2spec`) {
 		t.Fatalf("looping helper in non-leaf-loop package must NOT specialize to Plain")
 	}
+}
+
+// TestCoroV2IgnoringEINTRIOStdlibTargets loads the real Go standard library
+// internal/poll package (with its real target-specific syscall imports) for
+// js/wasm (fd_unix.go + fd_unixjs.go), wasip1/wasm (fd_unix.go), and
+// darwin/arm64 (fd_unix.go + fd_unixjs.go), compiles it through cl + CoroV2
+// lowering, and verifies target-aware specialization decisions:
+//   - js/wasm: syscall.{Read,Write,ReadDirent} go through fsCall/fdToFile
+//     (channels/mutex -> Async), so NO ignoringEINTRIO callsite may become Plain.
+//   - wasip1/wasm: syscall.{Read,Write} wrap wasmimport fd_read/fd_write
+//     (Plain), so Read and Write specialize cleanly to internal Plain clones.
+//   - darwin/arm64: syscall.{Read,Write} specialize to Plain while
+//     syscall.ReadDirent (Async on Darwin) stays on ignoringEINTRIO$async.
+func TestCoroV2IgnoringEINTRIOStdlibTargets(t *testing.T) {
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compileRealInternalPoll := func(t *testing.T, goos, goarch string) string {
+		t.Helper()
+		fset := token.NewFileSet()
+		cfg := &packages.Config{
+			Mode: packages.LoadAllSyntax,
+			Fset: fset,
+			Env:  append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0"),
+		}
+		loaded, err := packages.Load(cfg, "internal/poll")
+		if err != nil {
+			t.Fatalf("packages.Load(%s/%s internal/poll): %v", goos, goarch, err)
+		}
+		if len(loaded) != 1 || len(loaded[0].Errors) > 0 {
+			t.Fatalf("packages.Load(%s/%s internal/poll) errors: %+v", goos, goarch, loaded)
+		}
+		ssaProg, ssaPkgs := ssautil.AllPackages(loaded, ssa.SanityCheckFunctions|ssa.InstantiateGenerics)
+		ssaProg.Build()
+		pollSSA := ssaPkgs[0]
+		if pollSSA == nil {
+			t.Fatalf("missing internal/poll SSA package for %s/%s", goos, goarch)
+		}
+
+		prog := llssa.NewProgram(&llssa.Target{GOOS: goos, GOARCH: goarch})
+		defer prog.Dispose()
+		prog.TypeSizes(types.SizesFor("gc", goarch))
+		prog.EnableCoroV2(true)
+		prog.EnableFuncInfoMetadata(true)
+		prog.SetRuntime(rtPkg)
+
+		lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+			prog, nil, nil, nil, pollSSA, loaded[0].Syntax, nil, false,
+			cl.Options{CoroV2: true},
+		)
+		if err != nil {
+			t.Fatalf("cl compile internal/poll (%s/%s): %v", goos, goarch, err)
+		}
+		if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+			t.Fatalf("LowerCoroV2Module (%s/%s) failed: %v", goos, goarch, err)
+		}
+		return lpkg.String()
+	}
+
+	funcBody := func(t *testing.T, ir, header string) string {
+		t.Helper()
+		idx := strings.Index(ir, header)
+		if idx < 0 {
+			t.Fatalf("missing %s in internal/poll IR", header)
+		}
+		end := strings.Index(ir[idx:], "\n}")
+		if end < 0 {
+			t.Fatalf("unterminated %s in internal/poll IR", header)
+		}
+		return ir[idx : idx+end]
+	}
+
+	t.Run("js_wasm", func(t *testing.T) {
+		ir := compileRealInternalPoll(t, "js", "wasm")
+		for _, forbidden := range []string{
+			`ignoringEINTRIO$corov2spec$p0=syscall.Read"`,
+			`ignoringEINTRIO$corov2spec$p0=syscall.Write"`,
+			`ignoringEINTRIO$corov2spec$p0=syscall.ReadDirent"`,
+		} {
+			if strings.Contains(ir, forbidden) {
+				t.Fatalf("js/wasm must NOT specialize Async syscall target %s", forbidden)
+			}
+		}
+		for _, fn := range []string{
+			`define ptr @"internal/poll.(*FD).Read$async"(`,
+			`define ptr @"internal/poll.(*FD).Write$async"(`,
+			`define ptr @"internal/poll.(*FD).WriteOnce$async"(`,
+			`define ptr @"internal/poll.(*FD).ReadDirent$async"(`,
+		} {
+			body := funcBody(t, ir, fn)
+			if !strings.Contains(body, `internal/poll.ignoringEINTRIO$async`) {
+				t.Fatalf("js/wasm %s must remain on ignoringEINTRIO$async", fn)
+			}
+		}
+	})
+
+	t.Run("wasip1_wasm", func(t *testing.T) {
+		ir := compileRealInternalPoll(t, "wasip1", "wasm")
+		for _, want := range []string{
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.Read"(`,
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.Write"(`,
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("wasip1/wasm missing expected Plain specialization %s", want)
+			}
+		}
+		for _, pair := range []struct {
+			fn   string
+			want string
+		}{
+			{`define ptr @"internal/poll.(*FD).Read$async"(`, `ignoringEINTRIO$corov2spec$p0=syscall.Read`},
+			{`define ptr @"internal/poll.(*FD).Write$async"(`, `ignoringEINTRIO$corov2spec$p0=syscall.Write`},
+			{`define ptr @"internal/poll.(*FD).WriteOnce$async"(`, `ignoringEINTRIO$corov2spec$p0=syscall.Write`},
+		} {
+			body := funcBody(t, ir, pair.fn)
+			if !strings.Contains(body, pair.want) {
+				t.Fatalf("wasip1/wasm %s missing call to %s", pair.fn, pair.want)
+			}
+			if strings.Contains(body, `ignoringEINTRIO$async`) {
+				t.Fatalf("wasip1/wasm %s must not call ignoringEINTRIO$async", pair.fn)
+			}
+		}
+	})
+
+	t.Run("darwin_arm64", func(t *testing.T) {
+		ir := compileRealInternalPoll(t, "darwin", "arm64")
+		for _, want := range []string{
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.Read"(`,
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.Write"(`,
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("darwin/arm64 missing expected Plain specialization %s", want)
+			}
+		}
+		if strings.Contains(ir, `ignoringEINTRIO$corov2spec$p0=syscall.ReadDirent`) {
+			t.Fatalf("darwin/arm64 must NOT specialize Async syscall.ReadDirent")
+		}
+		rdBody := funcBody(t, ir, `define ptr @"internal/poll.(*FD).ReadDirent$async"(`)
+		if !strings.Contains(rdBody, `internal/poll.ignoringEINTRIO$async`) {
+			t.Fatalf("darwin/arm64 FD.ReadDirent must remain on ignoringEINTRIO$async")
+		}
+	})
+
+	t.Run("linux_amd64", func(t *testing.T) {
+		ir := compileRealInternalPoll(t, "linux", "amd64")
+		for _, want := range []string{
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.Read"(`,
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.Write"(`,
+			`@"internal/poll.ignoringEINTRIO$corov2spec$p0=syscall.ReadDirent"(`,
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("linux/amd64 missing expected Plain specialization %s", want)
+			}
+		}
+		rdBody := funcBody(t, ir, `define ptr @"internal/poll.(*FD).ReadDirent$async"(`)
+		if !strings.Contains(rdBody, `ignoringEINTRIO$corov2spec$p0=syscall.ReadDirent`) {
+			t.Fatalf("linux/amd64 FD.ReadDirent missing Plain ReadDirent specialization call")
+		}
+	})
 }
