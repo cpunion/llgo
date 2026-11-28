@@ -77,3 +77,31 @@ func TestZeroSizeAllocatorsShareBase(t *testing.T) {
 	*(*uintptr)(ptr) = 42
 	rt.FreeRoot(ptr)
 }
+
+func TestStringToBytesSemantics(t *testing.T) {
+	empty := ""
+	eb := []byte(empty)
+	if eb == nil || len(eb) != 0 || cap(eb) != 0 {
+		t.Fatalf("[]byte(\"\") = (%v, len=%d, cap=%d), want non-nil empty", eb == nil, len(eb), cap(eb))
+	}
+	for _, n := range []int{1, 7, 16, 64, 513, 4096} {
+		raw := make([]byte, n)
+		for i := range raw {
+			raw[i] = byte((i*31 + 7) & 0xff)
+		}
+		src := string(raw)
+		got := []byte(src)
+		if len(got) != n || cap(got) != n {
+			t.Fatalf("n=%d: len=%d cap=%d", n, len(got), cap(got))
+		}
+		for i := range got {
+			if got[i] != raw[i] {
+				t.Fatalf("n=%d: got[%d]=%d want %d", n, i, got[i], raw[i])
+			}
+		}
+		got[0] ^= 0xff
+		if src[0] != raw[0] {
+			t.Fatalf("n=%d: mutating []byte(s) mutated source string", n)
+		}
+	}
+}

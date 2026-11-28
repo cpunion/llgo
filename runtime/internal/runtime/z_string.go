@@ -110,13 +110,13 @@ func StringIterNext(it *StringIter) (ok bool, k int, v rune) {
 	return
 }
 
-func StringToBytes(s String) []byte {
+func StringToBytes(s String) Slice {
 	if s.len == 0 {
-		return []byte{}
+		return Slice{data: unsafe.Pointer(&zerobase), len: 0, cap: 0}
 	}
-	data := make([]byte, s.len)
-	c.Memcpy(unsafe.Pointer(&data[0]), s.data, uintptr(s.len))
-	return data
+	data := AllocAtomicU(uintptr(s.len))
+	c.Memcpy(data, s.data, uintptr(s.len))
+	return Slice{data: data, len: s.len, cap: s.len}
 }
 
 func StringToRunes(s string) []rune {
