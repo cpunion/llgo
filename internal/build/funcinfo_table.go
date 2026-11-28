@@ -213,6 +213,7 @@ func readFuncInfo(mod llvm.Module) []funcInfoRecord {
 		return nil
 	}
 	out := make([]funcInfoRecord, 0, len(rows))
+	seen := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		fields := row.MDNodeOperands()
 		if len(fields) == 0 {
@@ -235,12 +236,21 @@ func readFuncInfo(mod llvm.Module) []funcInfoRecord {
 		if version == 2 {
 			rec.flags = uint32(fields[6].ZExtValue())
 		}
-		out = append(out, rec)
-		if strings.HasSuffix(rec.symbol, "$async") {
+		if _, dup := seen[rec.symbol]; !dup {
+			seen[rec.symbol] = struct{}{}
+			out = append(out, rec)
+		}
+	}
+	for _, rec := range out {
+		if strings.HasSuffix(rec.symbol, "$async") || strings.HasSuffix(rec.symbol, "$async.slow") {
 			resumeSym := rec.symbol + ".resume"
+			if _, ok := seen[resumeSym]; ok {
+				continue
+			}
 			if rf := mod.NamedFunction(resumeSym); !rf.IsNil() && !rf.IsDeclaration() {
 				rrec := rec
 				rrec.symbol = resumeSym
+				seen[resumeSym] = struct{}{}
 				out = append(out, rrec)
 			}
 		}

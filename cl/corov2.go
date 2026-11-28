@@ -69,6 +69,7 @@ const (
 	coroDeferClosure
 	coroDeferIface
 	coroDeferBuiltin
+	coroDeferLLGoInstr
 )
 
 type coroV2DeferSite struct {
@@ -78,6 +79,7 @@ type coroV2DeferSite struct {
 	fnExpr      llssa.Expr       // static target (for direct calls)
 	origSig     *types.Signature // original Go signature
 	builtinName string           // for defer close/delete/print/println/copy/clear
+	llgoFtype   int              // for defer/go on llgo intrinsics (e.g. sync/atomic)
 	argTypes    []llssa.Type
 	hasDynFn    bool // true when node field 2 stores closure or imethod pair
 	line        uint32
@@ -358,10 +360,22 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 	}
 
 	goName := fn.Name()
-	if p.goTyps != nil {
+	if pkgTypes, _, _ := p.funcName(f); pkgTypes != nil {
+		goName = funcName(pkgTypes, f, false)
+	} else if p.goTyps != nil {
 		goName = funcName(p.goTyps, f, false)
 	}
 	pos := p.funcInfoPosition(f)
+	if p.prog.FuncInfoMetadataEnabled() {
+		// Emit .resume funcinfo directly on presplit coroutines (both $async and
+		// $async.slow) so warm-cache builds—which snapshot funcinfo from the
+		// pre-split module—produce the exact same table as cold post-split builds.
+		if (p.prog.Target().GOOS == "windows" || p.coroV2Enabled()) && isRecoverTransparentWrapper(f) {
+			p.pkg.EmitFuncInfoFlags(fn.Name()+".resume", funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column, llssa.FuncInfoFlagWrapper)
+		} else {
+			p.pkg.EmitFuncInfo(fn.Name()+".resume", funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
+		}
+	}
 	desc := p.pkg.EmitCoroV2FrameDesc(goName, pos.Filename)
 
 	if allowLazy {
@@ -802,6 +816,7 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 	}
 	st := p.coroV2
 	call := &callInstr.Call
+	p.checkMethodCallReceiver(b, call)
 	p.emitPCLineLabel(b, call.Pos())
 	discardRes := st.origSig.Results() == nil || st.origSig.Results().Len() == 0
 
@@ -1847,6 +1862,8 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 			} else {
 				b.Call(llssa.Builtin(site.builtinName), args...)
 			}
+		case coroDeferLLGoInstr:
+			p.coroV2CallLLGoInstr(b, site.llgoFtype, args)
 		}
 		curBlk := ib.GetInsertBlock()
 		last := curBlk.LastInstruction()
@@ -1923,6 +1940,7 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 		dynFn       llssa.Expr
 		origSig     *types.Signature
 		builtinName string
+		llgoFtype   int
 		args        []llssa.Expr
 		hasDynFn    bool
 	)
@@ -1949,15 +1967,28 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 			builtinName = cv.Name()
 			args = p.compileValues(b, call.Args, fnKind)
 		case *ssa.Function:
-			aFn, _, ftype := p.compileFunction(cv)
-			args = p.compileValues(b, call.Args, fnKind)
+			aFn, pyFn, ftype := p.compileFunction(cv)
+			if ftype == cFunc || ftype == stdcallFunc {
+				p.inCFunc = true
+				args = p.compileValues(b, call.Args, fnKind)
+				p.inCFunc = false
+			} else {
+				args = p.compileValues(b, call.Args, fnKind)
+			}
 			origSig = p.patchType(cv.Signature).(*types.Signature)
-			if ftype == goFunc && p.coroV2FuncIsAsync(cv) {
+			switch {
+			case ftype == goFunc && p.coroV2FuncIsAsync(cv):
 				kind = coroDeferDirectAsync
 				fnExpr = aFn.Expr
-			} else {
+			case ftype == pyFunc && pyFn != nil:
+				kind = coroDeferDirectPlain
+				fnExpr = pyFn.Expr
+			case aFn != nil:
 				kind = coroDeferDirectPlain
 				fnExpr = aFn.Expr
+			default:
+				kind = coroDeferLLGoInstr
+				llgoFtype = ftype
 			}
 		default:
 			kind = coroDeferClosure
@@ -1988,6 +2019,7 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 		fnExpr:      fnExpr,
 		origSig:     origSig,
 		builtinName: builtinName,
+		llgoFtype:   llgoFtype,
 		argTypes:    argTypes,
 		hasDynFn:    hasDynFn,
 		line:        line,
@@ -2038,6 +2070,7 @@ func (p *context) coroV2DeferExternal(b llssa.Builder, v *ssa.Defer) {
 		dynFn       llssa.Expr
 		origSig     *types.Signature
 		builtinName string
+		llgoFtype   int
 		args        []llssa.Expr
 		hasDynFn    bool
 	)
@@ -2064,15 +2097,28 @@ func (p *context) coroV2DeferExternal(b llssa.Builder, v *ssa.Defer) {
 			builtinName = cv.Name()
 			args = p.compileValues(b, call.Args, fnKind)
 		case *ssa.Function:
-			aFn, _, ftype := p.compileFunction(cv)
-			args = p.compileValues(b, call.Args, fnKind)
+			aFn, pyFn, ftype := p.compileFunction(cv)
+			if ftype == cFunc || ftype == stdcallFunc {
+				p.inCFunc = true
+				args = p.compileValues(b, call.Args, fnKind)
+				p.inCFunc = false
+			} else {
+				args = p.compileValues(b, call.Args, fnKind)
+			}
 			origSig = p.patchType(cv.Signature).(*types.Signature)
-			if ftype == goFunc && p.coroV2FuncIsAsync(cv) {
+			switch {
+			case ftype == goFunc && p.coroV2FuncIsAsync(cv):
 				kind = coroDeferDirectAsync
 				fnExpr = aFn.Expr
-			} else {
+			case ftype == pyFunc && pyFn != nil:
+				kind = coroDeferDirectPlain
+				fnExpr = pyFn.Expr
+			case aFn != nil:
 				kind = coroDeferDirectPlain
 				fnExpr = aFn.Expr
+			default:
+				kind = coroDeferLLGoInstr
+				llgoFtype = ftype
 			}
 		default:
 			kind = coroDeferClosure
@@ -2120,6 +2166,7 @@ func (p *context) coroV2DeferExternal(b llssa.Builder, v *ssa.Defer) {
 		wrapName := fmt.Sprintf("%s._llgo_coro_defer$%d$async", p.pkg.Path(), p.coroV2GoSeq)
 		wrapFn := p.pkg.NewCoroV2Func(wrapName, llssa.NoArgsNoRet, envVar, false)
 		wrapFn.MakeBlocks(1)
+		p.emitCoroV2WrapperFuncInfo(wrapName, true)
 
 		wb := wrapFn.NewBuilder()
 		wb.SetBlock(wrapFn.Block(0))
@@ -2162,6 +2209,8 @@ func (p *context) coroV2DeferExternal(b llssa.Builder, v *ssa.Defer) {
 			} else {
 				wb.Call(llssa.Builtin(builtinName), unpackedArgs...)
 			}
+		case coroDeferLLGoInstr:
+			p.coroV2CallLLGoInstr(wb, llgoFtype, unpackedArgs)
 		}
 		wc.EmitReturn(llvm.Value{})
 
@@ -2446,11 +2495,13 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 				targetFn, _, ftype := p.compileFunction(cv)
 				if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() {
 					var trampFn llssa.Function
+					trampName := p.nextCoroV2GoTrampolineName()
 					if p.coroV2FuncIsAsync(cv) {
-						trampFn = p.pkg.EmitCoroV2AsyncGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, false)
+						trampFn = p.pkg.EmitCoroV2AsyncGoTrampoline(trampName, targetFn, false)
 					} else {
-						trampFn = p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, false)
+						trampFn = p.pkg.EmitCoroV2PlainGoTrampoline(trampName, targetFn, false)
 					}
+					p.emitCoroV2WrapperFuncInfo(trampName, false)
 					b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), llvm.Value{})
 					return
 				}
@@ -2464,11 +2515,13 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 					if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() {
 						recvExpr := p.compileValue(b, cv.Bindings[0])
 						var trampFn llssa.Function
+						trampName := p.nextCoroV2GoTrampolineName()
 						if p.coroV2FuncIsAsync(methodFn) {
-							trampFn = p.pkg.EmitCoroV2AsyncGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+							trampFn = p.pkg.EmitCoroV2AsyncGoArg1Trampoline(trampName, targetFn)
 						} else {
-							trampFn = p.pkg.EmitCoroV2PlainGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+							trampFn = p.pkg.EmitCoroV2PlainGoArg1Trampoline(trampName, targetFn)
 						}
+						p.emitCoroV2WrapperFuncInfo(trampName, false)
 						b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), recvExpr.LLVMValue())
 						return
 					}
@@ -2478,11 +2531,13 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 					closExpr := p.compileValue(b, cv)
 					ctxPtr := b.LLVMBuilder().CreateExtractValue(closExpr.LLVMValue(), 1, "go.ctx")
 					var trampFn llssa.Function
+					trampName := p.nextCoroV2GoTrampolineName()
 					if p.coroV2FuncIsAsync(goFn) {
-						trampFn = p.pkg.EmitCoroV2AsyncGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, targetFn.NeedsEnv())
+						trampFn = p.pkg.EmitCoroV2AsyncGoTrampoline(trampName, targetFn, targetFn.NeedsEnv())
 					} else {
-						trampFn = p.pkg.EmitCoroV2PlainGoTrampoline(p.nextCoroV2GoTrampolineName(), targetFn, targetFn.NeedsEnv())
+						trampFn = p.pkg.EmitCoroV2PlainGoTrampoline(trampName, targetFn, targetFn.NeedsEnv())
 					}
+					p.emitCoroV2WrapperFuncInfo(trampName, false)
 					b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), ctxPtr)
 					return
 				}
@@ -2495,11 +2550,13 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 			if ftype == goFunc && targetFn != nil && !targetFn.NeedsEnv() {
 				argExpr := p.compileValue(b, call.Args[0])
 				var trampFn llssa.Function
+				trampName := p.nextCoroV2GoTrampolineName()
 				if p.coroV2FuncIsAsync(cv) {
-					trampFn = p.pkg.EmitCoroV2AsyncGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+					trampFn = p.pkg.EmitCoroV2AsyncGoArg1Trampoline(trampName, targetFn)
 				} else {
-					trampFn = p.pkg.EmitCoroV2PlainGoArg1Trampoline(p.nextCoroV2GoTrampolineName(), targetFn)
+					trampFn = p.pkg.EmitCoroV2PlainGoArg1Trampoline(trampName, targetFn)
 				}
+				p.emitCoroV2WrapperFuncInfo(trampName, false)
 				b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), argExpr.LLVMValue())
 				return
 			}
@@ -2512,6 +2569,7 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 		dynFn       llssa.Expr
 		origSig     *types.Signature
 		builtinName string
+		llgoFtype   int
 		args        []llssa.Expr
 		hasDynFn    bool
 	)
@@ -2538,15 +2596,28 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 			builtinName = cv.Name()
 			args = p.compileValues(b, call.Args, fnKind)
 		case *ssa.Function:
-			aFn, _, ftype := p.compileFunction(cv)
-			args = p.compileValues(b, call.Args, fnKind)
+			aFn, pyFn, ftype := p.compileFunction(cv)
+			if ftype == cFunc || ftype == stdcallFunc {
+				p.inCFunc = true
+				args = p.compileValues(b, call.Args, fnKind)
+				p.inCFunc = false
+			} else {
+				args = p.compileValues(b, call.Args, fnKind)
+			}
 			origSig = p.patchType(cv.Signature).(*types.Signature)
-			if ftype == goFunc && p.coroV2FuncIsAsync(cv) {
+			switch {
+			case ftype == goFunc && p.coroV2FuncIsAsync(cv):
 				kind = coroDeferDirectAsync
 				staticFn = aFn.Expr
-			} else {
+			case ftype == pyFunc && pyFn != nil:
+				kind = coroDeferDirectPlain
+				staticFn = pyFn.Expr
+			case aFn != nil:
 				kind = coroDeferDirectPlain
 				staticFn = aFn.Expr
+			default:
+				kind = coroDeferLLGoInstr
+				llgoFtype = ftype
 			}
 		default:
 			kind = coroDeferClosure
@@ -2590,6 +2661,7 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 	trampName := p.nextCoroV2GoTrampolineName()
 	trampFn := p.pkg.NewCoroV2Func(trampName, trampSig, nil, false)
 	trampFn.MakeBlocks(1)
+	p.emitCoroV2WrapperFuncInfo(trampName, true)
 
 	tb := trampFn.NewBuilder()
 	tb.SetBlock(trampFn.Block(0))
@@ -2628,6 +2700,8 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 		tc.EmitCallIfaceMethod(unpackedDyn, origSig, unpackedArgs, line, tUnw)
 	case coroDeferBuiltin:
 		tb.Call(llssa.Builtin(builtinName), unpackedArgs...)
+	case coroDeferLLGoInstr:
+		p.coroV2CallLLGoInstr(tb, llgoFtype, unpackedArgs)
 	}
 	tc.EmitReturn(llvm.Value{})
 
@@ -2646,6 +2720,50 @@ func (p *context) coroV2Go(b llssa.Builder, v *ssa.Go) {
 	tb.EndBuild()
 
 	b.EmitCoroV2Spawn(parentG, trampFn.LLVMValue(), argPtr)
+}
+
+func (p *context) emitCoroV2WrapperFuncInfo(sym string, hasResume bool) {
+	if !p.prog.FuncInfoMetadataEnabled() {
+		return
+	}
+	p.pkg.EmitFuncInfoFlags(sym, sym, "", 0, 0, llssa.FuncInfoFlagWrapper)
+	if hasResume {
+		p.pkg.EmitFuncInfoFlags(sym+".resume", sym, "", 0, 0, llssa.FuncInfoFlagWrapper)
+	}
+}
+
+func (p *context) coroV2CallLLGoInstr(b llssa.Builder, ftype int, args []llssa.Expr) {
+	switch ftype {
+	case llgoSkip:
+	case llgoUnreachable:
+		b.Unreachable()
+	case llgoBoolToUint8:
+		p.boolToUint8(b, args)
+	case llgoFloat32FromBits:
+		p.bitCastIntrinsic(b, args, types.Typ[types.Float32], "math.Float32frombits")
+	case llgoFloat32Bits:
+		p.bitCastIntrinsic(b, args, types.Typ[types.Uint32], "math.Float32bits")
+	case llgoFloat64FromBits:
+		p.bitCastIntrinsic(b, args, types.Typ[types.Float64], "math.Float64frombits")
+	case llgoFloat64Bits:
+		p.bitCastIntrinsic(b, args, types.Typ[types.Uint64], "math.Float64bits")
+	case llgoAtomicLoad:
+		p.atomicLoad(b, args)
+	case llgoAtomicStore:
+		p.atomicStore(b, args)
+	case llgoAtomicCmpXchg:
+		p.atomicCmpXchg(b, args)
+	case llgoAtomicCmpXchgOK:
+		p.atomicCmpXchgOK(b, args)
+	case llgoAtomicAddReturnNew:
+		b.BinOp(token.ADD, p.atomic(b, llssa.OpAdd, args), args[1])
+	default:
+		if ftype >= llgoAtomicOpBase && ftype <= llgoAtomicOpLast {
+			p.atomic(b, llssa.AtomicOp(ftype-llgoAtomicOpBase), args)
+		} else {
+			panic(fmt.Sprintf("corov2: unsupported llgo intrinsic ftype %d in defer/go", ftype))
+		}
+	}
 }
 
 func (p *context) nextCoroV2GoTrampolineName() string {
@@ -2863,7 +2981,14 @@ func (p *context) emitCoroV2NilDerefCheck(b llssa.Builder, addr ssa.Value, ptr l
 		}
 		return
 	}
-	if pos.IsValid() && p.shouldTrackCallerFrames() {
+	p.assertNilDerefAt(b, ptr, pos)
+}
+
+// assertNilDerefAt emits a cold nil check and anchors a PC-line label inside
+// the cold panic block when caller/panic tracking is active, so LLVM block
+// placement cannot misattribute the nil-deref return PC to an adjacent block.
+func (p *context) assertNilDerefAt(b llssa.Builder, ptr llssa.Expr, pos token.Pos) {
+	if pos.IsValid() && p.shouldTrackCallerFrames() && (p.coroV2Enabled() || p.panicSiteFuncs[p.goFn]) {
 		b.AssertNilDerefWithHook(ptr, func() {
 			p.lastPCLineFile = ""
 			p.lastPCLineLine = 0

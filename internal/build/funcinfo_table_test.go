@@ -1067,3 +1067,34 @@ func TestFuncInfoTableFPChainOff(t *testing.T) {
 		t.Fatalf("missing fp_chain=0 in:\n%s", ir)
 	}
 }
+
+func TestReadFuncInfoCoroV2ResumePreSplitAndDedupe(t *testing.T) {
+	prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
+	defer prog.Dispose()
+	prog.EnableCoroV2(true)
+	prog.EnableFuncInfoMetadata(true)
+
+	src := prog.NewPackage("example.com/p", "example.com/p")
+	src.EmitFuncInfo("example.com/p.foo$async", "example.com/p.foo", "foo.go", 10, 1)
+	src.EmitFuncInfo("example.com/p.foo$async.resume", "example.com/p.foo", "foo.go", 10, 1)
+	src.EmitFuncInfo("example.com/p.bar$async.slow", "example.com/p.bar", "bar.go", 20, 1)
+	src.EmitFuncInfo("example.com/p.bar$async.slow.resume", "example.com/p.bar", "bar.go", 20, 1)
+
+	// Pre-split (warm cache hit): .resume LLVM functions do not exist in mod yet,
+	// yet readFuncInfo must preserve both .resume records.
+	pre := readFuncInfo(src.Module())
+	if len(pre) != 4 {
+		t.Fatalf("pre-split readFuncInfo count = %d, want 4: %+v", len(pre), pre)
+	}
+
+	// Post-split (cold compile): adding the concrete .resume functions must not
+	// duplicate existing .resume metadata records.
+	for _, sym := range []string{"example.com/p.foo$async.resume", "example.com/p.bar$async.slow.resume"} {
+		fn := src.NewFunc(sym, llssa.NoArgsNoRet, llssa.InGo)
+		fn.MakeBody(1).Return()
+	}
+	post := readFuncInfo(src.Module())
+	if len(post) != len(pre) {
+		t.Fatalf("post-split readFuncInfo count = %d, want %d: %+v", len(post), len(pre), post)
+	}
+}

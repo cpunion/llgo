@@ -2049,7 +2049,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 					x := p.compileValue(b, v.X)
 					if effectfulArrayDeref {
 						p.recordPanicSite(b, v.Pos())
-						b.AssertNilDeref(x)
+						p.assertNilDerefAt(b, x, v.Pos())
 					}
 					return
 				}
@@ -2058,13 +2058,13 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				x := p.compileValue(b, v.X)
 				p.recordPanicSite(b, v.Pos())
 				p.assertNilDerefBase(b, v.X)
-				b.AssertNilDeref(x)
+				p.assertNilDerefAt(b, x, v.Pos())
 				return
 			}
 			if effectfulArrayDeref {
 				x := p.compileValue(b, v.X)
 				p.recordPanicSite(b, v.Pos())
-				b.AssertNilDeref(x)
+				p.assertNilDerefAt(b, x, v.Pos())
 			}
 			if refs, ok := nonDebugReferrers(v); ok && len(refs) == 1 {
 				if _, ok := refs[0].(*ssa.MakeInterface); ok {
@@ -2094,8 +2094,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		if v.Op != token.ARROW {
 			p.recordPanicSite(b, v.Pos())
 		}
+		directNilChecked := false
 		if shouldAssertDirectNilDeref(v) {
-			b.AssertNilDeref(x)
+			p.assertNilDerefAt(b, x, v.Pos())
+			directNilChecked = true
 		}
 		if v.Op == token.ARROW {
 			if p.coroV2 != nil {
@@ -2110,9 +2112,12 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				}
 				if isInterfaceCompareDeref(v) {
 					p.assertNilDerefBase(b, v.X)
-					b.AssertNilDeref(x)
+					p.assertNilDerefAt(b, x, v.Pos())
+					directNilChecked = true
 				}
-				p.emitCoroV2NilDerefCheck(b, v.X, x, v.Pos())
+				if !directNilChecked {
+					p.emitCoroV2NilDerefCheck(b, v.X, x, v.Pos())
+				}
 			}
 			ret = b.UnOp(v.Op, x)
 			if v.Op == token.MUL && p.isRecoverSlotAddr(v.X) {

@@ -107,10 +107,26 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 			{symbol: processEntrySymbol, name: runtimeGoexitName},
 		}
 		if ctx.prog.CoroV2Enabled() {
-			tailRecords = append(tailRecords, funcInfoRecord{
-				symbol: runtimeMainSymbol + "$async",
-				name:   runtimeMainSymbol,
-			})
+			tailRecords = append(tailRecords,
+				funcInfoRecord{
+					symbol: runtimeMainSymbol + "$async",
+					name:   runtimeMainSymbol,
+				},
+				funcInfoRecord{
+					symbol: runtimeMainSymbol + "$async.resume",
+					name:   runtimeMainSymbol,
+				},
+				funcInfoRecord{
+					symbol: "__llgo_coro_resume",
+					name:   "__llgo_coro_resume",
+					flags:  llssa.FuncInfoFlagWrapper,
+				},
+				funcInfoRecord{
+					symbol: "__llgo_coro_destroy",
+					name:   "__llgo_coro_destroy",
+					flags:  llssa.FuncInfoFlagWrapper,
+				},
+			)
 			// Every corov2 goroutine runs directly beneath (*Scheduler).execG,
 			// which plays the role of runtime.goexit in Go tracebacks.
 			const coroV2ExecGSymbol = "github.com/xgo-dev/llgo/runtime/internal/corov2.(*Scheduler).execG"
@@ -128,7 +144,11 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		// Keep matching metadata in this module so the generic site emitter can
 		// attach the symbol IDs without adding a special PCLN path.
 		for _, rec := range tailRecords {
-			mainPkg.EmitFuncInfo(rec.symbol, rec.name, "", 0, 0)
+			if rec.flags != 0 {
+				mainPkg.EmitFuncInfoFlags(rec.symbol, rec.name, "", 0, 0, rec.flags)
+			} else {
+				mainPkg.EmitFuncInfo(rec.symbol, rec.name, "", 0, 0)
+			}
 		}
 	}
 	emitFuncInfoTable(ctx, mainPkg, funcInfo, cfg.pcLineInfo)

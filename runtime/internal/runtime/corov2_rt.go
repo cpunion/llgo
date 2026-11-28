@@ -684,6 +684,15 @@ func coroV2PanicStrHook(gp unsafe.Pointer, msg string) {
 	(*corov2.G)(gp).BeginPanic(errorString(msg))
 }
 
+//go:linkname coroV2RecoverHook __llgo_coro_recover
+func coroV2RecoverHook(gp unsafe.Pointer, token uintptr) any {
+	val, ok := (*corov2.G)(gp).TryRecover(token)
+	if ok && PanicRecovered != nil {
+		PanicRecovered()
+	}
+	return val
+}
+
 //go:linkname coroV2SleepStartHook __llgo_coro_sleep_start
 func coroV2SleepStartHook(gp unsafe.Pointer, durNs int64, timerPtr unsafe.Pointer) bool {
 	return coroSched.StartSleep((*corov2.G)(gp), durNs, (*corov2.Timer)(timerPtr))

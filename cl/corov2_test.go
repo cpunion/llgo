@@ -801,3 +801,351 @@ func main() {
 		}
 	}
 }
+
+func TestCoroV2DeferAndGoAtomicIntrinsics(t *testing.T) {
+	const src = `package main
+
+func llgoAtomicStore(addr *uint32, val uint32)
+func llgoAtomicCmpXchg(addr *uint32, old, new uint32) bool
+func llgoAtomicXchg(addr *uint32, val uint32) uint32
+func llgoAtomicAddU32(addr *uint32, delta uint32) uint32
+func llgoAtomicAddI64(addr *int64, delta int64) int64
+
+func yieldOnce(yield func(int) bool) {
+	yield(1)
+}
+
+func deferAtomics(p32 *uint32, p64 *int64) {
+	defer llgoAtomicStore(p32, 1)
+	defer llgoAtomicCmpXchg(p32, 1, 2)
+	defer llgoAtomicXchg(p32, 3)
+	defer llgoAtomicAddU32(p32, 4)
+	for i := 0; i < 2; i++ {
+		defer llgoAtomicAddI64(p64, 5)
+	}
+	for range yieldOnce {
+		defer llgoAtomicStore(p32, 9)
+	}
+	go llgoAtomicAddI64(p64, 7)
+}
+
+func main() {
+	var a uint32
+	var b int64
+	deferAtomics(&a, &b)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	prog.SetLinkname("main.llgoAtomicStore", "llgo.atomicStore")
+	prog.SetLinkname("main.llgoAtomicCmpXchg", "llgo.atomicCmpXchgOK")
+	prog.SetLinkname("main.llgoAtomicXchg", "llgo.atomicXchg")
+	prog.SetLinkname("main.llgoAtomicAddU32", "llgo.atomicAddReturnNew")
+	prog.SetLinkname("main.llgoAtomicAddI64", "llgo.atomicAddReturnNew")
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v\nIR:\n%s", err, lpkg.String())
+	}
+	ir := lpkg.String()
+	for _, want := range []string{"store atomic", "cmpxchg", "atomicrmw xchg", "atomicrmw add"} {
+		if !strings.Contains(ir, want) {
+			t.Fatalf("expected %q in lowered IR:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoroV2TailCallReceiverNilCheck(t *testing.T) {
+	const src = `package main
+
+type leaf struct{ value int }
+
+//go:noinline
+func (*leaf) Invoke(ch chan struct{}) {
+	if ch != nil {
+		ch <- struct{}{}
+	}
+}
+
+type outer struct {
+	pad int
+	leaf
+}
+
+func callExplicitStar(p *leaf, ch chan struct{}) {
+	(*p).Invoke(ch)
+}
+
+func callPromoted(u *outer, ch chan struct{}) {
+	u.Invoke(ch)
+}
+
+func main() {
+	var p *leaf
+	var u *outer
+	callExplicitStar(p, nil)
+	callPromoted(u, nil)
+	f := (*outer).Invoke
+	f(u, nil)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+	}
+	conf := types.Config{Importer: importer.Default()}
+	pkgTypes, err := conf.Check("main", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssaProg := ssa.NewProgram(fset, ssa.SanityCheckFunctions)
+	ssaPkg := ssaProg.CreatePackage(pkgTypes, []*ast.File{file}, info, true)
+	ssaPkg.Build()
+
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{
+			CoroV2:            true,
+			ReceiverNilChecks: cl.CollectReceiverNilChecks([]*ast.File{file}, info),
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v\nIR:\n%s", err, lpkg.String())
+	}
+	ir := lpkg.String()
+	for _, fnSym := range []string{`"main.callExplicitStar$async"`, `"main.callPromoted$async"`, `"main.(*outer).Invoke$async"`} {
+		idx := strings.Index(ir, "define ptr @"+fnSym+"(")
+		if idx < 0 {
+			t.Fatalf("missing function %s in IR", fnSym)
+		}
+		end := strings.Index(ir[idx:], "\n}")
+		body := ir[idx : idx+end]
+		if !strings.Contains(body, "AssertNilDeref") {
+			t.Fatalf("expected AssertNilDeref in tail-only function %s:\n%s", fnSym, body)
+		}
+	}
+}
+
+func TestCoroV2PresplitEmitsResumeFuncInfo(t *testing.T) {
+	const src = `package main
+
+type State struct {
+	ready bool
+	val   int
+	hits  int
+}
+
+func susp(ch chan int) int {
+	return <-ch
+}
+
+func tailOnly(ch chan int) int {
+	return susp(ch)
+}
+
+func fastGuardMultiSlow(s *State, ch chan int) int {
+	if s == nil {
+		panic("nil")
+	}
+	if !s.ready {
+		return <-ch
+	}
+	if s.val < 0 {
+		return <-ch + 1
+	}
+	s.hits++
+	return s.val + s.hits
+}
+
+func main() {
+	ch := make(chan int, 2)
+	go susp(ch)
+	_ = tailOnly(ch)
+	_ = fastGuardMultiSlow(&State{ready: true, val: 1}, ch)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	prog.EnableFuncInfoMetadata(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Check BEFORE LowerCoroV2Module (matching warm-cache snapshot timing).
+	preSplitIR := lpkg.String()
+	for _, want := range []string{
+		`!"main.susp$async"`,
+		`!"main.susp$async.resume"`,
+		`!"main.fastGuardMultiSlow$async"`,
+		`!"main.fastGuardMultiSlow$async.slow"`,
+		`!"main.fastGuardMultiSlow$async.slow.resume"`,
+		`!"main.tailOnly$async"`,
+		`!"main._llgo_coro_go$1$async"`,
+	} {
+		if !strings.Contains(preSplitIR, want) {
+			t.Fatalf("pre-split funcinfo missing %s", want)
+		}
+	}
+	for _, unwanted := range []string{
+		`!"main.tailOnly$async.resume"`,
+		`!"main.fastGuardMultiSlow$async.resume"`,
+	} {
+		if strings.Contains(preSplitIR, unwanted) {
+			t.Fatalf("pre-split funcinfo should not contain %s for non-presplit wrapper", unwanted)
+		}
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+}
+
+func TestCoroV2DirectNilDerefAnchorsColdBlock(t *testing.T) {
+	const src = `package main
+
+import "runtime"
+
+var sink int64
+
+func checkstack() {
+	_ = recover()
+	var buf [1024]byte
+	_ = runtime.Stack(buf[:], false)
+}
+
+func f(p *int32) {
+	defer checkstack()
+	v := *p
+	sink = int64(v)
+}
+
+func main() {
+	f(nil)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "issue27201.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", "arm64"))
+	prog.EnableCoroV2(true)
+	prog.EnableFuncInfoMetadata(true)
+	prog.EnableFuncInfoSites(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ir := lpkg.String()
+	// Verify the cold block calling AssertNilDeref(true) inside main.f$async
+	// has a PC-line anchor emitted immediately before AssertNilDeref at line 15 (`v := *p`),
+	// immune to LLVM placing the cold block after the defer block (line 17).
+	idx := strings.Index(ir, `define ptr @"main.f$async"(`)
+	if idx < 0 {
+		t.Fatalf("missing main.f$async in IR")
+	}
+	end := strings.Index(ir[idx:], "\n}")
+	body := ir[idx : idx+end]
+	assertIdx := strings.Index(body, `AssertNilDeref"(i1 true)`)
+	if assertIdx < 0 {
+		t.Fatalf("missing AssertNilDeref(i1 true) in main.f$async:\n%s", body)
+	}
+	blkStart := strings.LastIndex(body[:assertIdx], "\n_llgo_")
+	if blkStart < 0 {
+		t.Fatalf("could not locate cold nil-check block in main.f$async:\n%s", body)
+	}
+	coldBlk := body[blkStart:assertIdx]
+	if !strings.Contains(coldBlk, "__llgo_pcsite_") {
+		t.Fatalf("cold AssertNilDeref block in main.f$async is missing inline PC-line anchor:\n%s", coldBlk)
+	}
+	if !strings.Contains(ir, `!"issue27201.go", i32 15,`) {
+		t.Fatalf("expected pcline metadata for line 15 (v := *p) in IR")
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+}

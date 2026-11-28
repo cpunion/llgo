@@ -109,11 +109,18 @@ func fpCallersWalk(skip int, pc []uintptr) int {
 			break
 		}
 		if !isWrapperPC(ret - 1) {
+			boundary := stackFrameBoundary(ret - 1)
+			if boundary == 2 {
+				break
+			}
 			if skip > 0 {
 				skip--
 			} else {
 				pc[n] = ret
 				n++
+			}
+			if boundary == 1 {
+				break
 			}
 		}
 		if prev <= fp || prev-fp > maxFPStride || prev&(unsafe.Sizeof(uintptr(0))-1) != 0 {
@@ -288,6 +295,10 @@ func faultTraceback(skip int) bool {
 		if name == "" {
 			name = unknownFunctionName(pc)
 		}
+		boundary := stackBoundaryForName(name)
+		if boundary == 2 {
+			break
+		}
 		print(name, "(...)\n\t")
 		if sym.file == "" {
 			// No line info (C frame): print the raw pc — resolvable
@@ -303,6 +314,9 @@ func faultTraceback(skip int) bool {
 		printed++
 		if inText {
 			printedInText++
+		}
+		if boundary == 1 {
+			break
 		}
 	}
 	return printed > 0

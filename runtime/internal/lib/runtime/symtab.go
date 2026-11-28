@@ -297,6 +297,7 @@ func publicFunctionName(name string) string {
 	return name
 }
 
+//llgo:nosuspend
 func cStringCompare(cstr *c.Char, s string) int {
 	if cstr == nil {
 		if s == "" {
@@ -325,6 +326,7 @@ func cStringCompare(cstr *c.Char, s string) int {
 	}
 }
 
+//llgo:nosuspend
 func cStringLen(cstr *c.Char) int {
 	if cstr == nil {
 		return 0
@@ -1557,6 +1559,87 @@ func isWrapperPC(pc uintptr) bool {
 		return false
 	}
 	return funcInfoAt(uintptr(funcIndex)-1).line&runtimeFuncInfoLineWrapper != 0
+}
+
+//llgo:nosuspend
+func cStringHasPrefix(cstr *c.Char, prefix string) bool {
+	if cstr == nil {
+		return prefix == ""
+	}
+	ptr := unsafe.Pointer(cstr)
+	for i := 0; i < len(prefix); i++ {
+		if *(*byte)(unsafe.Add(ptr, i)) != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// stackFrameBoundary classifies a PC's funcinfo record for stack-walk
+// termination without allocating:
+//
+//	0 = ordinary Go/runtime frame (continue walking)
+//	1 = logical goroutine bottom (runtime.goexit — keep this frame, then stop)
+//	2 = coroutine scheduler / worker thread plumbing (stop before this frame)
+//
+//llgo:nosuspend
+func stackFrameBoundary(pc uintptr) uint8 {
+	if pc == 0 || !runtimeFuncPCFramesBuilt() {
+		return 0
+	}
+	var funcIndex uint32
+	if runtimeFuncPCFramesPrebuilt {
+		idx := prebuiltFrameIndex(pc)
+		if idx < 0 {
+			return 0
+		}
+		funcIndex = prebuiltFrame(idx).funcIndex
+	} else {
+		idx := runtimeFuncPCFrameIndex(pc)
+		if idx < 0 {
+			return 0
+		}
+		funcIndex = runtimeFuncPCFrames[idx].funcIndex
+	}
+	if funcIndex == 0 || uintptr(funcIndex) > runtimeFuncInfoCount {
+		return 0
+	}
+	fn := funcInfoAt(uintptr(funcIndex) - 1)
+	pkg := funcInfoCString(fn.namePkg)
+	name := funcInfoCString(fn.nameName)
+	if cStringCompare(pkg, "") == 0 && cStringCompare(name, "") == 0 {
+		pkg = funcInfoCString(fn.symbolPkg)
+		name = funcInfoCString(fn.symbolName)
+	}
+	if cStringCompare(pkg, "runtime") == 0 && cStringCompare(name, "goexit") == 0 {
+		return 1
+	}
+	if cStringCompare(pkg, "github.com/xgo-dev/llgo/runtime/internal/corov2") == 0 ||
+		cStringHasPrefix(pkg, "github.com/xgo-dev/llgo/runtime/internal/corov2.") {
+		return 2
+	}
+	if cStringCompare(pkg, "github.com/xgo-dev/llgo/runtime/internal/runtime") == 0 &&
+		(cStringCompare(name, "coroV2WorkerThreadStart") == 0 || cStringHasPrefix(name, "RunCoroV2Main")) {
+		return 2
+	}
+	if cStringHasPrefix(pkg, "github.com/xgo-dev/llgo/runtime/internal/runtime.RunCoroV2Main") {
+		return 2
+	}
+	return 0
+}
+
+//llgo:nosuspend
+func stackBoundaryForName(name string) uint8 {
+	if name == "runtime.goexit" {
+		return 1
+	}
+	if hasPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/corov2.") ||
+		name == "github.com/xgo-dev/llgo/runtime/internal/runtime.coroV2WorkerThreadStart" ||
+		hasPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/runtime.RunCoroV2Main") ||
+		name == "__llgo_coro_resume" || name == "_llgo_coro_resume" {
+		return 2
+	}
+	return 0
 }
 
 func refinePCSymbolLine(sym pcSymbol, pc uintptr) pcSymbol {

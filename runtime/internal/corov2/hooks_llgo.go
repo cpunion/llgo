@@ -52,12 +52,6 @@ func coroV2DisarmRecoverHook(gp unsafe.Pointer, saved uintptr) {
 	(*G)(gp).DisarmRecover(saved)
 }
 
-//go:linkname coroV2RecoverHook __llgo_coro_recover
-func coroV2RecoverHook(gp unsafe.Pointer, token uintptr) any {
-	val, _ := (*G)(gp).TryRecover(token)
-	return val
-}
-
 //go:linkname coroV2PushTraceHook __llgo_coro_push_trace
 func coroV2PushTraceHook(gp, desc unsafe.Pointer, line uint32) {
 	g := (*G)(gp)

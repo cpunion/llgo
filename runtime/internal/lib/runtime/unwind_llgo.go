@@ -71,8 +71,8 @@ func trimPlumbingPCs(pcs []uintptr) []uintptr {
 	for head < len(pcs) {
 		sym := frameSymbol(pcs[head] - 1)
 		if sym.function != "" && (hasPrefix(sym.function, "github.com/xgo-dev/llgo/runtime/internal/") ||
-			sym.function == "runtime.capturePanicPCs" || sym.function == "runtime.onFault" ||
-			sym.function == "runtime.fpWalkFrom") {
+			sym.function == "runtime.capturePanicPCs" || sym.function == "runtime.coroV2CapturePanicPCs" ||
+			sym.function == "runtime.onFault" || sym.function == "runtime.fpWalkFrom") {
 			head++
 			continue
 		}
@@ -94,17 +94,47 @@ func trimPlumbingPCs(pcs []uintptr) []uintptr {
 		// display as raw pcs, like gc does for unknown frames).
 		return pcs
 	}
+	end := len(pcs)
+	hasWrapper := false
 	for i := 0; i < len(pcs); i++ {
 		if prebuiltTextContains(pcs[i]) {
-			continue
+			if isWrapperPC(pcs[i] - 1) {
+				hasWrapper = true
+				continue
+			}
+			switch stackFrameBoundary(pcs[i] - 1) {
+			case 1:
+				end = i + 1
+			case 2:
+				end = i
+			default:
+				continue
+			}
+			break
 		}
 		// Outside the Go text range: C frames in this binary (and its
 		// libraries) still resolve to a symbol via dladdr — keep those;
 		// cut at the first pc nothing can name (wild slots past the last
-		// FP-disciplined frame).
-		if frameSymbol(pcs[i]-1).function == "" {
-			return pcs[:i]
+		// FP-disciplined frame) or at goroutine/worker thread boundaries.
+		sym := frameSymbol(pcs[i] - 1)
+		if sym.function == "" || stackBoundaryForName(sym.function) == 2 {
+			end = i
+			break
 		}
+		if sym.function == "runtime.goexit" {
+			end = i + 1
+			break
+		}
+	}
+	pcs = pcs[:end]
+	if hasWrapper {
+		out := make([]uintptr, 0, len(pcs))
+		for _, pc := range pcs {
+			if !prebuiltTextContains(pc) || !isWrapperPC(pc-1) {
+				out = append(out, pc)
+			}
+		}
+		return out
 	}
 	return pcs
 }
