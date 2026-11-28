@@ -114,7 +114,7 @@ func (c *Chan) Len() int {
 	if c == nil {
 		return 0
 	}
-	c.mu.lock()
+	c.mu.lockChan()
 	n := c.qcount
 	c.mu.unlock()
 	return n
@@ -241,7 +241,7 @@ func (c *Chan) TrySend(v unsafe.Pointer, caller *G) (ok, closed bool) {
 	if c == nil {
 		return false, false
 	}
-	c.mu.lock()
+	c.mu.lockChan()
 	ok, closed = c.trySendLocked(v, caller)
 	c.mu.unlock()
 	return ok, closed
@@ -275,7 +275,7 @@ func (c *Chan) SendStart(g *G, v unsafe.Pointer, w *Waiter) (done, closed bool) 
 			return true, false
 		}
 	}
-	c.mu.lock()
+	c.mu.lockChan()
 	if !c.closed && c.recvq.first == nil && c.qcount < c.dataqsiz {
 		es := c.elemsize
 		if es == 8 {
@@ -308,7 +308,7 @@ func (c *Chan) TryRecv(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 	if c == nil {
 		return false, false
 	}
-	c.mu.lock()
+	c.mu.lockChan()
 	recvOK, ok = c.tryRecvLocked(dst, caller)
 	c.mu.unlock()
 	return recvOK, ok
@@ -344,7 +344,7 @@ func (c *Chan) RecvStart(g *G, dst unsafe.Pointer, w *Waiter) (recvOK, done bool
 			return true, true
 		}
 	}
-	c.mu.lock()
+	c.mu.lockChan()
 	if c.qcount > 0 && c.sendq.first == nil {
 		es := c.elemsize
 		if es == 8 {
@@ -382,7 +382,7 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 	if c == nil {
 		return false, "close of nil channel"
 	}
-	c.mu.lock()
+	c.mu.lockChan()
 	if c.closed {
 		c.mu.unlock()
 		return false, "close of closed channel"
@@ -546,11 +546,11 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 
 	if uniqueSlice == nil {
 		for i := 0; i < uniqueN; i++ {
-			uniqueBuf[i].mu.lock()
+			uniqueBuf[i].mu.lockChan()
 		}
 	} else {
 		for i := 0; i < len(uniqueSlice); i++ {
-			uniqueSlice[i].mu.lock()
+			uniqueSlice[i].mu.lockChan()
 		}
 	}
 
@@ -632,7 +632,7 @@ func SelectCleanup(waiters []Waiter) {
 			// Winning waiter was already dequeued under channel lock before Ready().
 			continue
 		}
-		w.Ch.mu.lock()
+		w.Ch.mu.lockChan()
 		if w.Send {
 			w.Ch.sendq.remove(w)
 		} else {

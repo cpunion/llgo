@@ -732,3 +732,26 @@ func TestRunMainPreemptsTightLoopDaemonAcrossManyPs(t *testing.T) {
 		}
 	}
 }
+
+func TestChanLockBoundedBackoffUnderContention(t *testing.T) {
+	var mu spinLock
+	var counter int64
+	const workers = 8
+	const iters = 5000
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				mu.lockChan()
+				counter++
+				mu.unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if counter != workers*iters {
+		t.Fatalf("counter = %d, want %d", counter, workers*iters)
+	}
+}
