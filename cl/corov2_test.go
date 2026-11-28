@@ -554,3 +554,250 @@ func main() {
 		}
 	}
 }
+
+type mapImporter struct {
+	pkgs map[string]*types.Package
+	base types.Importer
+}
+
+func (m mapImporter) Import(path string) (*types.Package, error) {
+	if pkg, ok := m.pkgs[path]; ok {
+		return pkg, nil
+	}
+	return m.base.Import(path)
+}
+
+func TestCoroV2DarwinNoPtrBSSCrossPackage(t *testing.T) {
+	const helperSrc = `package helper
+
+import (
+	"sync/atomic"
+	"unsafe"
+)
+
+type Scratch [1024]byte
+
+// Positive: scoped scalar unsafe.Pointer -> *uint32 atomic access.
+func TouchU32(buf *Scratch, idx uint32) uint32 {
+	idx = idx / 4 * 4
+	u32 := (*uint32)(unsafe.Pointer(&buf[idx]))
+	last := atomic.LoadUint32(u32)
+	return atomic.SwapUint32(u32, last+13)
+}
+
+type source struct {
+	memory *Scratch
+	state  uint32
+}
+
+func newSource(mem *Scratch) *source {
+	return &source{memory: mem, state: 1}
+}
+
+func (s *source) sample() byte {
+	mem := s.memory
+	if mem == nil {
+		return 0
+	}
+	s.state = TouchU32(mem, s.state&1020)
+	return byte(s.state)
+}
+
+// Positive: mirrors crypto/internal/entropy/v1.0.0.Seed -> Samples -> newSource -> Sample -> touchMemory.
+func SeedLike(mem *Scratch) byte {
+	s := newSource(mem)
+	return s.sample()
+}
+
+// Negative counterexample 1: writes a *int GC pointer through unsafe.Pointer.
+func SneakyWritePtr(buf *Scratch, v *int) {
+	*(**int)(unsafe.Pointer(&buf[0])) = v
+}
+
+// Negative counterexample 2: writes unsafe.Pointer through unsafe.Pointer.
+func SneakyWriteUnsafePtr(buf *Scratch, v unsafe.Pointer) {
+	*(*unsafe.Pointer)(unsafe.Pointer(&buf[0])) = v
+}
+
+// Negative counterexample 3: writes uintptr through unsafe.Pointer.
+func SneakyWriteUintptr(buf *Scratch, v uintptr) {
+	*(*uintptr)(unsafe.Pointer(&buf[0])) = v
+}
+
+var leakedUnsafe unsafe.Pointer
+var leakedSource *source
+
+// Negative counterexample 4: escapes unsafe.Pointer into a package global.
+func SneakyEscapeUnsafe(buf *Scratch) {
+	leakedUnsafe = unsafe.Pointer(&buf[0])
+}
+
+// Negative counterexample 5: escapes wrapper struct holding buf into a global.
+func SneakyLeakWrapper(buf *Scratch) {
+	leakedSource = newSource(buf)
+}
+
+// Negative counterexample 6: bodyless/opaque external function (no SSA blocks).
+func OpaqueWrite(buf *Scratch)
+
+// Negative counterexample 7: looks safe in SSA, but redirected by //go:linkname.
+func LinknameRedirect(buf *Scratch) {
+	buf[0] = 1
+}
+`
+	const mainSrc = `package main
+
+import (
+	"example.com/helper"
+	"unsafe"
+)
+
+var okCrossScalarAtomic helper.Scratch
+var okCrossEntropyStyle helper.Scratch
+
+var badCrossWritePtr helper.Scratch
+var badCrossWriteUnsafePtr helper.Scratch
+var badCrossWriteUintptr helper.Scratch
+var badCrossEscapeUnsafe helper.Scratch
+var badCrossLeakWrapper helper.Scratch
+var badCrossOpaqueBody helper.Scratch
+var badCrossLinknameCallee helper.Scratch
+
+func main() {
+	var x int = 7
+	_ = helper.TouchU32(&okCrossScalarAtomic, 0)
+	_ = helper.SeedLike(&okCrossEntropyStyle)
+	helper.SneakyWritePtr(&badCrossWritePtr, &x)
+	helper.SneakyWriteUnsafePtr(&badCrossWriteUnsafePtr, unsafe.Pointer(&x))
+	helper.SneakyWriteUintptr(&badCrossWriteUintptr, uintptr(unsafe.Pointer(&x)))
+	helper.SneakyEscapeUnsafe(&badCrossEscapeUnsafe)
+	helper.SneakyLeakWrapper(&badCrossLeakWrapper)
+	helper.OpaqueWrite(&badCrossOpaqueBody)
+	helper.LinknameRedirect(&badCrossLinknameCallee)
+}
+`
+	fset := token.NewFileSet()
+	helperFile, err := parser.ParseFile(fset, "helper.go", helperSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainFile, err := parser.ParseFile(fset, "main.go", mainSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseImp := importer.Default()
+	helperInfo := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+	}
+	helperTypes, err := (&types.Config{Importer: baseImp}).Check("example.com/helper", fset, []*ast.File{helperFile}, helperInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainInfo := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+	}
+	mainTypes, err := (&types.Config{
+		Importer: mapImporter{
+			pkgs: map[string]*types.Package{"example.com/helper": helperTypes},
+			base: baseImp,
+		},
+	}).Check("main", fset, []*ast.File{mainFile}, mainInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ssaProg := ssa.NewProgram(fset, ssa.SanityCheckFunctions)
+	var addDeps func(p *types.Package)
+	addDeps = func(p *types.Package) {
+		for _, imp := range p.Imports() {
+			if ssaProg.Package(imp) != nil || imp == helperTypes {
+				continue
+			}
+			ssaProg.CreatePackage(imp, nil, nil, true)
+			addDeps(imp)
+		}
+	}
+	addDeps(helperTypes)
+	helperSSA := ssaProg.CreatePackage(helperTypes, []*ast.File{helperFile}, helperInfo, true)
+	addDeps(mainTypes)
+	mainSSA := ssaProg.CreatePackage(mainTypes, []*ast.File{mainFile}, mainInfo, true)
+	helperSSA.Build()
+	mainSSA.Build()
+
+	prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", "arm64"))
+	prog.EnableCoroV2(true)
+	prog.SetLinkname("example.com/helper.LinknameRedirect", "other.evilImpl")
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, mainSSA, []*ast.File{mainFile}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ir := lpkg.String()
+
+	lineOfGlobal := func(name string) string {
+		pQuoted := `@"` + name + `" = `
+		pPlain := `@` + name + ` = `
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.HasPrefix(line, pQuoted) || strings.HasPrefix(line, pPlain) {
+				return line
+			}
+		}
+		return ""
+	}
+	wantSection := `section "` + llssa.CoroV2DarwinNoPtrBSSSection + `"`
+
+	// Positive cross-package cases: verified safe scalar atomic & entropy-style wrapper.
+	for _, name := range []string{"main.okCrossScalarAtomic", "main.okCrossEntropyStyle"} {
+		line := lineOfGlobal(name)
+		if line == "" {
+			t.Fatalf("missing global %s in IR", name)
+		}
+		if !strings.Contains(line, wantSection) {
+			t.Errorf("expected %s in noptrbss (%s), got: %s", name, wantSection, line)
+		}
+		if !strings.Contains(line, "align 16") {
+			t.Errorf("expected %s to have align 16, got: %s", name, line)
+		}
+	}
+
+	// Negative cross-package counterexamples: MUST stay in scanned BSS.
+	for _, name := range []string{
+		"main.badCrossWritePtr",
+		"main.badCrossWriteUnsafePtr",
+		"main.badCrossWriteUintptr",
+		"main.badCrossEscapeUnsafe",
+		"main.badCrossLeakWrapper",
+		"main.badCrossOpaqueBody",
+		"main.badCrossLinknameCallee",
+	} {
+		line := lineOfGlobal(name)
+		if line == "" {
+			t.Fatalf("missing global %s in IR", name)
+		}
+		if strings.Contains(line, wantSection) {
+			t.Errorf("expected cross-package counterexample %s NOT to be in noptrbss, got: %s", name, line)
+		}
+	}
+}
