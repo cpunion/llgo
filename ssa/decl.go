@@ -251,6 +251,31 @@ func (g Global) InitNil() {
 	g.impl.SetInitializer(llvm.ConstNull(g.impl.GlobalValueType()))
 }
 
+// IsZeroSizedAlias reports whether g aliases the shared module zero-sized sentinel.
+func (g Global) IsZeroSizedAlias() bool {
+	return g.isZeroSizedAlias
+}
+
+// SetSection assigns an explicit object-file section to g. Zero-sized aliases
+// share the module sentinel and are left untouched.
+func (g Global) SetSection(section string) {
+	if g.isZeroSizedAlias {
+		return
+	}
+	g.impl.SetSection(section)
+}
+
+// SetMinAlignment raises g's alignment to at least align bytes without lowering
+// any stricter existing ABI alignment. Zero-sized aliases are left untouched.
+func (g Global) SetMinAlignment(align int) {
+	if g.isZeroSizedAlias || align <= 0 {
+		return
+	}
+	if g.impl.Alignment() < align {
+		g.impl.SetAlignment(align)
+	}
+}
+
 func (g Global) ReplaceAllUsesWith(v Expr) {
 	g.impl.ReplaceAllUsesWith(v.impl)
 }

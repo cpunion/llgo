@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/cl"
@@ -356,4 +357,200 @@ func containsSubstr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestCoroV2DarwinNoPtrBSS(t *testing.T) {
+	const src = `package main
+
+import "unsafe"
+
+type scalarStruct struct {
+	a uint64
+	b [16]byte
+	c bool
+}
+
+// Positive: unexported, zero-initialized, strictly pointer-free, safe uses only.
+var okBytes [4096]byte
+var okStruct scalarStruct
+var okPassed [128]byte
+
+// Negative: contains pointers or uintptr.
+var badPtr *int
+var badSlice []byte
+var badString string
+var badUintptr uintptr
+var badStructPtr struct {
+	x int
+	p *byte
+}
+
+// Negative: exported (external packages could take unsafe.Pointer).
+var BadExported [256]byte
+
+// Negative: non-zero static initializer.
+var badNonZero = [4]byte{1, 2, 3, 4}
+
+// Negative: zero-sized global aliases the shared sentinel.
+var badZeroSized [0]byte
+
+// Negative: address converted to unsafe.Pointer directly or via helper.
+var badUnsafeDirect [64]byte
+var badUnsafeHelper [64]byte
+
+// Negative: address escapes via interface, return, or store.
+var badIface [64]byte
+var badReturned [64]byte
+var badStored [64]byte
+
+// Negative: linkname target registered on Program.
+var badLinknameTarget [64]byte
+
+// Negative: referenced inside a generic function.
+var badGenericRef [64]byte
+
+var sinkAny any
+var sinkPtr *[64]byte
+
+func safeHelper(p *[128]byte) byte {
+	p[0] = 1
+	return p[0]
+}
+
+func unsafeHelper(p *[64]byte) unsafe.Pointer {
+	return unsafe.Pointer(p)
+}
+
+func retAddr() *[64]byte {
+	return &badReturned
+}
+
+func genericTouch[T ~byte](x T) byte {
+	badGenericRef[0] = byte(x)
+	return badGenericRef[0]
+}
+
+func main() {
+	okBytes[0] = 1
+	okStruct.a = 2
+	_ = safeHelper(&okPassed)
+	_ = badPtr
+	_ = badSlice
+	_ = badString
+	_ = badUintptr
+	_ = badStructPtr
+	BadExported[0] = 1
+	_ = badNonZero[0]
+	_ = &badZeroSized
+	_ = unsafe.Pointer(&badUnsafeDirect)
+	_ = unsafeHelper(&badUnsafeHelper)
+	sinkAny = &badIface
+	_ = retAddr()
+	sinkPtr = &badStored
+	badLinknameTarget[0] = 1
+	_ = genericTouch[byte](3)
+}
+`
+	compileForTarget := func(target *llssa.Target, coroV2 bool) string {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf := types.Config{Importer: importer.Default()}
+		ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		prog := llssa.NewProgram(target)
+		defer prog.Dispose()
+		prog.TypeSizes(types.SizesFor("gc", "arm64"))
+		prog.EnableCoroV2(coroV2)
+		prog.SetLinkname("other.alias", "main.badLinknameTarget")
+		rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog.SetRuntime(rtPkg)
+
+		lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+			prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+			cl.Options{CoroV2: coroV2},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lpkg.String()
+	}
+
+	lineOfGlobal := func(ir, name string) string {
+		pQuoted := `@"` + name + `" = `
+		pPlain := `@` + name + ` = `
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.HasPrefix(line, pQuoted) || strings.HasPrefix(line, pPlain) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	wantSection := `section "` + llssa.CoroV2DarwinNoPtrBSSSection + `"`
+
+	// 1. Darwin arm64 native CoroV2: strictly eligible globals land in __llgo_noptrbss.
+	irDarwin := compileForTarget(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"}, true)
+	for _, name := range []string{"main.okBytes", "main.okStruct", "main.okPassed"} {
+		line := lineOfGlobal(irDarwin, name)
+		if line == "" {
+			t.Fatalf("missing global %s in Darwin arm64 IR", name)
+		}
+		if !strings.Contains(line, wantSection) {
+			t.Errorf("expected %s to have %s, got: %s", name, wantSection, line)
+		}
+		if !strings.Contains(line, "zeroinitializer") {
+			t.Errorf("expected %s to be zero-initialized, got: %s", name, line)
+		}
+		if !strings.Contains(line, "align 16") {
+			t.Errorf("expected %s (>=16B) to have align 16, got: %s", name, line)
+		}
+	}
+	for _, name := range []string{
+		"main.badPtr",
+		"main.badSlice",
+		"main.badString",
+		"main.badUintptr",
+		"main.badStructPtr",
+		"main.BadExported",
+		"main.badNonZero",
+		"main.badZeroSized",
+		"main.badUnsafeDirect",
+		"main.badUnsafeHelper",
+		"main.badIface",
+		"main.badReturned",
+		"main.badStored",
+		"main.badLinknameTarget",
+		"main.badGenericRef",
+	} {
+		line := lineOfGlobal(irDarwin, name)
+		if strings.Contains(line, wantSection) {
+			t.Errorf("expected %s NOT to be in noptrbss, got: %s", name, line)
+		}
+	}
+
+	// 2. Non-Darwin or non-arm64 or non-CoroV2 MUST NOT emit the Darwin section.
+	for _, tc := range []struct {
+		name   string
+		target *llssa.Target
+		coroV2 bool
+	}{
+		{"linux-arm64", &llssa.Target{GOOS: "linux", GOARCH: "arm64"}, true},
+		{"darwin-amd64", &llssa.Target{GOOS: "darwin", GOARCH: "amd64"}, true},
+		{"darwin-arm64-nocoro", &llssa.Target{GOOS: "darwin", GOARCH: "arm64"}, false},
+	} {
+		ir := compileForTarget(tc.target, tc.coroV2)
+		if strings.Contains(ir, wantSection) {
+			t.Errorf("%s: unexpected %s in IR", tc.name, wantSection)
+		}
+	}
 }

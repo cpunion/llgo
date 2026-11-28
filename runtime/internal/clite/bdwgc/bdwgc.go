@@ -98,6 +98,12 @@ func AddRoots(start, end c.Pointer)
 //go:linkname RemoveRoots C.GC_remove_roots
 func RemoveRoots(start, end c.Pointer)
 
+// ExcludeStaticRoots informs BDWGC that [low, high) contains no pointers to
+// GC-managed memory and must not be scanned as a static root.
+//
+//go:linkname ExcludeStaticRoots C.GC_exclude_static_roots
+func ExcludeStaticRoots(low, high c.Pointer)
+
 // -----------------------------------------------------------------------------
 
 //llgo:type C

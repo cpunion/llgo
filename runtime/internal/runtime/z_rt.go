@@ -179,7 +179,7 @@ var RecoverMark func()
 const (
 	// LLGoFiles: the frame-pointer helper must live in the runtime core —
 	// programs that never import "runtime" still link Recover.
-	LLGoFiles = "_wrap/fp.c" + platformSetjmpLLGoFiles + platformFaultLLGoFiles + platformLLGoFiles + platformCoroV2LLGoFiles
+	LLGoFiles = "_wrap/fp.c" + platformSetjmpLLGoFiles + platformFaultLLGoFiles + platformLLGoFiles + platformCoroV2LLGoFiles + platformCoroV2NoPtrBSSLLGoFiles
 )
 
 //go:linkname c_framepointer C.llgo_framepointer

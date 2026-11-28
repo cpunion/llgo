@@ -33,9 +33,24 @@ func (p Program) EnableCoroV2(v bool) {
 	p.enableCoroV2 = v
 }
 
+// CoroV2DarwinNoPtrBSSSection is the Mach-O zerofill section used on Darwin
+// arm64 native CoroV2 builds for compiler-owned, zero-initialized globals
+// proven to hold no GC pointers.
+const CoroV2DarwinNoPtrBSSSection = "__DATA,__llgo_noptrbss,zerofill"
+
 // CoroV2Enabled reports whether Route B minimal stackless coroutines are active.
 func (p Program) CoroV2Enabled() bool {
 	return p.enableCoroV2
+}
+
+// CoroV2DarwinNoPtrBSS reports whether Darwin arm64 native CoroV2 noptrbss
+// section placement is active for this Program.
+func (p Program) CoroV2DarwinNoPtrBSS() bool {
+	return p.enableCoroV2 &&
+		p.target != nil &&
+		p.target.Target == "" &&
+		p.target.effectiveGOOS() == "darwin" &&
+		p.target.effectiveGOARCH() == "arm64"
 }
 
 // LLVMContext returns the underlying LLVM context.

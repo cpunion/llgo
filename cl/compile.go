@@ -226,11 +226,13 @@ type context struct {
 	staticInitInstrs  map[ssa.Instruction]none
 	locality          localityLowering
 
-	coroV2Analyzer   *corov2.Analyzer
-	coroV2           *coroV2FuncState
-	coroV2LiveBlocks []bool
-	coroV2ReadOnly   map[*ssa.Function]bool
-	coroV2GoSeq      int
+	coroV2Analyzer      *corov2.Analyzer
+	coroV2              *coroV2FuncState
+	coroV2LiveBlocks    []bool
+	coroV2ReadOnly      map[*ssa.Function]bool
+	coroV2UnsafeGlobals map[*ssa.Global]bool
+	coroV2GoSeq         int
+	files               []*ast.File
 }
 
 func (p *context) rewriteValue(name string) (string, bool) {
@@ -439,6 +441,10 @@ func (p *context) compileGlobal(pkg llssa.Package, gbl *ssa.Global) {
 		g.Init(init)
 	} else if define {
 		g.InitNil()
+		if minAlign, ok := p.coroV2NoPtrBSSPlacement(gbl, name, vtype, define, g); ok {
+			g.SetSection(llssa.CoroV2DarwinNoPtrBSSSection)
+			g.SetMinAlignment(minAlign)
+		}
 	}
 }
 
@@ -3343,6 +3349,7 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
 		goProg:           pkgProg,
 		goTyps:           pkgTypes,
 		goPkg:            pkg,
+		files:            files,
 		patches:          patches,
 		options:          options,
 		skips:            make(map[string]none),
@@ -3423,6 +3430,7 @@ func processPkg(ctx *context, ret llssa.Package, pkg *ssa.Package) {
 	}
 
 	ctx.collectStaticGlobalInits(pkg)
+	ctx.collectCoroV2UnsafeGlobalAddrs(pkg)
 
 	members := make([]*namedMember, 0, len(pkg.Members))
 	skips := ctx.skips

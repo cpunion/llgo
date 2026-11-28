@@ -512,9 +512,13 @@ func coroV2InitGC(maxProcs int) {
 		if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
 			bdwgc.SetFreeSpaceDivisor(1)
 		}
+		coroV2ExcludeNoPtrBSS()
 		bdwgc.Init()
-	} else if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
-		bdwgc.SetFreeSpaceDivisor(1)
+	} else {
+		coroV2ExcludeNoPtrBSS()
+		if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
+			bdwgc.SetFreeSpaceDivisor(1)
+		}
 	}
 }
 
