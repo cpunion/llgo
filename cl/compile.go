@@ -1921,6 +1921,9 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 			if live != nil && (!live[pred.Index] || !corov2.LiveEdge(pred, v.Block())) {
 				continue
 			}
+			if st != nil && st.tailBlocks[pred] {
+				continue
+			}
 			if st != nil && st.fastWrapBlks != nil && v.Block().Dominates(pred) {
 				continue
 			}

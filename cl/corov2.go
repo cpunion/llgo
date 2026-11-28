@@ -39,8 +39,9 @@ type coroV2FuncState struct {
 	// tailOnly marks Async functions whose only suspending operations are direct
 	// tail calls (no defers, no recover, no loop back-edges, no chan/select).
 	// They obey the exact $async ABI with zero coroutine frame allocation.
-	tailOnly  bool
-	tailCalls map[*ssa.Call]bool
+	tailOnly   bool
+	tailCalls  map[*ssa.Call]bool
+	tailBlocks map[*ssa.BasicBlock]bool
 
 	// Lazy coroutine entry: when fastBlks != nil, fast-prefix blocks execute
 	// before llvm.coro.begin and return via EmitCoroV2TailReturn (zero frame!).
@@ -335,20 +336,22 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 	b.SetBlock(fn.Block(0))
 
 	if allowLazy {
-		if tailCalls, ok := p.coroV2TailOnlyCalls(f); ok {
+		if tailCalls, tailBlocks, tailLive, ok := p.coroV2TailOnlyCalls(f); ok {
 			b.EmitCoroV2TailPersonality(fn)
 			lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.tail.lpad")
 			fn.SetCoroV2Lpad(lpadBlk)
 			if !isCoroV2RecoverTransparent(f) {
 				b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
 			}
+			p.coroV2LiveBlocks = tailLive
 			p.coroV2 = &coroV2FuncState{
-				fn:        fn,
-				goFn:      f,
-				origSig:   sig,
-				lpadBlk:   lpadBlk,
-				tailOnly:  true,
-				tailCalls: tailCalls,
+				fn:         fn,
+				goFn:       f,
+				origSig:    sig,
+				lpadBlk:    lpadBlk,
+				tailOnly:   true,
+				tailCalls:  tailCalls,
+				tailBlocks: tailBlocks,
 			}
 			return
 		}
@@ -435,26 +438,29 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 
 // coroV2TailOnlyCalls reports whether Async function f has no defers, no
 // recover, no loop back-edges, no chan/select/special-runtime suspends, and
-// every suspending call is a direct tail call whose results match f's Return
-// verbatim. Such functions (e.g. sync.Mutex.Lock, internal/sync.Mutex.Lock,
+// every suspending call is a direct tail call (either returning immediately or
+// jumping directly to a pure Phi+Return block) whose results match f's Return
+// verbatim (or are discarded by a void caller). Such functions (e.g.
+// sync.Mutex.Lock, sync.Once.Do, internal/poll.FD.{writeUnlock,readUnlock,decref},
 // net.TCPConn.Read, os.File.read/write/seek) execute with zero coroutine frame
 // while obeying the exact $async ABI.
-func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, bool) {
+func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, map[*ssa.BasicBlock]bool, []bool, bool) {
 	if f == nil || len(f.Blocks) == 0 || f.Recover != nil {
-		return nil, false
+		return nil, nil, nil, false
 	}
 	if f.Name() == "init" || strings.HasPrefix(f.Name(), "init$") {
-		return nil, false
+		return nil, nil, nil, false
 	}
 	if p.pkg != nil && p.pkg.Path() == "main" && f.Name() == "main" {
-		return nil, false
+		return nil, nil, nil, false
 	}
 	if funcHasDefer(f) || p.functionUsesRecover(f) {
-		return nil, false
+		return nil, nil, nil, false
 	}
 	live := corov2.LiveBlocks(f)
 	fRes := p.patchType(f.Signature).(*types.Signature).Results()
 	var tailCalls map[*ssa.Call]bool
+	var tailBlocks map[*ssa.BasicBlock]bool
 
 	isSpecialRuntime := func(cv *ssa.Function) bool {
 		if cv == nil || cv.Pkg == nil || cv.Pkg.Pkg == nil {
@@ -509,22 +515,84 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, bool
 		return false
 	}
 
+	// resolvePureJumpReturn checks whether a *ssa.Jump from curBlk lands on a
+	// pure Return block containing ONLY Phi/DebugRef/Return instructions, and
+	// returns (ret, predIdx, ok) where retBlk.Preds[predIdx] == curBlk uniquely.
+	resolvePureJumpReturn := func(curBlk *ssa.BasicBlock) (*ssa.Return, *ssa.BasicBlock, int, bool) {
+		if len(curBlk.Succs) != 1 {
+			return nil, nil, -1, false
+		}
+		retBlk := curBlk.Succs[0]
+		if retBlk == nil || retBlk == curBlk || !live[retBlk.Index] || retBlk.Dominates(curBlk) {
+			return nil, nil, -1, false
+		}
+		var ret *ssa.Return
+		for _, ins := range retBlk.Instrs {
+			switch t := ins.(type) {
+			case *ssa.Phi, *ssa.DebugRef:
+			case *ssa.Return:
+				if ret != nil {
+					return nil, nil, -1, false
+				}
+				ret = t
+			default:
+				return nil, nil, -1, false
+			}
+		}
+		if ret == nil {
+			return nil, nil, -1, false
+		}
+		predIdx := -1
+		for i, pred := range retBlk.Preds {
+			if pred == curBlk {
+				if predIdx >= 0 {
+					return nil, nil, -1, false
+				}
+				predIdx = i
+			}
+		}
+		if predIdx < 0 {
+			return nil, nil, -1, false
+		}
+		return ret, retBlk, predIdx, true
+	}
+
+	// checkSoleConsumer verifies val's sole non-debug referrer is consumer (either
+	// ret directly, or a Phi in retBlk referencing val strictly on predIdx).
+	checkSoleConsumer := func(val ssa.Value, consumer ssa.Instruction, retBlk *ssa.BasicBlock, predIdx int) bool {
+		refs, ok := nonDebugReferrers(val)
+		if !ok || len(refs) != 1 || refs[0] != consumer {
+			return false
+		}
+		if phi, ok := consumer.(*ssa.Phi); ok {
+			if phi.Block() != retBlk || predIdx < 0 || predIdx >= len(phi.Edges) || phi.Edges[predIdx] != val {
+				return false
+			}
+			for i, edge := range phi.Edges {
+				if i != predIdx && edge == val {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
 	for _, blk := range f.Blocks {
 		if !live[blk.Index] {
 			continue
 		}
 		for _, s := range blk.Succs {
 			if s.Dominates(blk) {
-				return nil, false
+				return nil, nil, nil, false
 			}
 		}
 		for idx, ins := range blk.Instrs {
 			switch iv := ins.(type) {
 			case *ssa.Defer, *ssa.RunDefers, *ssa.Send, *ssa.Select:
-				return nil, false
+				return nil, nil, nil, false
 			case *ssa.UnOp:
 				if iv.Op == token.ARROW {
-					return nil, false
+					return nil, nil, nil, false
 				}
 			case *ssa.Call:
 				var (
@@ -533,7 +601,7 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, bool
 				)
 				if mthd := iv.Call.Method; mthd != nil {
 					if p.reflectTypeMethodCheck(&iv.Call, mthd).Kind != 0 {
-						return nil, false
+						return nil, nil, nil, false
 					}
 					isSuspending = true
 					calleeSig = p.patchType(mthd.Type()).(*types.Signature)
@@ -545,16 +613,16 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, bool
 					switch cv := iv.Call.Value.(type) {
 					case *ssa.Builtin:
 						if cv.Name() == "recover" || cv.Name() == "ssa:deferstack" {
-							return nil, false
+							return nil, nil, nil, false
 						}
 					case *ssa.Function:
 						if isSpecialRuntime(cv) {
-							return nil, false
+							return nil, nil, nil, false
 						}
 						_, _, ftype := p.funcName(cv)
 						if ftype == goFunc && p.coroV2FuncIsAsync(cv) {
 							if cv.Pkg != nil && cv.Pkg.Pkg != nil && cv.Pkg.Pkg.Path() == "reflect" {
-								return nil, false
+								return nil, nil, nil, false
 							}
 							isSuspending = true
 							calleeSig = p.patchType(cv.Signature).(*types.Signature)
@@ -574,80 +642,152 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, bool
 				}
 				// Verify no stack alloca escapes into this suspending tail call.
 				if iv.Call.IsInvoke() && argUsesLocalAlloca(iv.Call.Value) {
-					return nil, false
+					return nil, nil, nil, false
 				}
 				for _, arg := range iv.Call.Args {
 					if argUsesLocalAlloca(arg) {
-						return nil, false
+						return nil, nil, nil, false
 					}
 				}
-				// Verify iv is immediately followed by Extract/DebugRef and Return
-				// returning iv's exact results in order with identical types.
-				var ret *ssa.Return
-				extracts := map[*ssa.Extract]bool{}
+				// Verify iv is immediately followed by Extract/DebugRef and either
+				// Return or a pure Jump to a Phi+Return block forwarding iv's exact
+				// results in order with identical types (or discarding in void f).
+				var (
+					ret      *ssa.Return
+					jmp      *ssa.Jump
+					retBlk   *ssa.BasicBlock
+					predIdx  = -1
+					extracts = map[*ssa.Extract]bool{}
+				)
 				for _, tail := range blk.Instrs[idx+1:] {
 					switch t := tail.(type) {
 					case *ssa.DebugRef:
 					case *ssa.Extract:
 						if t.Tuple != iv {
-							return nil, false
+							return nil, nil, nil, false
 						}
 						extracts[t] = true
 					case *ssa.Return:
-						if ret != nil {
-							return nil, false
+						if ret != nil || jmp != nil {
+							return nil, nil, nil, false
 						}
 						ret = t
+					case *ssa.Jump:
+						if ret != nil || jmp != nil {
+							return nil, nil, nil, false
+						}
+						jmp = t
 					default:
-						return nil, false
+						return nil, nil, nil, false
+					}
+				}
+				if jmp != nil {
+					var ok bool
+					ret, retBlk, predIdx, ok = resolvePureJumpReturn(blk)
+					if !ok {
+						return nil, nil, nil, false
 					}
 				}
 				if ret == nil {
-					return nil, false
+					return nil, nil, nil, false
 				}
 				cRes := calleeSig.Results()
-				if cRes.Len() != fRes.Len() || len(ret.Results) != fRes.Len() {
-					return nil, false
+				if len(ret.Results) != fRes.Len() {
+					return nil, nil, nil, false
 				}
-				for k := 0; k < fRes.Len(); k++ {
-					if !types.Identical(cRes.At(k).Type(), fRes.At(k).Type()) {
-						return nil, false
+				if fRes.Len() == 0 {
+					// Void caller: either void callee or discarded callee result(s);
+					// coroV2TryTailCall passes res=null so callee never touches res.
+					refs, ok := nonDebugReferrers(iv)
+					if !ok {
+						return nil, nil, nil, false
 					}
-				}
-				switch len(ret.Results) {
-				case 0:
-					if refs, ok := nonDebugReferrers(iv); !ok || len(refs) != 0 {
-						return nil, false
-					}
-				case 1:
-					if ret.Results[0] != iv {
-						return nil, false
-					}
-					if refs, ok := nonDebugReferrers(iv); !ok || len(refs) != 1 || refs[0] != ret {
-						return nil, false
-					}
-				default:
-					for k, rv := range ret.Results {
-						ex, ok := rv.(*ssa.Extract)
-						if !ok || !extracts[ex] || ex.Index != k {
-							return nil, false
+					for _, r := range refs {
+						ex, isEx := r.(*ssa.Extract)
+						if !isEx || !extracts[ex] {
+							return nil, nil, nil, false
 						}
-						if refs, ok := nonDebugReferrers(ex); !ok || len(refs) != 1 || refs[0] != ret {
-							return nil, false
+						exRefs, exOK := nonDebugReferrers(ex)
+						if !exOK || len(exRefs) != 0 {
+							return nil, nil, nil, false
 						}
 					}
-					if refs, ok := nonDebugReferrers(iv); !ok || len(refs) != len(extracts) {
-						return nil, false
+				} else {
+					if cRes.Len() != fRes.Len() {
+						return nil, nil, nil, false
+					}
+					for k := 0; k < fRes.Len(); k++ {
+						if !types.Identical(cRes.At(k).Type(), fRes.At(k).Type()) {
+							return nil, nil, nil, false
+						}
+					}
+					resolveRetVal := func(rv ssa.Value) (ssa.Value, ssa.Instruction, bool) {
+						if retBlk != nil {
+							if phi, ok := rv.(*ssa.Phi); ok && phi.Block() == retBlk {
+								if predIdx < 0 || predIdx >= len(phi.Edges) {
+									return nil, nil, false
+								}
+								return phi.Edges[predIdx], phi, true
+							}
+						}
+						return rv, ret, true
+					}
+					switch len(ret.Results) {
+					case 1:
+						v0, consumer, ok := resolveRetVal(ret.Results[0])
+						if !ok || v0 != iv || !checkSoleConsumer(iv, consumer, retBlk, predIdx) {
+							return nil, nil, nil, false
+						}
+					default:
+						for k, rv := range ret.Results {
+							vk, consumer, ok := resolveRetVal(rv)
+							if !ok {
+								return nil, nil, nil, false
+							}
+							ex, ok := vk.(*ssa.Extract)
+							if !ok || !extracts[ex] || ex.Index != k {
+								return nil, nil, nil, false
+							}
+							if !checkSoleConsumer(ex, consumer, retBlk, predIdx) {
+								return nil, nil, nil, false
+							}
+						}
+						if refs, ok := nonDebugReferrers(iv); !ok || len(refs) != len(extracts) {
+							return nil, nil, nil, false
+						}
 					}
 				}
 				if tailCalls == nil {
 					tailCalls = make(map[*ssa.Call]bool, 2)
+					tailBlocks = make(map[*ssa.BasicBlock]bool, 2)
 				}
 				tailCalls[iv] = true
+				tailBlocks[blk] = true
 			}
 		}
 	}
-	return tailCalls, true
+
+	// Recompute reachable blocks without following outgoing edges of tailBlocks
+	// (which now return directly), so any Jump->Return block whose live
+	// predecessors were all tail-terminated is cleanly pruned without empty Phis.
+	tailLive := make([]bool, len(f.Blocks))
+	tailLive[0] = true
+	work := []*ssa.BasicBlock{f.Blocks[0]}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		if tailBlocks[cur] {
+			continue
+		}
+		for _, succ := range cur.Succs {
+			if !live[succ.Index] || !corov2.LiveEdge(cur, succ) || tailLive[succ.Index] {
+				continue
+			}
+			tailLive[succ.Index] = true
+			work = append(work, succ)
+		}
+	}
+	return tailCalls, tailBlocks, tailLive, true
 }
 
 // coroV2TryTailCall lowers a verified suspending tail call inside a tailOnly
@@ -663,6 +803,7 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 	st := p.coroV2
 	call := &callInstr.Call
 	p.emitPCLineLabel(b, call.Pos())
+	discardRes := st.origSig.Results() == nil || st.origSig.Results().Len() == 0
 
 	if mthd := call.Method; mthd != nil {
 		o := p.compileValue(b, call.Value)
@@ -673,7 +814,7 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 		}
 		args := p.compileValues(b, call.Args, hasVArg)
 		origSig := p.patchType(mthd.Type()).(*types.Signature)
-		b.EmitCoroV2TailCallIfaceMethod(st.fn, im, origSig, args)
+		b.EmitCoroV2TailCallIfaceMethod(st.fn, im, origSig, args, discardRes)
 		return true
 	}
 
@@ -683,13 +824,13 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 		aFn, _, _ := p.compileFunction(cv)
 		args := p.compileValues(b, call.Args, kind)
 		origSig := p.patchType(cv.Signature).(*types.Signature)
-		b.EmitCoroV2TailCallAsync(st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, args)
+		b.EmitCoroV2TailCallAsync(st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, args, discardRes)
 		return true
 	default:
 		fn := p.compileValue(b, cv)
 		args := p.compileDynamicCallValues(b, call, kind)
 		origSig := p.patchType(call.Signature()).(*types.Signature)
-		b.EmitCoroV2TailCallClosure(st.fn, fn, origSig, args)
+		b.EmitCoroV2TailCallClosure(st.fn, fn, origSig, args, discardRes)
 		return true
 	}
 }
@@ -1033,7 +1174,7 @@ func (p *context) coroV2FastWrapperPlan(f *ssa.Function) []bool {
 	if p.functionUsesRecover(f) {
 		return nil
 	}
-	if _, ok := p.coroV2TailOnlyCalls(f); ok {
+	if _, _, _, ok := p.coroV2TailOnlyCalls(f); ok {
 		return nil
 	}
 

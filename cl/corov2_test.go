@@ -196,6 +196,159 @@ func main() {
 	}
 }
 
+func TestCoroV2TailOnlyJumpToReturn(t *testing.T) {
+	const src = `package main
+
+func asyncVoid(ch chan int) {
+	<-ch
+}
+
+func asyncInt(ch chan int) int {
+	return <-ch
+}
+
+func asyncPair(ch chan int) (int, bool) {
+	v := <-ch
+	return v, v > 0
+}
+
+func asyncPtr(p *int, ch chan int) int {
+	return *p + <-ch
+}
+
+// 1. Void caller jumping to shared Return block (sync.Once.Do pattern).
+func tailJumpVoid(cond bool, ch chan int) {
+	if cond {
+		asyncVoid(ch)
+	}
+}
+
+// 2. Void caller discarding non-void callee result via Jump->Return (FD.writeUnlock/readUnlock pattern).
+func tailJumpDiscard(cond bool, ch chan int) {
+	if cond {
+		_ = asyncInt(ch)
+	}
+}
+
+// 3. Single-result Phi forwarding via Jump->Return (1 tail pred + 1 non-tail pred).
+func tailJumpPhiOne(cond bool, ch chan int) int {
+	var res int
+	if cond {
+		res = asyncInt(ch)
+	} else {
+		res = 42
+	}
+	return res
+}
+
+// 4. Multi-result Phi forwarding via Jump->Return (both preds are tail calls -> dead Return block pruned).
+func tailJumpPhiBoth(cond bool, ch1, ch2 chan int) (int, bool) {
+	var a int
+	var b bool
+	if cond {
+		a, b = asyncPair(ch1)
+	} else {
+		a, b = asyncPair(ch2)
+	}
+	return a, b
+}
+
+// 5. Negative: Return block transforms the Phi result (+1) -> MUST NOT be tailOnly.
+func nonTailPhiTransform(cond bool, ch chan int) int {
+	var res int
+	if cond {
+		res = asyncInt(ch)
+	} else {
+		res = 42
+	}
+	return res + 1
+}
+
+// 6. Negative: caller converts callee's return type in Return block -> MUST NOT be tailOnly.
+func nonTailTypeConvert(cond bool, ch chan int) int64 {
+	var res int
+	if cond {
+		res = asyncInt(ch)
+	} else {
+		res = 7
+	}
+	return int64(res)
+}
+
+// 7. Negative: caller returns a swapped/extra value alongside callee result -> MUST NOT be tailOnly.
+func nonTailSwapPair(cond bool, ch chan int) (bool, int) {
+	var a int
+	var b bool
+	if cond {
+		a, b = asyncPair(ch)
+	}
+	return b, a
+}
+
+func main() {
+	ch := make(chan int, 4)
+	ch <- 1
+	ch <- 2
+	ch <- 3
+	ch <- 4
+	tailJumpVoid(false, ch)
+	tailJumpDiscard(false, ch)
+	_ = tailJumpPhiOne(false, ch)
+	_, _ = tailJumpPhiBoth(true, ch, ch)
+	_ = nonTailPhiTransform(false, ch)
+	_ = nonTailTypeConvert(false, ch)
+	_, _ = nonTailSwapPair(false, ch)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v\nIR:\n%s", err, lpkg.String())
+	}
+	ir := lpkg.String()
+	// Positive cases: zero coroutine frame (no .resume, no .slow wrapper).
+	for _, fn := range []string{"tailJumpVoid", "tailJumpDiscard", "tailJumpPhiOne", "tailJumpPhiBoth"} {
+		if containsSubstr(ir, `"main.`+fn+`$async.resume"`) {
+			t.Errorf("expected main.%s$async to be tailOnly (found .resume)", fn)
+		}
+		if containsSubstr(ir, `"main.`+fn+`$async.slow"`) {
+			t.Errorf("expected main.%s$async to be tailOnly (found .slow)", fn)
+		}
+	}
+	// Negative cases: MUST remain full coroutines (with .resume, possibly via .slow).
+	for _, fn := range []string{"nonTailPhiTransform", "nonTailTypeConvert", "nonTailSwapPair"} {
+		if !containsSubstr(ir, `"main.`+fn+`$async.resume"`) && !containsSubstr(ir, `"main.`+fn+`$async.slow.resume"`) {
+			t.Errorf("expected main.%s$async to remain a coroutine (missing .resume)", fn)
+		}
+	}
+}
+
 func containsSubstr(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

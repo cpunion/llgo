@@ -776,6 +776,8 @@ func (b Builder) EmitCoroV2TailReturn(fn Function, origSig *types.Signature, res
 
 // EmitCoroV2TailCallAsync forwards (g, res, args...) directly to an Async
 // callee in tail position and returns its handle with zero coroutine frame.
+// When discardRes is true (void caller discarding callee results), null is
+// passed as res so the callee never writes to caller's result slot.
 func (b Builder) EmitCoroV2TailCallAsync(
 	fn Function,
 	callee llvm.Value,
@@ -783,6 +785,7 @@ func (b Builder) EmitCoroV2TailCallAsync(
 	envVal llvm.Value,
 	origSig *types.Signature,
 	args []Expr,
+	discardRes bool,
 ) {
 	prog := b.Prog
 	asyncSig := CoroV2AsyncSig(origSig)
@@ -792,7 +795,11 @@ func (b Builder) EmitCoroV2TailCallAsync(
 	if !envVal.IsNil() {
 		callArgs = append(callArgs, envVal)
 	}
-	callArgs = append(callArgs, fn.CoroV2GParam().impl, fn.CoroV2ResParam().impl)
+	resVal := fn.CoroV2ResParam().impl
+	if discardRes {
+		resVal = llvm.ConstNull(prog.VoidPtr().ll)
+	}
+	callArgs = append(callArgs, fn.CoroV2GParam().impl, resVal)
 	for i, arg := range args {
 		v := arg
 		if i+2 < goParams.Len() {
@@ -827,6 +834,7 @@ func (b Builder) EmitCoroV2TailCallClosure(
 	closureExpr Expr,
 	origSig *types.Signature,
 	args []Expr,
+	discardRes bool,
 ) {
 	prog := b.Prog
 	codeExpr := b.Field(closureExpr, 0)
@@ -840,7 +848,7 @@ func (b Builder) EmitCoroV2TailCallClosure(
 
 	if prog.closureEnvABI() != closureEnvExplicit {
 		hiddenCode := b.hideClosureCodeIdentity(codeExpr)
-		b.EmitCoroV2TailCallAsync(fn, hiddenCode.impl, envFnTy, envExpr.impl, origSig, args)
+		b.EmitCoroV2TailCallAsync(fn, hiddenCode.impl, envFnTy, envExpr.impl, origSig, args, discardRes)
 		return
 	}
 	ctx := prog.ctx
@@ -850,9 +858,9 @@ func (b Builder) EmitCoroV2TailCallClosure(
 	withEnvBlk := ctx.AddBasicBlock(fn.impl, "tail.env")
 	b.impl.CreateCondBr(isNull, noEnvBlk, withEnvBlk)
 	b.impl.SetInsertPointAtEnd(noEnvBlk)
-	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, noEnvFnTy, llvm.Value{}, origSig, args)
+	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, noEnvFnTy, llvm.Value{}, origSig, args, discardRes)
 	b.impl.SetInsertPointAtEnd(withEnvBlk)
-	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, envFnTy, envExpr.impl, origSig, args)
+	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, envFnTy, envExpr.impl, origSig, args, discardRes)
 }
 
 // EmitCoroV2TailCallIfaceMethod tail-calls an interface method pair {ifn, data}
@@ -862,6 +870,7 @@ func (b Builder) EmitCoroV2TailCallIfaceMethod(
 	imethodExpr Expr,
 	origSig *types.Signature,
 	args []Expr,
+	discardRes bool,
 ) {
 	prog := b.Prog
 	codeExpr := b.Field(imethodExpr, 0)
@@ -875,7 +884,7 @@ func (b Builder) EmitCoroV2TailCallIfaceMethod(
 	allArgs := make([]Expr, 0, len(args)+1)
 	allArgs = append(allArgs, recvData)
 	allArgs = append(allArgs, args...)
-	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, calleeTy, llvm.Value{}, withRecvSig, allArgs)
+	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, calleeTy, llvm.Value{}, withRecvSig, allArgs, discardRes)
 }
 
 // EmitCoroV2TailPersonality attaches the cleanup personality function to a
