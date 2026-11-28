@@ -63,6 +63,11 @@ type P struct {
 	goidCacheEnd uint64
 	liveDelta    int64 // atomic: per-P spawn/exit delta (avoids cross-core liveGs ping-pong)
 
+	// Per-P sharded timer heap (eliminates global timerMu contention on multi-P).
+	timerMu     spinLock
+	timers      timerHeap
+	nextTimerNs int64 // atomic: 0 when empty, else earliest deadline (>0)
+
 	// Blocking-syscall retake state (zero-cost fast path via inSyscall/syscallTick).
 	inSyscall   uint32 // atomic: 0=normal, 1=inSyscall, 2=retaken by sysmon
 	syscallTick uint32 // atomic: bumped on every EnterSyscall
@@ -333,9 +338,7 @@ type Scheduler struct {
 	gFreeCount int
 	gFreeN     int64 // atomic mirror of gFreeCount
 
-	timerMu     spinLock
-	timers      timerHeap
-	nextTimerNs int64 // atomic: 0 when empty, else earliest deadline (>0)
+	timerRR uint32 // atomic round-robin index for non-G timer callers
 
 	compMu    osMutex
 	compCond  osCond
@@ -705,6 +708,17 @@ func (s *Scheduler) Ready(g *G, caller *G) {
 	s.enqueue(g, curP, true, false)
 }
 
+func (s *Scheduler) readyOnP(g *G, p *P) {
+	if g == nil {
+		return
+	}
+	old := atomicSwapU32(&g.parkState, parkWoken)
+	if old != parked {
+		return
+	}
+	s.enqueue(g, p, true, false)
+}
+
 // commitPark transitions g from parkArmed -> parked after unwinding completes.
 // Returns true if g is now parked, or false if Ready() already arrived and g
 // must be re-enqueued immediately.
@@ -810,7 +824,7 @@ func (s *Scheduler) hasRetakeReason(p *P) bool {
 	if atomicLoadU32(&p.hasRunnext) != 0 || atomicLoadU32(&p.ringCount) != 0 {
 		return true
 	}
-	if atomicLoadI64(&s.globalCount) > 0 || atomicLoadI64(&s.nextTimerNs) != 0 {
+	if atomicLoadI64(&s.globalCount) > 0 || s.hasAnyTimers() {
 		return true
 	}
 	if s.hooks.NetpollHasWaiters != nil && s.hooks.NetpollHasWaiters() {
@@ -985,7 +999,7 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 		// Periodically check global runq and timers for fairness.
 		p.schedTick++
 		if p.schedTick%61 == 0 {
-			s.fireDueTimers(p)
+			s.fireDueTimers(p, (p.schedTick/61)&3 == 0)
 			if g := s.popGlobal(p); g != nil {
 				return g
 			}
@@ -1012,8 +1026,8 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 			}
 		}
 
-		// 4. Due timers.
-		if s.fireDueTimers(p) > 0 {
+		// 4. Due timers across local and peer Ps.
+		if s.fireDueTimers(p, true) > 0 {
 			continue
 		}
 
@@ -1087,12 +1101,12 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 			return g
 		}
 		waitNs := int64(-1)
-		if deadline := atomicLoadI64(&s.nextTimerNs); deadline != 0 {
+		if deadline := s.earliestTimerNs(); deadline != 0 {
 			now := s.hooks.NowNs()
 			if deadline <= now {
 				atomicAddI64(&s.idleMs, -1)
 				s.mu.unlock()
-				s.fireDueTimers(p)
+				s.fireDueTimers(p, true)
 				continue
 			}
 			waitNs = deadline - now

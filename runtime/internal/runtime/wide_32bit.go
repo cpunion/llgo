@@ -53,3 +53,15 @@ func MakeSlice64(len64, cap64 int64, etSize int) Slice {
 	}
 	return MakeSlice(len, cap, etSize)
 }
+
+func MakeSlice64Atomic(len64, cap64 int64, etSize int) Slice {
+	len := int(len64)
+	if int64(len) != len64 {
+		panicmakeslicelen()
+	}
+	cap := int(cap64)
+	if int64(cap) != cap64 {
+		panicmakeslicecap()
+	}
+	return MakeSliceAtomic(len, cap, etSize)
+}

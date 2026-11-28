@@ -131,6 +131,38 @@ func (b Builder) dupMalloc(v Expr) Expr {
 //
 //	t0 = local int
 //	t1 = new int
+// isCoroV2PointerFree conservatively reports whether Go type t contains zero
+// Go/unsafe pointers so BDWGC can allocate it from its unscanned ATOMIC heap.
+func isCoroV2PointerFree(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch u.Kind() {
+		case types.Bool,
+			types.Int, types.Int8, types.Int16, types.Int32, types.Int64,
+			types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr,
+			types.Float32, types.Float64,
+			types.Complex64, types.Complex128:
+			return true
+		default:
+			return false
+		}
+	case *types.Array:
+		return u.Len() == 0 || isCoroV2PointerFree(u.Elem())
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !isCoroV2PointerFree(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func (b Builder) Alloc(elem Type, heap bool) (ret Expr) {
 	dbgInstrf("Alloc %v, %v\n", elem.RawType(), heap)
 	prog := b.Prog
@@ -143,7 +175,11 @@ func (b Builder) Alloc(elem Type, heap bool) (ret Expr) {
 		if prog.SizeOf(elem) == 0 {
 			return pkg.moduleZeroSizedAlloc(elem)
 		}
-		ret = b.InlineCall(pkg.rtFunc("AllocZ"), size)
+		allocFn := "AllocZ"
+		if prog.CoroV2Enabled() && isCoroV2PointerFree(elem.RawType()) {
+			allocFn = "AllocAtomicZ"
+		}
+		ret = b.InlineCall(pkg.rtFunc(allocFn), size)
 	} else {
 		// Stack-local zero-sized variables keep a distinct alloca. Only heap
 		// allocations and package globals use the shared module sentinel.
@@ -164,6 +200,9 @@ func (b Builder) Alloc(elem Type, heap bool) (ret Expr) {
 func (b Builder) AllocU(elem Type, n ...int64) (ret Expr) {
 	prog := b.Prog
 	size := SizeOf(prog, elem, n...)
+	if prog.CoroV2Enabled() && isCoroV2PointerFree(elem.RawType()) {
+		return Expr{b.InlineCall(b.Pkg.rtFunc("AllocAtomicU"), size).impl, prog.Pointer(elem)}
+	}
 	return Expr{b.allocUninited(size).impl, prog.Pointer(elem)}
 }
 
@@ -230,7 +269,12 @@ func (b Builder) AllocCStr(gostr Expr) (ret Expr) {
 	dbgInstrf("AllocCStr %v\n", gostr.impl)
 	n := b.StringLen(gostr)
 	n1 := b.BinOp(token.ADD, n, b.Prog.Val(1))
-	cstr := b.allocUninited(n1)
+	var cstr Expr
+	if b.Prog.CoroV2Enabled() {
+		cstr = b.InlineCall(b.Pkg.rtFunc("AllocAtomicU"), n1)
+	} else {
+		cstr = b.allocUninited(n1)
+	}
 	return b.InlineCall(b.Pkg.rtFunc("CStrCopy"), cstr, gostr)
 }
 

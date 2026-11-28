@@ -21,6 +21,7 @@ package runtime
 import (
 	"unsafe"
 
+	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/clite/bdwgc"
 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
@@ -55,6 +56,25 @@ func AllocAtomicU(size uintptr) unsafe.Pointer {
 	if ret == nil {
 		panic("out of memory")
 	}
+	if p := memProfileRatePtr; p != nil {
+		if rate := *p; rate == 1 || (rate > 1 && size >= uintptr(rate)) {
+			recordMemProfileAllocSlow(size)
+		}
+	}
+	return ret
+}
+
+// AllocAtomicZ allocates zero-initialized pointer-free memory (not scanned by
+// BDWGC). GC_malloc_atomic returns uninitialized blocks, so we zero-fill them.
+func AllocAtomicZ(size uintptr) unsafe.Pointer {
+	if size == 0 {
+		return unsafe.Pointer(&zerobase)
+	}
+	ret := bdwgc.MallocAtomic(size)
+	if ret == nil {
+		panic("out of memory")
+	}
+	c.Memset(ret, 0, size)
 	if p := memProfileRatePtr; p != nil {
 		if rate := *p; rate == 1 || (rate > 1 && size >= uintptr(rate)) {
 			recordMemProfileAllocSlow(size)

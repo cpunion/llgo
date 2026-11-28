@@ -17,6 +17,7 @@
 package build
 
 import (
+	"encoding/binary"
 	"sort"
 	"strings"
 
@@ -272,6 +273,27 @@ func readPCLineInfo(mod llvm.Module) []pcLineRecord {
 	return out
 }
 
+func isLittleEndianArch(goarch string) bool {
+	switch goarch {
+	case "amd64", "arm64", "386", "arm", "riscv64", "loong64", "wasm", "ppc64le", "mipsle", "mips64le":
+		return true
+	default:
+		return false
+	}
+}
+
+func emitFlatConstBytesGlobal(mod llvm.Module, name string, data []byte, align int) llvm.Value {
+	llvmCtx := mod.Context()
+	arrTy := llvm.ArrayType(llvmCtx.Int8Type(), len(data))
+	g := llvm.AddGlobal(mod, arrTy, name)
+	g.SetInitializer(llvmCtx.ConstString(string(data), false))
+	g.SetLinkage(llvm.PrivateLinkage)
+	g.SetGlobalConstant(true)
+	g.SetUnnamedAddr(true)
+	g.SetAlignment(align)
+	return g
+}
+
 func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord, pcLines []pcLineRecord) {
 	mod := pkg.Module()
 	llvmCtx := mod.Context()
@@ -397,50 +419,87 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 		return
 	}
 
-	values := make([]llvm.Value, 0, len(encoded.Records))
-	for _, rec := range encoded.Records {
-		values = append(values, llvm.ConstNamedStruct(recordType, []llvm.Value{
-			llvm.ConstInt(i32Type, uint64(rec.SymbolPkg), false),
-			llvm.ConstInt(i32Type, uint64(rec.SymbolName), false),
-			llvm.ConstInt(i32Type, uint64(rec.NamePkg), false),
-			llvm.ConstInt(i32Type, uint64(rec.NameName), false),
-			llvm.ConstInt(i32Type, uint64(rec.FileRoot), false),
-			llvm.ConstInt(i32Type, uint64(rec.FileName), false),
-			llvm.ConstInt(i32Type, uint64(rec.Line), false),
-		}))
-	}
-	arrayType := llvm.ArrayType(recordType, len(values))
-	data := llvm.AddGlobal(mod, arrayType, funcInfoDataSymbol)
-	data.SetInitializer(llvm.ConstArray(recordType, values))
-	data.SetLinkage(llvm.PrivateLinkage)
-	data.SetGlobalConstant(true)
-	data.SetUnnamedAddr(true)
-	data.SetAlignment(4)
+	useFlatBytes := ctx.buildConf != nil && ctx.buildConf.CoroV2 && isLittleEndianArch(ctx.buildConf.Goarch)
 
-	pcLineValues := make([]llvm.Value, 0, len(encoded.PCLines))
-	for _, rec := range encoded.PCLines {
-		pcLineValues = append(pcLineValues, llvm.ConstNamedStruct(pcLineRecordType, []llvm.Value{
-			llvm.ConstInt(i64Type, rec.ID, false),
-			llvm.ConstInt(i32Type, uint64(rec.Func), false),
-			llvm.ConstInt(i32Type, uint64(rec.FileRoot), false),
-			llvm.ConstInt(i32Type, uint64(rec.FileName), false),
-			llvm.ConstInt(i32Type, uint64(rec.Line), false),
-		}))
+	var data llvm.Value
+	var arrayType llvm.Type
+	if useFlatBytes {
+		buf := make([]byte, len(encoded.Records)*28)
+		for i, rec := range encoded.Records {
+			off := i * 28
+			binary.LittleEndian.PutUint32(buf[off+0:], rec.SymbolPkg)
+			binary.LittleEndian.PutUint32(buf[off+4:], rec.SymbolName)
+			binary.LittleEndian.PutUint32(buf[off+8:], rec.NamePkg)
+			binary.LittleEndian.PutUint32(buf[off+12:], rec.NameName)
+			binary.LittleEndian.PutUint32(buf[off+16:], rec.FileRoot)
+			binary.LittleEndian.PutUint32(buf[off+20:], rec.FileName)
+			binary.LittleEndian.PutUint32(buf[off+24:], rec.Line)
+		}
+		data = emitFlatConstBytesGlobal(mod, funcInfoDataSymbol, buf, 4)
+		arrayType = data.GlobalValueType()
+	} else {
+		values := make([]llvm.Value, 0, len(encoded.Records))
+		for _, rec := range encoded.Records {
+			values = append(values, llvm.ConstNamedStruct(recordType, []llvm.Value{
+				llvm.ConstInt(i32Type, uint64(rec.SymbolPkg), false),
+				llvm.ConstInt(i32Type, uint64(rec.SymbolName), false),
+				llvm.ConstInt(i32Type, uint64(rec.NamePkg), false),
+				llvm.ConstInt(i32Type, uint64(rec.NameName), false),
+				llvm.ConstInt(i32Type, uint64(rec.FileRoot), false),
+				llvm.ConstInt(i32Type, uint64(rec.FileName), false),
+				llvm.ConstInt(i32Type, uint64(rec.Line), false),
+			}))
+		}
+		arrayType = llvm.ArrayType(recordType, len(values))
+		data = llvm.AddGlobal(mod, arrayType, funcInfoDataSymbol)
+		data.SetInitializer(llvm.ConstArray(recordType, values))
+		data.SetLinkage(llvm.PrivateLinkage)
+		data.SetGlobalConstant(true)
+		data.SetUnnamedAddr(true)
+		data.SetAlignment(4)
 	}
+
 	siteFormat := runtimeSiteObjectFormat(ctx)
-	if len(pcLineValues) == 0 {
+	hasPCLines := len(encoded.PCLines) != 0
+	if !hasPCLines {
 		pcLinePtr.SetInitializer(llvm.ConstPointerNull(pcLinePtr.GlobalValueType()))
 		pcLineCount.SetInitializer(llvm.ConstInt(countType, 0, false))
 		pcSiteStartPtr.SetInitializer(llvm.ConstPointerNull(pcSiteStartPtr.GlobalValueType()))
 		pcSiteEndPtr.SetInitializer(llvm.ConstPointerNull(pcSiteEndPtr.GlobalValueType()))
 	} else {
-		pcLineArrayType := llvm.ArrayType(pcLineRecordType, len(pcLineValues))
-		pcLineData := llvm.AddGlobal(mod, pcLineArrayType, pcLineDataSymbol)
-		pcLineData.SetInitializer(llvm.ConstArray(pcLineRecordType, pcLineValues))
-		pcLineData.SetLinkage(llvm.PrivateLinkage)
-		pcLineData.SetGlobalConstant(true)
-		pcLineData.SetUnnamedAddr(true)
-		pcLineData.SetAlignment(8)
+		var pcLineData llvm.Value
+		var pcLineArrayType llvm.Type
+		if useFlatBytes {
+			buf := make([]byte, len(encoded.PCLines)*24)
+			for i, rec := range encoded.PCLines {
+				off := i * 24
+				binary.LittleEndian.PutUint64(buf[off+0:], rec.ID)
+				binary.LittleEndian.PutUint32(buf[off+8:], rec.Func)
+				binary.LittleEndian.PutUint32(buf[off+12:], rec.FileRoot)
+				binary.LittleEndian.PutUint32(buf[off+16:], rec.FileName)
+				binary.LittleEndian.PutUint32(buf[off+20:], rec.Line)
+			}
+			pcLineData = emitFlatConstBytesGlobal(mod, pcLineDataSymbol, buf, 8)
+			pcLineArrayType = pcLineData.GlobalValueType()
+		} else {
+			pcLineValues := make([]llvm.Value, 0, len(encoded.PCLines))
+			for _, rec := range encoded.PCLines {
+				pcLineValues = append(pcLineValues, llvm.ConstNamedStruct(pcLineRecordType, []llvm.Value{
+					llvm.ConstInt(i64Type, rec.ID, false),
+					llvm.ConstInt(i32Type, uint64(rec.Func), false),
+					llvm.ConstInt(i32Type, uint64(rec.FileRoot), false),
+					llvm.ConstInt(i32Type, uint64(rec.FileName), false),
+					llvm.ConstInt(i32Type, uint64(rec.Line), false),
+				}))
+			}
+			pcLineArrayType = llvm.ArrayType(pcLineRecordType, len(pcLineValues))
+			pcLineData = llvm.AddGlobal(mod, pcLineArrayType, pcLineDataSymbol)
+			pcLineData.SetInitializer(llvm.ConstArray(pcLineRecordType, pcLineValues))
+			pcLineData.SetLinkage(llvm.PrivateLinkage)
+			pcLineData.SetGlobalConstant(true)
+			pcLineData.SetUnnamedAddr(true)
+			pcLineData.SetAlignment(8)
+		}
 		pcLinePtr.SetInitializer(llvm.ConstInBoundsGEP(pcLineArrayType, pcLineData, []llvm.Value{
 			llvm.ConstInt(countType, 0, false),
 			llvm.ConstInt(countType, 0, false),
@@ -461,7 +520,7 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 	entrySiteInfo := runtimeEntrySiteSectionInfo(ctx)
 	emitSites := shouldEmitRuntimeSites(ctx)
 	emitEntrySites := shouldEmitRuntimeEntrySites(ctx) && len(encoded.Records) != 0
-	emitRuntimeFuncInfoSites(mod, ctx.prog.PointerSize(), siteFormat, entrySiteInfo, emitSites && len(pcLineValues) != 0, emitEntrySites)
+	emitRuntimeFuncInfoSites(mod, ctx.prog.PointerSize(), siteFormat, entrySiteInfo, emitSites && hasPCLines, emitEntrySites)
 	if emitEntrySites {
 		entryStart, entryEnd := emitRuntimeSiteBoundaries(
 			mod, funcEntryRecordType, ctx.prog.PointerSize(), siteFormat,
@@ -482,17 +541,28 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 	stringData.SetUnnamedAddr(true)
 	stringData.SetAlignment(1)
 
-	stringOffsetValues := make([]llvm.Value, 0, len(encoded.StringOffsets))
-	for _, off := range encoded.StringOffsets {
-		stringOffsetValues = append(stringOffsetValues, llvm.ConstInt(i32Type, uint64(off), false))
+	var stringOffsetsData llvm.Value
+	var stringOffsetsArrayType llvm.Type
+	if useFlatBytes {
+		buf := make([]byte, len(encoded.StringOffsets)*4)
+		for i, off := range encoded.StringOffsets {
+			binary.LittleEndian.PutUint32(buf[i*4:], off)
+		}
+		stringOffsetsData = emitFlatConstBytesGlobal(mod, funcInfoStringOffsetsDataSymbol, buf, 4)
+		stringOffsetsArrayType = stringOffsetsData.GlobalValueType()
+	} else {
+		stringOffsetValues := make([]llvm.Value, 0, len(encoded.StringOffsets))
+		for _, off := range encoded.StringOffsets {
+			stringOffsetValues = append(stringOffsetValues, llvm.ConstInt(i32Type, uint64(off), false))
+		}
+		stringOffsetsArrayType = llvm.ArrayType(i32Type, len(stringOffsetValues))
+		stringOffsetsData = llvm.AddGlobal(mod, stringOffsetsArrayType, funcInfoStringOffsetsDataSymbol)
+		stringOffsetsData.SetInitializer(llvm.ConstArray(i32Type, stringOffsetValues))
+		stringOffsetsData.SetLinkage(llvm.PrivateLinkage)
+		stringOffsetsData.SetGlobalConstant(true)
+		stringOffsetsData.SetUnnamedAddr(true)
+		stringOffsetsData.SetAlignment(4)
 	}
-	stringOffsetsArrayType := llvm.ArrayType(i32Type, len(stringOffsetValues))
-	stringOffsetsData := llvm.AddGlobal(mod, stringOffsetsArrayType, funcInfoStringOffsetsDataSymbol)
-	stringOffsetsData.SetInitializer(llvm.ConstArray(i32Type, stringOffsetValues))
-	stringOffsetsData.SetLinkage(llvm.PrivateLinkage)
-	stringOffsetsData.SetGlobalConstant(true)
-	stringOffsetsData.SetUnnamedAddr(true)
-	stringOffsetsData.SetAlignment(4)
 
 	tablePtr.SetInitializer(llvm.ConstInBoundsGEP(arrayType, data, []llvm.Value{
 		llvm.ConstInt(countType, 0, false),
@@ -511,17 +581,28 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 		hashPtr.SetInitializer(llvm.ConstPointerNull(hashPtr.GlobalValueType()))
 		hashMask.SetInitializer(llvm.ConstInt(countType, 0, false))
 	} else {
-		hashValues := make([]llvm.Value, 0, len(encoded.Hash))
-		for _, idx := range encoded.Hash {
-			hashValues = append(hashValues, llvm.ConstInt(i16Type, uint64(idx), false))
+		var hashData llvm.Value
+		var hashArrayType llvm.Type
+		if useFlatBytes {
+			buf := make([]byte, len(encoded.Hash)*2)
+			for i, idx := range encoded.Hash {
+				binary.LittleEndian.PutUint16(buf[i*2:], idx)
+			}
+			hashData = emitFlatConstBytesGlobal(mod, funcInfoHashDataSymbol, buf, 2)
+			hashArrayType = hashData.GlobalValueType()
+		} else {
+			hashValues := make([]llvm.Value, 0, len(encoded.Hash))
+			for _, idx := range encoded.Hash {
+				hashValues = append(hashValues, llvm.ConstInt(i16Type, uint64(idx), false))
+			}
+			hashArrayType = llvm.ArrayType(i16Type, len(hashValues))
+			hashData = llvm.AddGlobal(mod, hashArrayType, funcInfoHashDataSymbol)
+			hashData.SetInitializer(llvm.ConstArray(i16Type, hashValues))
+			hashData.SetLinkage(llvm.PrivateLinkage)
+			hashData.SetGlobalConstant(true)
+			hashData.SetUnnamedAddr(true)
+			hashData.SetAlignment(2)
 		}
-		hashArrayType := llvm.ArrayType(i16Type, len(hashValues))
-		hashData := llvm.AddGlobal(mod, hashArrayType, funcInfoHashDataSymbol)
-		hashData.SetInitializer(llvm.ConstArray(i16Type, hashValues))
-		hashData.SetLinkage(llvm.PrivateLinkage)
-		hashData.SetGlobalConstant(true)
-		hashData.SetUnnamedAddr(true)
-		hashData.SetAlignment(2)
 		hashPtr.SetInitializer(llvm.ConstInBoundsGEP(hashArrayType, hashData, []llvm.Value{
 			llvm.ConstInt(countType, 0, false),
 			llvm.ConstInt(countType, 0, false),
@@ -530,32 +611,50 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 	}
 	count.SetInitializer(llvm.ConstInt(countType, uint64(len(encoded.Records)), false))
 	symbolIndexRecords := collectFuncInfoSymbolIndexRecords(records)
-	symbolIndexValues := make([]llvm.Value, 0, len(symbolIndexRecords))
+	var validSymIdx []funcInfoSymbolIndexRecord
 	for _, rec := range symbolIndexRecords {
 		if rec.funcIndex == 0 || int(rec.funcIndex) > len(encoded.Records) {
 			continue
 		}
-		symbolIndexValues = append(symbolIndexValues, llvm.ConstNamedStruct(symbolIndexRecordType, []llvm.Value{
-			llvm.ConstInt(i64Type, rec.symbolID, false),
-			llvm.ConstInt(i32Type, uint64(rec.funcIndex), false),
-		}))
+		validSymIdx = append(validSymIdx, rec)
 	}
-	if len(symbolIndexValues) == 0 {
+	if len(validSymIdx) == 0 {
 		symbolIndexPtr.SetInitializer(llvm.ConstPointerNull(symbolIndexPtr.GlobalValueType()))
 		symbolIndexCount.SetInitializer(llvm.ConstInt(countType, 0, false))
 	} else {
-		symbolIndexArrayType := llvm.ArrayType(symbolIndexRecordType, len(symbolIndexValues))
-		symbolIndexData := llvm.AddGlobal(mod, symbolIndexArrayType, funcInfoSymbolIndexDataSymbol)
-		symbolIndexData.SetInitializer(llvm.ConstArray(symbolIndexRecordType, symbolIndexValues))
-		symbolIndexData.SetLinkage(llvm.PrivateLinkage)
-		symbolIndexData.SetGlobalConstant(true)
-		symbolIndexData.SetUnnamedAddr(true)
-		symbolIndexData.SetAlignment(8)
+		var symbolIndexData llvm.Value
+		var symbolIndexArrayType llvm.Type
+		if useFlatBytes {
+			// Struct layout: { i64 symbolID, i32 funcIndex, [4]byte pad } = 16 bytes.
+			buf := make([]byte, len(validSymIdx)*16)
+			for i, rec := range validSymIdx {
+				off := i * 16
+				binary.LittleEndian.PutUint64(buf[off+0:], rec.symbolID)
+				binary.LittleEndian.PutUint32(buf[off+8:], rec.funcIndex)
+			}
+			symbolIndexData = emitFlatConstBytesGlobal(mod, funcInfoSymbolIndexDataSymbol, buf, 8)
+			symbolIndexArrayType = symbolIndexData.GlobalValueType()
+		} else {
+			symbolIndexValues := make([]llvm.Value, 0, len(validSymIdx))
+			for _, rec := range validSymIdx {
+				symbolIndexValues = append(symbolIndexValues, llvm.ConstNamedStruct(symbolIndexRecordType, []llvm.Value{
+					llvm.ConstInt(i64Type, rec.symbolID, false),
+					llvm.ConstInt(i32Type, uint64(rec.funcIndex), false),
+				}))
+			}
+			symbolIndexArrayType = llvm.ArrayType(symbolIndexRecordType, len(symbolIndexValues))
+			symbolIndexData = llvm.AddGlobal(mod, symbolIndexArrayType, funcInfoSymbolIndexDataSymbol)
+			symbolIndexData.SetInitializer(llvm.ConstArray(symbolIndexRecordType, symbolIndexValues))
+			symbolIndexData.SetLinkage(llvm.PrivateLinkage)
+			symbolIndexData.SetGlobalConstant(true)
+			symbolIndexData.SetUnnamedAddr(true)
+			symbolIndexData.SetAlignment(8)
+		}
 		symbolIndexPtr.SetInitializer(llvm.ConstInBoundsGEP(symbolIndexArrayType, symbolIndexData, []llvm.Value{
 			llvm.ConstInt(countType, 0, false),
 			llvm.ConstInt(countType, 0, false),
 		}))
-		symbolIndexCount.SetInitializer(llvm.ConstInt(countType, uint64(len(symbolIndexValues)), false))
+		symbolIndexCount.SetInitializer(llvm.ConstInt(countType, uint64(len(validSymIdx)), false))
 	}
 }
 

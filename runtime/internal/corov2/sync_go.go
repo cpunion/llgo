@@ -93,6 +93,9 @@ func atomicLoadU64(p *uint64) uint64        { return atomic.LoadUint64(p) }
 
 func atomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer     { return atomic.LoadPointer(p) }
 func atomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { atomic.StorePointer(p, v) }
+func atomicCasPtr(p *unsafe.Pointer, old, new unsafe.Pointer) bool {
+	return atomic.CompareAndSwapPointer(p, old, new)
+}
 
 func atomicLoadUptr(p *uintptr) uintptr                 { return atomic.LoadUintptr(p) }
 func atomicStoreUptr(p *uintptr, v uintptr)             { atomic.StoreUintptr(p, v) }

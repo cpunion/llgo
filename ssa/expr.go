@@ -1893,23 +1893,27 @@ func (b Builder) BuiltinCall(fn string, args ...Expr) (ret Expr) {
 			src := args[0]
 			if src.kind == vkSlice {
 				elem := args[1]
+				appendFn := "SliceAppend"
+				if b.Prog.CoroV2Enabled() && isCoroV2PointerFree(b.Prog.Elem(src.Type).RawType()) {
+					appendFn = "SliceAppendAtomic"
+				}
 				switch elem.kind {
 				case vkSlice:
 					etSize := b.Prog.SizeOf(b.Prog.Elem(elem.Type))
 					ret.Type = src.Type
-					ret.impl = b.InlineCall(b.Pkg.rtFunc("SliceAppend"),
+					ret.impl = b.InlineCall(b.Pkg.rtFunc(appendFn),
 						src, b.SliceData(elem), b.SliceLen(elem), b.Prog.Val(int(etSize))).impl
 					return
 				case vkString:
 					etSize := b.Prog.SizeOf(b.Prog.Byte())
 					ret.Type = src.Type
-					ret.impl = b.InlineCall(b.Pkg.rtFunc("SliceAppend"),
+					ret.impl = b.InlineCall(b.Pkg.rtFunc(appendFn),
 						src, b.StringData(elem), b.StringLen(elem), b.Prog.Val(int(etSize))).impl
 					return
 				default:
 					etSize := b.Prog.SizeOf(elem.Type)
 					ret.Type = src.Type
-					ret.impl = b.InlineCall(b.Pkg.rtFunc("SliceAppend"),
+					ret.impl = b.InlineCall(b.Pkg.rtFunc(appendFn),
 						src, elem, b.Const(constant.MakeInt64(1), b.Prog.Int()), b.Prog.Val(int(etSize))).impl
 					return
 				}

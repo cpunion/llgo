@@ -41,6 +41,15 @@ type coroV2FuncState struct {
 	// They obey the exact $async ABI with zero coroutine frame allocation.
 	tailOnly  bool
 	tailCalls map[*ssa.Call]bool
+
+	// Lazy coroutine entry: when fastBlks != nil, fast-prefix blocks execute
+	// before llvm.coro.begin and return via EmitCoroV2TailReturn (zero frame!).
+	// Transitions into lazySlowEntry route through lazyEnterRaw (coro.begin).
+	fastBlks      []bool
+	lazySlowEntry *ssa.BasicBlock
+	lazyEnterRaw  llvm.BasicBlock
+	lazyEnterBlk  llssa.BasicBlock
+	fastLpadBlk   llvm.BasicBlock
 }
 
 type coroV2DeferKind uint8
@@ -338,6 +347,44 @@ func (p *context) beginCoroV2Func(b llssa.Builder, fn llssa.Function, f *ssa.Fun
 	pos := p.funcInfoPosition(f)
 	desc := p.pkg.EmitCoroV2FrameDesc(goName, pos.Filename)
 
+	if fastBlks, slowEntry := p.coroV2LazyEntryPlan(f); slowEntry != nil {
+		if !isCoroV2RecoverTransparent(f) {
+			b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
+		}
+		enterRaw := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.enter")
+		fastLpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.fast.lpad")
+		lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.lpad")
+		unwindBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.unwind")
+
+		coro := b.BeginCoroV2At(fn, fn.Block(0).FirstLLVMBlock(), enterRaw, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
+		st := &coroV2FuncState{
+			coro:          coro,
+			fn:            fn,
+			goFn:          f,
+			origSig:       sig,
+			lpadBlk:       lpadBlk,
+			unwindBlk:     unwindBlk,
+			fastBlks:      fastBlks,
+			lazySlowEntry: slowEntry,
+			lazyEnterRaw:  enterRaw,
+			lazyEnterBlk:  fn.WrapCoroV2RawBlock(enterRaw),
+			fastLpadBlk:   fastLpadBlk,
+		}
+		p.coroV2 = st
+
+		// Initialize defer state slots inside coro.BodyStart() so fast paths
+		// never touch deferHead/deferInUnw/deferRetIdx, then jump into slowEntry.
+		if funcHasDefer(f) {
+			st.initDeferSlots(b)
+		}
+		b.LLVMBuilder().CreateBr(fn.Block(slowEntry.Index).FirstLLVMBlock())
+
+		// Restore builder to function entry block (block 0) and attach fastLpad.
+		b.SetBlock(fn.Block(0))
+		fn.SetCoroV2Lpad(fastLpadBlk)
+		return
+	}
+
 	coro := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
 
 	lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.lpad")
@@ -631,6 +678,358 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 	}
 }
 
+// coroV2LazyEntryPlan finds an acyclic pure fast-path prefix starting at
+// f.Blocks[0] containing >=1 Return and a unique slow-path entry block
+// dominating all suspending/defer/loop blocks. When present, llvm.coro.begin
+// is placed in a pre-header before slowEntry so fast paths allocate zero frame.
+func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock) {
+	if f == nil || len(f.Blocks) < 2 {
+		return nil, nil
+	}
+	if f.Name() == "init" || strings.HasPrefix(f.Name(), "init$") {
+		return nil, nil
+	}
+	if p.pkg != nil && p.pkg.Path() == "main" && f.Name() == "main" {
+		return nil, nil
+	}
+	if p.functionUsesRecover(f) {
+		return nil, nil
+	}
+	// Walk the exact CFG emitted by compileBlock (all blocks reachable from
+	// Blocks[0] via Succs, without pruning constant branches since Async
+	// functions leave p.coroV2LiveBlocks == nil). This guarantees every LLVM
+	// CFG path leaving fastBlks passes exclusively through slowEntry.
+	n := len(f.Blocks)
+	reach := make([]bool, n)
+	rwork := []*ssa.BasicBlock{f.Blocks[0]}
+	reach[0] = true
+	for len(rwork) > 0 {
+		cur := rwork[len(rwork)-1]
+		rwork = rwork[:len(rwork)-1]
+		for _, succ := range cur.Succs {
+			if !reach[succ.Index] {
+				reach[succ.Index] = true
+				rwork = append(rwork, succ)
+			}
+		}
+	}
+	isSpecialRuntime := func(cv *ssa.Function) bool {
+		if cv == nil || cv.Pkg == nil || cv.Pkg.Pkg == nil {
+			return false
+		}
+		switch cv.Pkg.Pkg.Path() {
+		case "runtime", "github.com/xgo-dev/llgo/runtime/internal/lib/runtime",
+			"github.com/xgo-dev/llgo/runtime/internal/runtime":
+			switch cv.Name() {
+			case "Gosched", "coroV2Suspend", "Goexit":
+				return true
+			}
+		case "time", "github.com/xgo-dev/llgo/runtime/internal/lib/time":
+			if cv.Name() == "Sleep" {
+				return true
+			}
+		}
+		return false
+	}
+	blockIsPure := func(blk *ssa.BasicBlock) bool {
+		if blk == f.Recover || isBlockInLoop(blk) {
+			return false
+		}
+		for _, ins := range blk.Instrs {
+			switch iv := ins.(type) {
+			case *ssa.Defer, *ssa.RunDefers, *ssa.Send, *ssa.Select, *ssa.Panic, *ssa.Range:
+				// Exclude *ssa.Range because InitMapIter/InitStringIter captures the
+				// native stack address of a stack alloca into an SSA value that must
+				// survive across coro.begin into the loop header.
+				return false
+			case *ssa.UnOp:
+				if iv.Op == token.ARROW {
+					return false
+				}
+			case *ssa.Call:
+				if iv.Call.Method != nil {
+					return false
+				}
+				if p.funcKind(iv.Call.Value) == fnIgnore {
+					continue
+				}
+				switch cv := iv.Call.Value.(type) {
+				case *ssa.Builtin:
+					if cv.Name() == "recover" || cv.Name() == "ssa:deferstack" {
+						return false
+					}
+				case *ssa.Function:
+					if isSpecialRuntime(cv) {
+						return false
+					}
+					_, _, ftype := p.funcName(cv)
+					switch ftype {
+					case llgoAlloca, llgoAllocaCStr, llgoAllocaCStrs, llgoSigsetjmp:
+						return false
+					case goFunc:
+						if p.coroV2FuncIsAsync(cv) {
+							return false
+						}
+					}
+				default:
+					if _, ok := iv.Call.Value.Type().Underlying().(*types.Signature); ok {
+						if !p.type_(iv.Call.Value.Type(), llssa.InGo).IsFuncPtr() {
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	if !blockIsPure(f.Blocks[0]) {
+		return nil, nil
+	}
+	pure := make([]bool, n)
+	livePreds := make([]int, n)
+	for _, blk := range f.Blocks {
+		if !reach[blk.Index] {
+			continue
+		}
+		pure[blk.Index] = blockIsPure(blk)
+		for _, pred := range blk.Preds {
+			if reach[pred.Index] {
+				livePreds[blk.Index]++
+			}
+		}
+	}
+	if livePreds[0] != 0 {
+		return nil, nil
+	}
+
+	fastBlks := make([]bool, n)
+	fastSeen := make([]int, n)
+	fastBlks[0] = true
+	queue := []*ssa.BasicBlock{f.Blocks[0]}
+	hasFastRet := false
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if len(cur.Instrs) > 0 {
+			if _, ok := cur.Instrs[len(cur.Instrs)-1].(*ssa.Return); ok {
+				hasFastRet = true
+			}
+		}
+		for _, succ := range cur.Succs {
+			if !reach[succ.Index] {
+				continue
+			}
+			fastSeen[succ.Index]++
+			if !fastBlks[succ.Index] && pure[succ.Index] && fastSeen[succ.Index] == livePreds[succ.Index] {
+				fastBlks[succ.Index] = true
+				queue = append(queue, succ)
+			}
+		}
+	}
+	if !hasFastRet {
+		return nil, nil
+	}
+
+	var slowEntry *ssa.BasicBlock
+	for _, blk := range f.Blocks {
+		if !fastBlks[blk.Index] {
+			continue
+		}
+		for _, succ := range blk.Succs {
+			if !reach[succ.Index] || fastBlks[succ.Index] {
+				continue
+			}
+			if slowEntry == nil {
+				slowEntry = succ
+			} else if slowEntry != succ {
+				return nil, nil
+			}
+		}
+	}
+	if slowEntry == nil || slowEntry == f.Blocks[0] || slowEntry == f.Recover {
+		return nil, nil
+	}
+	// Soundness invariant for LLVM CoroSplit with lazy coro.begin:
+	// Any stack alloca (!v.Heap) defined in fastBlks whose address is taken
+	// (anything other than direct Load / Store-to-Addr) must have all transitive
+	// uses confined strictly inside fastBlks; otherwise a derived pointer or
+	// slice captured before coro.begin could dangle after the first suspend.
+	for _, blk := range f.Blocks {
+		if !fastBlks[blk.Index] {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			alloc, ok := ins.(*ssa.Alloc)
+			if !ok || alloc.Heap {
+				continue
+			}
+			if !p.coroV2FastAllocSafeAcrossCoroBegin(alloc, fastBlks) {
+				return nil, nil
+			}
+		}
+	}
+	return fastBlks, slowEntry
+}
+
+// coroV2FastAllocSafeAcrossCoroBegin reports whether a stack-local *ssa.Alloc
+// in fastBlks can never leak a derived stack address across coro.begin into
+// slowBlks. Either it is accessed solely via direct loads and stores (no
+// address escapes), or it neither escapes nor has any use outside fastBlks.
+func (p *context) coroV2FastAllocSafeAcrossCoroBegin(alloc *ssa.Alloc, fastBlks []bool) bool {
+	refs, ok := nonDebugReferrers(alloc)
+	if !ok {
+		return false
+	}
+	directOnly := true
+	for _, ref := range refs {
+		switch r := ref.(type) {
+		case *ssa.UnOp:
+			if r.Op != token.MUL || r.X != alloc {
+				directOnly = false
+			}
+		case *ssa.Store:
+			if r.Addr != alloc || r.Val == alloc {
+				directOnly = false
+			}
+		default:
+			directOnly = false
+		}
+	}
+	if directOnly {
+		return true
+	}
+	return coroV2ValueStaysInBlocks(alloc, fastBlks) && p.coroV2ValueDoesNotEscape(alloc, 0)
+}
+
+// coroV2ValueStaysInBlocks conservatively reports whether root and all values
+// transitively derived from it are used strictly within allowedBlks.
+func coroV2ValueStaysInBlocks(root ssa.Value, allowedBlks []bool) bool {
+	work := []ssa.Value{root}
+	seen := map[ssa.Value]bool{root: true}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		refs, ok := nonDebugReferrers(cur)
+		if !ok {
+			return false
+		}
+		for _, ref := range refs {
+			blk := ref.Block()
+			if blk == nil || blk.Index < 0 || blk.Index >= len(allowedBlks) || !allowedBlks[blk.Index] {
+				return false
+			}
+			switch r := ref.(type) {
+			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType, *ssa.Convert, *ssa.Phi:
+				if val, ok := r.(ssa.Value); ok && !seen[val] {
+					seen[val] = true
+					work = append(work, val)
+				}
+			case *ssa.Call:
+				// If the call returns a pointer/slice/interface/struct, trace its result too.
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.Store:
+				if r.Addr != cur || r.Val == cur {
+					return false
+				}
+			case *ssa.UnOp:
+				if r.Op != token.MUL || r.X != cur {
+					return false
+				}
+			case *ssa.BinOp:
+				if r.Op != token.EQL && r.Op != token.NEQ {
+					return false
+				}
+			case *ssa.Lookup:
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *context) coroV2BlockTarget(from, to *ssa.BasicBlock) llssa.BasicBlock {
+	if st := p.coroV2; st != nil && st.fastBlks != nil && st.fastBlks[from.Index] && to == st.lazySlowEntry {
+		return st.lazyEnterBlk
+	}
+	return p.fn.Block(to.Index)
+}
+
+// coroV2WireLazySlowPhi wires incoming edges for a *ssa.Phi in st.lazySlowEntry,
+// merging edges from st.fastBlks at the top of st.lazyEnterRaw (before coro.id)
+// and feeding the merged value into slowEntry from st.coro.BodyStart().
+func (p *context) coroV2WireLazySlowPhi(
+	b llssa.Builder,
+	st *coroV2FuncState,
+	v *ssa.Phi,
+	phi llssa.Phi,
+	phiTy llssa.Type,
+	live []bool,
+) {
+	preds := v.Block().Preds
+	edges := v.Edges
+	var fastPreds []*ssa.BasicBlock
+	var fastEdges []ssa.Value
+	var slowPreds []llssa.BasicBlock
+	var slowEdges []ssa.Value
+	for i, pred := range preds {
+		if live != nil && (!live[pred.Index] || !corov2.LiveEdge(pred, v.Block())) {
+			continue
+		}
+		if st.fastBlks[pred.Index] {
+			fastPreds = append(fastPreds, pred)
+			fastEdges = append(fastEdges, edges[i])
+		} else {
+			slowPreds = append(slowPreds, p.fn.Block(pred.Index))
+			slowEdges = append(slowEdges, edges[i])
+		}
+	}
+	inVals := make([]llvm.Value, 0, len(slowPreds)+1)
+	inBlks := make([]llvm.BasicBlock, 0, len(slowPreds)+1)
+	if len(fastPreds) == 1 {
+		fpBlk := p.fn.Block(fastPreds[0].Index)
+		p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+		b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
+		val := p.compileValue(b, fastEdges[0])
+		inVals = append(inVals, val.LLVMValue())
+		inBlks = append(inBlks, st.coro.BodyStart())
+	} else if len(fastPreds) > 1 {
+		ib := b.LLVMBuilder()
+		first := st.lazyEnterRaw.FirstInstruction()
+		if !first.IsNil() {
+			ib.SetInsertPointBefore(first)
+		} else {
+			ib.SetInsertPointAtEnd(st.lazyEnterRaw)
+		}
+		enterPhi := ib.CreatePHI(phiTy.LLVMType(), "corov2.enter.phi")
+		eVals := make([]llvm.Value, len(fastPreds))
+		eBlks := make([]llvm.BasicBlock, len(fastPreds))
+		p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+		for i, fp := range fastPreds {
+			fpBlk := p.fn.Block(fp.Index)
+			b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
+			eVals[i] = p.compileValue(b, fastEdges[i]).LLVMValue()
+			eBlks[i] = fpBlk.LastLLVMBlock()
+		}
+		enterPhi.AddIncoming(eVals, eBlks)
+		inVals = append(inVals, enterPhi)
+		inBlks = append(inBlks, st.coro.BodyStart())
+	}
+	p.fn.SetCoroV2Lpad(st.lpadBlk)
+	for i, spBlk := range slowPreds {
+		b.SetBlockEx(spBlk, llssa.BeforeLast, false)
+		inVals = append(inVals, p.compileValue(b, slowEdges[i]).LLVMValue())
+		inBlks = append(inBlks, spBlk.LastLLVMBlock())
+	}
+	if len(inVals) > 0 {
+		phi.LLVMValue().AddIncoming(inVals, inBlks)
+	}
+}
+
 func funcHasDefer(f *ssa.Function) bool {
 	live := corov2.LiveBlocks(f)
 	for _, blk := range f.Blocks {
@@ -690,6 +1089,13 @@ func (p *context) finishCoroV2Func(b llssa.Builder, f *ssa.Function) {
 		ib.CreateRet(llvm.ConstNull(ptrTy))
 		st.fn.SetCoroV2Lpad(llvm.BasicBlock{})
 		return
+	}
+	if !st.fastLpadBlk.IsNil() {
+		ib.SetInsertPointAtEnd(st.fastLpadBlk)
+		lpTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
+		lp := ib.CreateLandingPad(lpTy, 0, "corov2.fast.lp")
+		lp.SetCleanup(true)
+		ib.CreateRet(llvm.ConstNull(ptrTy))
 	}
 	i1Ty := prog.Bool().LLVMType()
 
@@ -1198,7 +1604,7 @@ func (p *context) coroV2Return(b llssa.Builder, v *ssa.Return) {
 	for i, r := range v.Results {
 		results[i] = p.compileValue(b, r)
 	}
-	if st.tailOnly {
+	if st.tailOnly || (st.fastBlks != nil && st.fastBlks[v.Block().Index]) {
 		b.EmitCoroV2TailReturn(st.fn, st.origSig, results)
 		return
 	}

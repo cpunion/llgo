@@ -177,7 +177,9 @@ func isKnownNonNilArrayBase(v llvm.Value) bool {
 		if fn := call.CalledValue().IsAFunction(); !fn.IsNil() {
 			switch fn.Name() {
 			case "github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU",
-				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ":
+				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ",
+				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocAtomicU",
+				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocAtomicZ":
 				return true
 			}
 		}
@@ -600,6 +602,7 @@ func (b Builder) MakeSlice(t Type, len, cap Expr) (ret Expr) {
 	dbgInstrf("MakeSlice %v, %v, %v\n", t.RawType(), len.impl, cap.impl)
 	prog := b.Prog
 	telem := prog.Index(t)
+	atomic := prog.CoroV2Enabled() && isCoroV2PointerFree(telem.RawType())
 	fn := "MakeSlice"
 	if prog.SizeOf(len.Type) > prog.SizeOf(prog.Int()) || prog.SizeOf(cap.Type) > prog.SizeOf(prog.Int()) {
 		fn = "MakeSlice64"
@@ -608,6 +611,9 @@ func (b Builder) MakeSlice(t Type, len, cap Expr) (ret Expr) {
 	} else {
 		len = b.FitIntSize(len)
 		cap = b.FitIntSize(cap)
+	}
+	if atomic {
+		fn += "Atomic"
 	}
 	ret = b.InlineCall(b.Pkg.rtFunc(fn), len, cap, prog.IntVal(prog.SizeOf(telem), prog.Int()))
 	ret.Type = t

@@ -11,6 +11,7 @@ type Timer struct {
 	arg      unsafe.Pointer
 	seq      uintptr
 	waitG    *G
+	ownerP   unsafe.Pointer // atomic *P currently owning this timer in its heap
 	heapIdx  int
 	active   bool
 }
@@ -124,7 +125,7 @@ func (s *Scheduler) StartSleep(g *G, durationNs int64, t *Timer) bool {
 		heapIdx:  -1,
 	}
 	g.ArmPark()
-	s.addTimer(t)
+	s.addTimer(g, t)
 	return false
 }
 
@@ -140,29 +141,61 @@ func (s *Scheduler) AfterFunc(durationNs, periodNs int64, fn func()) *Timer {
 		fn:       fn,
 		heapIdx:  -1,
 	}
-	s.addTimer(t)
+	s.addTimer(nil, t)
 	return t
 }
 
-func (s *Scheduler) syncNextTimerLocked() {
-	if len(s.timers.items) == 0 {
-		atomicStoreI64(&s.nextTimerNs, 0)
+func (p *P) syncNextTimerLocked() {
+	if len(p.timers.items) == 0 {
+		atomicStoreI64(&p.nextTimerNs, 0)
 		return
 	}
-	d := s.timers.items[0].deadline
+	d := p.timers.items[0].deadline
 	if d <= 0 {
 		d = 1
 	}
-	atomicStoreI64(&s.nextTimerNs, d)
+	atomicStoreI64(&p.nextTimerNs, d)
 }
 
-func (s *Scheduler) addTimer(t *Timer) {
-	s.timerMu.lock()
-	prevEarliest, hadPrev := s.timers.nextDeadline()
-	s.timers.push(t)
-	s.syncNextTimerLocked()
+func (s *Scheduler) pickTimerP(caller *G) *P {
+	if caller != nil && caller.curP != nil {
+		return caller.curP
+	}
+	if len(s.ps) == 1 {
+		return &s.ps[0]
+	}
+	idx := atomicAddU32(&s.timerRR, 1) % uint32(len(s.ps))
+	return &s.ps[idx]
+}
+
+func (s *Scheduler) hasAnyTimers() bool {
+	for i := range s.ps {
+		if atomicLoadI64(&s.ps[i].nextTimerNs) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) earliestTimerNs() int64 {
+	var earliest int64
+	for i := range s.ps {
+		if d := atomicLoadI64(&s.ps[i].nextTimerNs); d != 0 && (earliest == 0 || d < earliest) {
+			earliest = d
+		}
+	}
+	return earliest
+}
+
+func (s *Scheduler) addTimer(caller *G, t *Timer) {
+	p := s.pickTimerP(caller)
+	p.timerMu.lock()
+	prevEarliest, hadPrev := p.timers.nextDeadline()
+	atomicStorePtr(&t.ownerP, unsafe.Pointer(p))
+	p.timers.push(t)
+	p.syncNextTimerLocked()
 	wake := !hadPrev || t.deadline < prevEarliest
-	s.timerMu.unlock()
+	p.timerMu.unlock()
 	if wake {
 		s.wakeWorker(true)
 	}
@@ -173,13 +206,24 @@ func (s *Scheduler) StopTimer(t *Timer) bool {
 	if t == nil {
 		return false
 	}
-	s.timerMu.lock()
-	removed := s.timers.remove(t)
-	if removed {
-		s.syncNextTimerLocked()
+	for {
+		ptr := atomicLoadPtr(&t.ownerP)
+		if ptr == nil {
+			return false
+		}
+		owner := (*P)(ptr)
+		owner.timerMu.lock()
+		if atomicLoadPtr(&t.ownerP) == ptr {
+			removed := owner.timers.remove(t)
+			if removed {
+				atomicStorePtr(&t.ownerP, nil)
+				owner.syncNextTimerLocked()
+			}
+			owner.timerMu.unlock()
+			return removed
+		}
+		owner.timerMu.unlock()
 	}
-	s.timerMu.unlock()
-	return removed
 }
 
 // ResetTimer reschedules t to fire after durationNs. Returns true if t was active.
@@ -191,22 +235,7 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 		durationNs = 0
 	}
 	deadline := s.hooks.NowNs() + durationNs
-	s.timerMu.lock()
-	prevEarliest, hadPrev := s.timers.nextDeadline()
-	wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(s.timers.items)
-	if wasActive {
-		s.timers.update(t, deadline)
-	} else {
-		t.deadline = deadline
-		s.timers.push(t)
-	}
-	s.syncNextTimerLocked()
-	wake := !hadPrev || deadline < prevEarliest
-	s.timerMu.unlock()
-	if wake {
-		s.wakeWorker(true)
-	}
-	return wasActive
+	return s.scheduleTimer(nil, t, deadline, 0, nil, nil, nil, 0, false)
 }
 
 // ScheduleInlineTimer inserts or reschedules a caller-owned Timer struct to
@@ -216,28 +245,7 @@ func (s *Scheduler) ScheduleInlineTimer(t *Timer, deadlineNs, periodNs int64, fn
 	if t == nil {
 		return false
 	}
-	s.timerMu.lock()
-	prevEarliest, hadPrev := s.timers.nextDeadline()
-	t.period = periodNs
-	t.fn = fn
-	t.fnArg = nil
-	t.arg = nil
-	t.seq = 0
-	t.waitG = nil
-	wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(s.timers.items)
-	if wasActive {
-		s.timers.update(t, deadlineNs)
-	} else {
-		t.deadline = deadlineNs
-		s.timers.push(t)
-	}
-	s.syncNextTimerLocked()
-	wake := !hadPrev || deadlineNs < prevEarliest
-	s.timerMu.unlock()
-	if wake {
-		s.wakeWorker(true)
-	}
-	return wasActive
+	return s.scheduleTimer(nil, t, deadlineNs, periodNs, fn, nil, nil, 0, true)
 }
 
 // ScheduleInlineTimerArg inserts or reschedules a caller-owned Timer struct
@@ -247,83 +255,181 @@ func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64,
 	if t == nil {
 		return false
 	}
-	s.timerMu.lock()
-	prevEarliest, hadPrev := s.timers.nextDeadline()
-	t.period = periodNs
-	t.fn = nil
-	t.fnArg = fn
-	t.arg = arg
-	t.seq = seq
-	t.waitG = nil
-	wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(s.timers.items)
-	if wasActive {
-		s.timers.update(t, deadlineNs)
-	} else {
-		t.deadline = deadlineNs
-		s.timers.push(t)
-	}
-	s.syncNextTimerLocked()
-	wake := !hadPrev || deadlineNs < prevEarliest
-	s.timerMu.unlock()
-	if wake {
-		s.wakeWorker(true)
-	}
-	return wasActive
+	return s.scheduleTimer(nil, t, deadlineNs, periodNs, nil, fn, arg, seq, true)
 }
 
-func (s *Scheduler) fireDueTimers(p *P) int {
-	next := atomicLoadI64(&s.nextTimerNs)
-	if next == 0 {
-		return 0
+// ScheduleInlineTimerArgOn inserts or reschedules t on caller's local P when
+// available, avoiding cross-P timer lock contention on multi-P workloads.
+func (s *Scheduler) ScheduleInlineTimerArgOn(caller *G, t *Timer, deadlineNs, periodNs int64, fn func(unsafe.Pointer, uintptr), arg unsafe.Pointer, seq uintptr) bool {
+	if t == nil {
+		return false
 	}
-	now := s.hooks.NowNs()
-	if now < next {
-		return 0
-	}
-	var firedBuf [16]*Timer
-	firedN := 0
-	var firedOverflow []*Timer
+	return s.scheduleTimer(caller, t, deadlineNs, periodNs, nil, fn, arg, seq, true)
+}
 
-	s.timerMu.lock()
-	for len(s.timers.items) > 0 && s.timers.items[0].deadline <= now {
-		t := s.timers.pop()
+func (s *Scheduler) scheduleTimer(
+	caller *G,
+	t *Timer,
+	deadlineNs, periodNs int64,
+	fn func(),
+	fnArg func(unsafe.Pointer, uintptr),
+	arg unsafe.Pointer,
+	seq uintptr,
+	overwriteCB bool,
+) bool {
+	targetP := s.pickTimerP(caller)
+	for {
+		ptr := atomicLoadPtr(&t.ownerP)
+		if ptr != nil {
+			owner := (*P)(ptr)
+			owner.timerMu.lock()
+			if atomicLoadPtr(&t.ownerP) != ptr {
+				owner.timerMu.unlock()
+				continue
+			}
+			prevEarliest, hadPrev := owner.timers.nextDeadline()
+			if overwriteCB {
+				t.period = periodNs
+				t.fn = fn
+				t.fnArg = fnArg
+				t.arg = arg
+				t.seq = seq
+				t.waitG = nil
+			}
+			wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(owner.timers.items)
+			if wasActive {
+				owner.timers.update(t, deadlineNs)
+			} else {
+				t.deadline = deadlineNs
+				owner.timers.push(t)
+			}
+			owner.syncNextTimerLocked()
+			wake := !hadPrev || deadlineNs < prevEarliest
+			owner.timerMu.unlock()
+			if wake {
+				s.wakeWorker(true)
+			}
+			return wasActive
+		}
+		targetP.timerMu.lock()
+		if !atomicCasPtr(&t.ownerP, nil, unsafe.Pointer(targetP)) {
+			targetP.timerMu.unlock()
+			continue
+		}
+		prevEarliest, hadPrev := targetP.timers.nextDeadline()
+		if overwriteCB {
+			t.period = periodNs
+			t.fn = fn
+			t.fnArg = fnArg
+			t.arg = arg
+			t.seq = seq
+			t.waitG = nil
+		}
+		t.deadline = deadlineNs
+		targetP.timers.push(t)
+		targetP.syncNextTimerLocked()
+		wake := !hadPrev || deadlineNs < prevEarliest
+		targetP.timerMu.unlock()
+		if wake {
+			s.wakeWorker(true)
+		}
+		return false
+	}
+}
+
+type firedTimer struct {
+	waitG *G
+	fn    func()
+	fnArg func(unsafe.Pointer, uintptr)
+	arg   unsafe.Pointer
+	seq   uintptr
+}
+
+func (s *Scheduler) fireDueTimers(p *P, checkAll bool) int {
+	var now int64
+	fired := 0
+	if next := atomicLoadI64(&p.nextTimerNs); next != 0 {
+		now = s.hooks.NowNs()
+		if now >= next {
+			fired += s.fireDueTimersOnP(p, p, now)
+		}
+	}
+	if !checkAll || len(s.ps) <= 1 {
+		return fired
+	}
+	for i := range s.ps {
+		other := &s.ps[i]
+		if other == p {
+			continue
+		}
+		next := atomicLoadI64(&other.nextTimerNs)
+		if next == 0 {
+			continue
+		}
+		if now == 0 {
+			now = s.hooks.NowNs()
+		}
+		if now >= next {
+			fired += s.fireDueTimersOnP(p, other, now)
+		}
+	}
+	return fired
+}
+
+func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
+	var firedBuf [16]firedTimer
+	firedN := 0
+	var firedOverflow []firedTimer
+
+	owner.timerMu.lock()
+	for len(owner.timers.items) > 0 && owner.timers.items[0].deadline <= now {
+		t := owner.timers.pop()
+		ft := firedTimer{
+			waitG: t.waitG,
+			fn:    t.fn,
+			fnArg: t.fnArg,
+			arg:   t.arg,
+			seq:   t.seq,
+		}
 		if t.period > 0 {
 			nextDue := t.deadline + t.period
 			if nextDue <= now {
 				nextDue = now + t.period
 			}
 			t.deadline = nextDue
-			s.timers.push(t)
+			owner.timers.push(t)
+		} else {
+			atomicStorePtr(&t.ownerP, nil)
 		}
 		if firedN < len(firedBuf) {
-			firedBuf[firedN] = t
+			firedBuf[firedN] = ft
 			firedN++
 		} else {
-			firedOverflow = append(firedOverflow, t)
+			firedOverflow = append(firedOverflow, ft)
 		}
 	}
-	s.syncNextTimerLocked()
-	s.timerMu.unlock()
+	owner.syncNextTimerLocked()
+	owner.timerMu.unlock()
 
 	for i := 0; i < firedN; i++ {
-		t := firedBuf[i]
-		if t.waitG != nil {
-			s.Ready(t.waitG, nil)
+		ft := firedBuf[i]
+		if ft.waitG != nil {
+			s.readyOnP(ft.waitG, runner)
 		}
-		if t.fnArg != nil {
-			t.fnArg(t.arg, t.seq)
-		} else if t.fn != nil {
-			t.fn()
+		if ft.fnArg != nil {
+			ft.fnArg(ft.arg, ft.seq)
+		} else if ft.fn != nil {
+			ft.fn()
 		}
 	}
-	for _, t := range firedOverflow {
-		if t.waitG != nil {
-			s.Ready(t.waitG, nil)
+	for _, ft := range firedOverflow {
+		if ft.waitG != nil {
+			s.readyOnP(ft.waitG, runner)
 		}
-		if t.fnArg != nil {
-			t.fnArg(t.arg, t.seq)
-		} else if t.fn != nil {
-			t.fn()
+		if ft.fnArg != nil {
+			ft.fnArg(ft.arg, ft.seq)
+		} else if ft.fn != nil {
+			ft.fn()
 		}
 	}
 	return firedN + len(firedOverflow)

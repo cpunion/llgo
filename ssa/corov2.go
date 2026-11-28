@@ -73,6 +73,15 @@ func (b Builder) LLVMBuilder() llvm.Builder { return b.impl }
 // FirstLLVMBlock returns the first underlying LLVM basic block of a logical block.
 func (b BasicBlock) FirstLLVMBlock() llvm.BasicBlock { return b.first }
 
+// LastLLVMBlock returns the current tail LLVM basic block of a logical block.
+func (b BasicBlock) LastLLVMBlock() llvm.BasicBlock { return b.last }
+
+// WrapCoroV2RawBlock wraps a raw LLVM basic block as a logical BasicBlock so
+// Jump/If helpers can branch directly to synthetic coroutine entry blocks.
+func (fn Function) WrapCoroV2RawBlock(blk llvm.BasicBlock) BasicBlock {
+	return &aBasicBlock{first: blk, last: blk, fn: fn, idx: -1}
+}
+
 // SetCoroV2RawBlock positions b at raw LLVM block blk and updates b.blk.last.
 func (b Builder) SetCoroV2RawBlock(blk llvm.BasicBlock) {
 	if b.blk != nil {
@@ -121,7 +130,7 @@ func (p Program) coroV2SelectStateStorageType() llvm.Type {
 }
 
 func (p Program) coroV2TimerStorageType() llvm.Type {
-	return llvm.ArrayType(p.Uintptr().ll, 12)
+	return llvm.ArrayType(p.Uintptr().ll, 14)
 }
 
 // CoroV2Builder manages LLVM 22 presplitcoroutine IR construction for one
@@ -141,7 +150,8 @@ type CoroV2Builder struct {
 	faultJmpArmed llvm.Value // optional alloca i1: true when g.FaultJmp was pushed
 	savedFaultJmp llvm.Value // optional alloca ptr: previous g.FaultJmp
 
-	entryBlk   llvm.BasicBlock
+	allocaBlk  llvm.BasicBlock // function entry block where static allocas live
+	entryBlk   llvm.BasicBlock // block containing llvm.coro.id / alloc / begin
 	bodyStart  llvm.BasicBlock
 	suspendBlk llvm.BasicBlock
 	cleanupBlk llvm.BasicBlock
@@ -498,12 +508,21 @@ func (p Package) constGoString(s string) llvm.Value {
 	if len(s) == 0 {
 		dataPtr = llvm.ConstNull(ptrTy)
 	} else {
-		strConst := prog.ctx.ConstString(s, false)
-		g := llvm.AddGlobal(p.mod, strConst.Type(), ".corov2.str")
-		g.SetInitializer(strConst)
-		g.SetGlobalConstant(true)
-		g.SetLinkage(llvm.PrivateLinkage)
-		dataPtr = g
+		if p.coroV2Strs == nil {
+			p.coroV2Strs = make(map[string]llvm.Value, 16)
+		}
+		if cached, ok := p.coroV2Strs[s]; ok {
+			dataPtr = cached
+		} else {
+			strConst := prog.ctx.ConstString(s, false)
+			g := llvm.AddGlobal(p.mod, strConst.Type(), ".corov2.str")
+			g.SetInitializer(strConst)
+			g.SetGlobalConstant(true)
+			g.SetUnnamedAddr(true)
+			g.SetLinkage(llvm.PrivateLinkage)
+			p.coroV2Strs[s] = g
+			dataPtr = g
+		}
 	}
 	return prog.ctx.ConstStruct([]llvm.Value{
 		dataPtr,
@@ -512,8 +531,27 @@ func (p Package) constGoString(s string) llvm.Value {
 }
 
 // BeginCoroV2 initializes fn as an LLVM 22 presplitcoroutine with eager start
-// and null-on-sync-return semantics.
+// and null-on-sync-return semantics starting at the current insert block.
 func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm.Value, attachPersonality bool) *CoroV2Builder {
+	cur := b.impl.GetInsertBlock()
+	return b.beginCoroV2(fn, cur, cur, gParam, resParam, descGlobal, attachPersonality, true)
+}
+
+// BeginCoroV2At initializes fn as a lazy presplitcoroutine whose static allocas
+// live in funcEntryBlk while llvm.coro.id/alloc/begin execute only upon entering
+// coroEnterBlk. Fast-path returns in blocks before coroEnterBlk pay zero frame
+// allocation or cleanup cost.
+func (b Builder) BeginCoroV2At(
+	fn Function, funcEntryBlk, coroEnterBlk llvm.BasicBlock,
+	gParam, resParam Expr, descGlobal llvm.Value, attachPersonality bool,
+) *CoroV2Builder {
+	return b.beginCoroV2(fn, funcEntryBlk, coroEnterBlk, gParam, resParam, descGlobal, attachPersonality, false)
+}
+
+func (b Builder) beginCoroV2(
+	fn Function, funcEntryBlk, entryBlk llvm.BasicBlock,
+	gParam, resParam Expr, descGlobal llvm.Value, attachPersonality bool, updateCurBlk bool,
+) *CoroV2Builder {
 	prog := b.Prog
 	ctx := prog.ctx
 
@@ -528,7 +566,7 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 		fn.impl.SetPersonality(pers)
 	}
 
-	entryBlk := b.impl.GetInsertBlock()
+	b.impl.SetInsertPointAtEnd(entryBlk)
 	allocBlk := ctx.AddBasicBlock(fn.impl, "corov2.alloc")
 	allocFastBlk := ctx.AddBasicBlock(fn.impl, "corov2.alloc.fast")
 	allocSlowBlk := ctx.AddBasicBlock(fn.impl, "corov2.alloc.slow")
@@ -544,9 +582,21 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 	i32Ty := prog.tyInt32()
 	nullPtr := llvm.ConstNull(ptrTy)
 
-	resumedSlot := b.impl.CreateAlloca(i1Ty, "corov2.resumed")
+	allocaAtEntry := func(ty llvm.Type, name string) llvm.Value {
+		first := funcEntryBlk.FirstInstruction()
+		if !first.IsNil() {
+			b.impl.SetInsertPointBefore(first)
+		} else {
+			b.impl.SetInsertPointAtEnd(funcEntryBlk)
+		}
+		v := b.impl.CreateAlloca(ty, name)
+		b.impl.SetInsertPointAtEnd(entryBlk)
+		return v
+	}
+
+	resumedSlot := allocaAtEntry(i1Ty, "corov2.resumed")
+	frameSlot := allocaAtEntry(prog.coroV2FrameType(), "corov2.frame")
 	b.impl.CreateStore(llvm.ConstInt(i1Ty, 0, false), resumedSlot)
-	frameSlot := b.impl.CreateAlloca(prog.coroV2FrameType(), "corov2.frame")
 
 	id := b.coroV2Intrinsic(
 		"llvm.coro.id",
@@ -623,6 +673,7 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 		handle:      hdl,
 		resumedSlot: resumedSlot,
 		frameSlot:   frameSlot,
+		allocaBlk:   funcEntryBlk,
 		entryBlk:    entryBlk,
 		bodyStart:   bodyStart,
 		suspendBlk:  suspendBlk,
@@ -650,10 +701,13 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 	b.impl.CreateCondBr(needYield, slowYieldBlk, bodyStart)
 
 	b.impl.SetInsertPointAtEnd(slowYieldBlk)
+	savedBlk := b.blk
+	b.blk = nil
 	c.EmitYield(0)
+	b.blk = savedBlk
 	b.impl.CreateBr(bodyStart)
 
-	if b.blk != nil {
+	if updateCurBlk && b.blk != nil {
 		b.blk.last = bodyStart
 	}
 	b.impl.SetInsertPointAtEnd(bodyStart)
@@ -816,15 +870,19 @@ func (c *CoroV2Builder) EmitClearPendingRecover() {
 	b.impl.CreateStore(llvm.ConstInt(i8Ty, 0, false), ptr)
 }
 
-// EntryAlloca inserts a static alloca at the very beginning of the coroutine's
+// EntryAlloca inserts a static alloca at the very beginning of the function's
 // entry block (strictly before llvm.coro.id), guaranteeing CoroSplit safety.
 func (c *CoroV2Builder) EntryAlloca(ty llvm.Type, name string) llvm.Value {
 	savedBlk := c.b.impl.GetInsertBlock()
-	first := c.entryBlk.FirstInstruction()
+	targetBlk := c.allocaBlk
+	if targetBlk.IsNil() {
+		targetBlk = c.entryBlk
+	}
+	first := targetBlk.FirstInstruction()
 	if !first.IsNil() {
 		c.b.impl.SetInsertPointBefore(first)
 	} else {
-		c.b.impl.SetInsertPointAtEnd(c.entryBlk)
+		c.b.impl.SetInsertPointAtEnd(targetBlk)
 	}
 	v := c.b.impl.CreateAlloca(ty, name)
 	if !savedBlk.IsNil() {
@@ -1897,7 +1955,8 @@ func (p Package) EmitCoroV2ResumeDestroyHelpers() {
 }
 
 // EmitCoroV2MainTask builds the root Async coroutine runtime.main$async
-// that awaits each package init$async, main.init$async, and main.main$async.
+// that awaits each package init$async, main.init$async, and main.main$async
+// via a compact constant function table and a single suspend loop.
 func (p Package) EmitCoroV2MainTask(inits []string, mainInitName, mainMainName string) Function {
 	fn := p.NewCoroV2Func("runtime.main$async", NoArgsNoRet, nil, false)
 	fn.MakeBlocks(1)
@@ -1908,28 +1967,71 @@ func (p Package) EmitCoroV2MainTask(inits []string, mainInitName, mainMainName s
 	desc := p.EmitCoroV2FrameDesc("runtime.main", "<runtime>")
 	c := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
 
-	unwindBlk := p.Prog.ctx.AddBasicBlock(fn.impl, "corov2.main.unwind")
-	lpadBlk := p.Prog.ctx.AddBasicBlock(fn.impl, "corov2.main.lpad")
+	ctx := p.Prog.ctx
+	ptrTy := p.Prog.VoidPtr().ll
+	i32Ty := p.Prog.tyInt32()
+	unwindBlk := ctx.AddBasicBlock(fn.impl, "corov2.main.unwind")
+	lpadBlk := ctx.AddBasicBlock(fn.impl, "corov2.main.lpad")
 	fn.SetCoroV2Lpad(lpadBlk)
 
 	asyncNoArgTy := p.Prog.FuncDecl(CoroV2AsyncSig(NoArgsNoRet), InGo).ll
-	callAsyncInit := func(sym string) {
-		callee := p.NewCoroV2Func(sym, NoArgsNoRet, nil, false)
-		c.EmitCallAsync(callee.impl, asyncNoArgTy, llvm.Value{}, NoArgsNoRet, nil, 0, unwindBlk)
-	}
+	var syms []string
 	for _, initSym := range inits {
-		callAsyncInit(initSym + "$async")
+		syms = append(syms, initSym+"$async")
 	}
 	if mainInitName != "" {
-		callAsyncInit(mainInitName + "$async")
+		syms = append(syms, mainInitName+"$async")
 	}
 	if mainMainName != "" {
-		callAsyncInit(mainMainName + "$async")
+		syms = append(syms, mainMainName+"$async")
+	}
+	if len(syms) > 0 {
+		elems := make([]llvm.Value, len(syms))
+		for i, sym := range syms {
+			elems[i] = p.NewCoroV2Func(sym, NoArgsNoRet, nil, false).impl
+		}
+		tblVal := llvm.ConstArray(ptrTy, elems)
+		tblGlobal := llvm.AddGlobal(p.mod, tblVal.Type(), ".corov2.main.tasks")
+		tblGlobal.SetInitializer(tblVal)
+		tblGlobal.SetGlobalConstant(true)
+		tblGlobal.SetLinkage(llvm.PrivateLinkage)
+
+		idxSlot := c.EntryAlloca(i32Ty, "corov2.main.idx")
+		b.impl.CreateStore(llvm.ConstInt(i32Ty, 0, false), idxSlot)
+
+		loopHdr := ctx.AddBasicBlock(fn.impl, "corov2.main.loop")
+		loopBody := ctx.AddBasicBlock(fn.impl, "corov2.main.body")
+		loopDone := ctx.AddBasicBlock(fn.impl, "corov2.main.done")
+		b.impl.CreateBr(loopHdr)
+
+		b.impl.SetInsertPointAtEnd(loopHdr)
+		idxVal := b.impl.CreateLoad(i32Ty, idxSlot, "corov2.main.i")
+		more := b.impl.CreateICmp(llvm.IntULT, idxVal, llvm.ConstInt(i32Ty, uint64(len(syms)), false), "corov2.main.more")
+		b.impl.CreateCondBr(more, loopBody, loopDone)
+
+		b.impl.SetInsertPointAtEnd(loopBody)
+		if b.blk != nil {
+			b.blk.last = loopBody
+		}
+		nextIdx := b.impl.CreateAdd(idxVal, llvm.ConstInt(i32Ty, 1, false), "corov2.main.next")
+		b.impl.CreateStore(nextIdx, idxSlot)
+		slotPtr := b.impl.CreateInBoundsGEP(tblVal.Type(), tblGlobal, []llvm.Value{
+			llvm.ConstInt(i32Ty, 0, false),
+			idxVal,
+		}, "corov2.main.fnptr")
+		callee := b.impl.CreateLoad(ptrTy, slotPtr, "corov2.main.fn")
+		c.EmitCallAsync(callee, asyncNoArgTy, llvm.Value{}, NoArgsNoRet, nil, 0, unwindBlk)
+		b.impl.CreateBr(loopHdr)
+
+		b.impl.SetInsertPointAtEnd(loopDone)
+		if b.blk != nil {
+			b.blk.last = loopDone
+		}
 	}
 	c.EmitReturn(llvm.Value{})
 
 	b.impl.SetInsertPointAtEnd(lpadBlk)
-	lpTy := p.Prog.ctx.StructType([]llvm.Type{p.Prog.VoidPtr().ll, p.Prog.tyInt32()}, false)
+	lpTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
 	lp := b.impl.CreateLandingPad(lpTy, 0, "lp")
 	lp.SetCleanup(true)
 	b.impl.CreateBr(unwindBlk)
@@ -1948,6 +2050,11 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 	mod.SetDataLayout(prog.DataLayout())
 	mod.SetTarget(prog.Target().Spec().Triple)
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+			if !fn.IsDeclaration() && llvm.VerifyFunction(fn, llvm.ReturnStatusAction) != nil {
+				return fmt.Errorf("verify module before corov2 split (in %s): %w", fn.Name(), err)
+			}
+		}
 		return fmt.Errorf("verify module before corov2 split: %w", err)
 	}
 	pbo := llvm.NewPassBuilderOptions()
@@ -1991,7 +2098,7 @@ func (b Builder) shouldEmitCoroV2Invoke(fn Expr) bool {
 	if strings.HasPrefix(name, PkgRuntime+".") {
 		short := strings.TrimPrefix(name, PkgRuntime+".")
 		switch short {
-		case "AllocZ", "AllocU", "AllocRoot", "FreeRoot", "New", "NewArray",
+		case "AllocZ", "AllocU", "AllocAtomicZ", "AllocAtomicU", "AllocRoot", "FreeRoot", "New", "NewArray",
 			"Sigsetjmp", "Setjmp",
 			"NewItab", "IfacePtrData", "strequal",
 			"memequal", "memequal0", "memequal8", "memequal16", "memequal32",

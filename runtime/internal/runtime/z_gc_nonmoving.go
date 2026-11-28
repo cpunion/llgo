@@ -42,6 +42,10 @@ func AllocAtomicU(size uintptr) unsafe.Pointer {
 	return AllocU(size)
 }
 
+func AllocAtomicZ(size uintptr) unsafe.Pointer {
+	return AllocZ(size)
+}
+
 func AllocZ(size uintptr) unsafe.Pointer {
 	return AllocU(size)
 }

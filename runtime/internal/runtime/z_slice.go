@@ -99,6 +99,45 @@ func SliceAppend(src Slice, data unsafe.Pointer, num, etSize int) Slice {
 	return src
 }
 
+// SliceAppendAtomic appends pointer-free element data, allocating new backing
+// storage via AllocAtomicU (unscanned by BDWGC) and zeroing only the unused
+// capacity tail beyond the copied and appended bytes.
+func SliceAppendAtomic(src Slice, data unsafe.Pointer, num, etSize int) Slice {
+	oldLen := src.len
+	newLen := oldLen + num
+	if newLen < 0 {
+		panicgrowslicelen()
+	}
+	if newLen > src.cap {
+		newCap := nextslicecap(newLen, src.cap)
+		mem, overflow := math.MulUintptr(uintptr(etSize), uintptr(newCap))
+		if overflow || mem > maxAlloc {
+			panicgrowslicelen()
+		}
+		p := AllocAtomicU(mem)
+		oldBytes := uintptr(oldLen) * uintptr(etSize)
+		if oldBytes != 0 {
+			c.Memcpy(p, src.data, oldBytes)
+		}
+		addBytes := uintptr(num) * uintptr(etSize)
+		if addBytes != 0 {
+			c.Memcpy(unsafe.Add(p, oldBytes), data, addBytes)
+		}
+		if tailStart := oldBytes + addBytes; mem > tailStart {
+			c.Memset(unsafe.Add(p, tailStart), 0, mem-tailStart)
+		}
+		src.data = p
+		src.cap = newCap
+		src.len = newLen
+		return src
+	}
+	src.len = newLen
+	if etSize != 0 && num != 0 {
+		c.Memcpy(unsafe.Add(src.data, uintptr(oldLen)*uintptr(etSize)), data, uintptr(num)*uintptr(etSize))
+	}
+	return src
+}
+
 // GrowSlice grows slice and returns the grown slice.
 func GrowSlice(src Slice, num, etSize int) Slice {
 	oldLen := src.len
@@ -180,6 +219,19 @@ func MakeSlice(len, cap int, etSize int) Slice {
 		panicmakeslicecap()
 	}
 	return Slice{AllocZ(mem), len, cap}
+}
+
+// MakeSliceAtomic allocates a zeroed pointer-free slice (unscanned by BDWGC).
+func MakeSliceAtomic(len, cap int, etSize int) Slice {
+	mem, overflow := math.MulUintptr(uintptr(etSize), uintptr(cap))
+	if overflow || mem > maxAlloc || len < 0 || len > cap {
+		mem, overflow := math.MulUintptr(uintptr(etSize), uintptr(len))
+		if overflow || mem > maxAlloc || len < 0 {
+			panicmakeslicelen()
+		}
+		panicmakeslicecap()
+	}
+	return Slice{AllocAtomicZ(mem), len, cap}
 }
 
 func panicmakeslicelen() {

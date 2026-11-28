@@ -1095,7 +1095,14 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	}
 	var instrs = block.Instrs[n:]
 	b.SetBlock(ret)
-	if block.Index == 0 {
+	if st := p.coroV2; st != nil && st.fastBlks != nil {
+		if st.fastBlks[block.Index] {
+			fn.SetCoroV2Lpad(st.fastLpadBlk)
+		} else {
+			fn.SetCoroV2Lpad(st.lpadBlk)
+		}
+	}
+	if block.Index == 0 && p.coroV2 == nil {
 		p.prepareImplicitDeferResults(b, block.Parent())
 	}
 	if block.Index == 0 && p.functionUsesRecover(block.Parent()) && p.coroV2 == nil {
@@ -1492,10 +1499,10 @@ func isBlockInLoop(blk *ssa.BasicBlock) bool {
 }
 
 // isCoroV2NonEscapingAlloc performs a conservative escape check for non-loop
-// local allocations (up to 256 bytes) when corov2 is enabled, tracing up to
-// two intra-package static callee hops. Eliminates heap allocations for
-// strictly local addressable values such as sync/atomic.Value.Load/Store,
-// bytes.TrimLeft's asciiSet, and map_fast* key locals without risking
+// local allocations (up to 512 bytes) when corov2 is enabled, tracing up to
+// two static Plain callee hops. Eliminates heap allocations for strictly local
+// addressable values such as sync/atomic.Value.Load/Store, bytes.TrimLeft's
+// asciiSet, small local buffers, and map_fast* key locals without risking
 // loop-aliasing or pointer escape.
 func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 	if !v.Heap || !p.prog.CoroV2Enabled() || (p.coroV2 != nil && p.coroV2.tailOnly) {
@@ -1505,13 +1512,65 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 	if fn == nil || len(fn.Blocks) == 0 || isBlockInLoop(v.Block()) {
 		return false
 	}
-	if sz := p.prog.SizeOf(elem); sz == 0 || sz > 256 {
+	if sz := p.prog.SizeOf(elem); sz == 0 || sz > 512 {
 		return false
 	}
-	return coroV2ValueDoesNotEscape(v, fn.Pkg, 0)
+	if st := p.coroV2; st != nil && st.fastBlks != nil && st.fastBlks[v.Block().Index] {
+		if !coroV2ValueStaysInBlocks(v, st.fastBlks) {
+			return false
+		}
+	}
+	return p.coroV2ValueDoesNotEscape(v, 0)
 }
 
-func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) bool {
+// tryCoroV2StackMakeSlice stack-allocates a non-loop, constant-len/cap
+// MakeSlice (<= 512 bytes) whose slice value provably does not escape.
+func (p *context) tryCoroV2StackMakeSlice(b llssa.Builder, v *ssa.MakeSlice, t llssa.Type) (llssa.Expr, bool) {
+	if !p.prog.CoroV2Enabled() || (p.coroV2 != nil && p.coroV2.tailOnly) {
+		return llssa.Nil, false
+	}
+	if isBlockInLoop(v.Block()) {
+		return llssa.Nil, false
+	}
+	cLen, okLen := v.Len.(*ssa.Const)
+	cCap, okCap := v.Cap.(*ssa.Const)
+	if !okLen || !okCap || cLen.Value == nil || cCap.Value == nil {
+		return llssa.Nil, false
+	}
+	nLen, ok1 := constant.Int64Val(cLen.Value)
+	nCap, ok2 := constant.Int64Val(cCap.Value)
+	if !ok1 || !ok2 || nLen < 0 || nCap <= 0 || nLen > nCap {
+		return llssa.Nil, false
+	}
+	sliceTy, ok := v.Type().Underlying().(*types.Slice)
+	if !ok {
+		return llssa.Nil, false
+	}
+	elemTy := p.type_(sliceTy.Elem(), llssa.InGo)
+	elemSz := p.prog.SizeOf(elemTy)
+	if elemSz == 0 || uint64(nCap) > 512/uint64(elemSz) {
+		return llssa.Nil, false
+	}
+	if st := p.coroV2; st != nil && st.fastBlks != nil && st.fastBlks[v.Block().Index] {
+		if !coroV2ValueStaysInBlocks(v, st.fastBlks) {
+			return llssa.Nil, false
+		}
+	}
+	if !p.coroV2ValueDoesNotEscape(v, 0) {
+		return llssa.Nil, false
+	}
+	arrTy := p.type_(types.NewArray(sliceTy.Elem(), nCap), llssa.InGo)
+	arr := b.Alloc(arrTy, false)
+	var high llssa.Expr
+	if nLen != nCap {
+		high = p.prog.IntVal(uint64(nLen), p.prog.Int())
+	}
+	ret := b.Slice(arr, llssa.Nil, high, llssa.Nil)
+	ret.Type = t
+	return ret, true
+}
+
+func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int) bool {
 	work := []ssa.Value{root}
 	seen := map[ssa.Value]bool{root: true}
 	for len(work) > 0 {
@@ -1547,6 +1606,17 @@ func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) b
 					seen[r] = true
 					work = append(work, r)
 				}
+			case *ssa.Phi:
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.Lookup:
+				// Map lookup using local key or map does not escape cur.
+			case *ssa.Range:
+				if r.X != cur {
+					return false
+				}
 			case *ssa.ChangeType:
 				if r.X != cur {
 					return false
@@ -1558,6 +1628,11 @@ func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) b
 			case *ssa.Convert:
 				if r.X != cur {
 					return false
+				}
+				// string([]byte / []rune) copies bytes into a new string;
+				// cur itself does not escape.
+				if rt, ok := r.Type().Underlying().(*types.Basic); ok && rt.Kind() == types.String {
+					continue
 				}
 				// Only allow pointer-to-pointer / unsafe.Pointer conversions;
 				// reject conversions to uintptr which could hide pointer escapes.
@@ -1592,6 +1667,14 @@ func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) b
 				if r.Call.IsInvoke() {
 					return false
 				}
+				if bi, ok := r.Call.Value.(*ssa.Builtin); ok {
+					switch bi.Name() {
+					case "len", "cap", "copy":
+						continue
+					default:
+						return false
+					}
+				}
 				callee := r.Call.StaticCallee()
 				if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
 					return false
@@ -1610,11 +1693,11 @@ func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) b
 				case pkgPath == "github.com/xgo-dev/llgo/runtime/internal/clite" && (name == "Memcmp" || name == "Memset" || name == "Memcpy" || name == "Memmove"):
 					// Pure C memory leaf ops: pointer never escapes.
 				default:
-					// Bounded intra-package static callee check: if cur is only
-					// passed as argument(s) to a same-package function whose
-					// corresponding parameter(s) never escape (and aren't returned),
-					// cur stays non-escaping (e.g. bytes.trimLeftASCII(&as)).
-					if depth >= 2 || callee.Pkg != rootPkg || len(callee.Blocks) == 0 {
+					// Bounded static Plain callee check (intra- or cross-package):
+					// if cur is only passed as argument(s) to a loaded Plain function
+					// whose corresponding parameter(s) never escape (and aren't returned),
+					// cur stays non-escaping (e.g. bytes.trimLeftASCII, encoding/binary).
+					if depth >= 2 || len(callee.Blocks) == 0 || p.coroV2FuncIsAsync(callee) {
 						return false
 					}
 					if r.Call.Value == cur {
@@ -1627,7 +1710,7 @@ func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) b
 						if idx >= len(callee.Params) {
 							return false
 						}
-						if !coroV2ValueDoesNotEscape(callee.Params[idx], rootPkg, depth+1) {
+						if !p.coroV2ValueDoesNotEscape(callee.Params[idx], depth+1) {
 							return false
 						}
 					}
@@ -1765,22 +1848,38 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 }
 
 func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
-	phi := b.Phi(p.type_(v.Type(), llssa.InGo))
+	phiTy := p.type_(v.Type(), llssa.InGo)
+	phi := b.Phi(phiTy)
 	ret = phi.Expr
 	live := p.coroV2LiveBlocks
+	st := p.coroV2
+	isLazySlow := st != nil && st.fastBlks != nil && v.Block() == st.lazySlowEntry
 	p.phis = append(p.phis, func() {
+		if isLazySlow {
+			p.coroV2WireLazySlowPhi(b, st, v, phi, phiTy, live)
+			return
+		}
 		preds := v.Block().Preds
 		edges := v.Edges
 		bblks := make([]llssa.BasicBlock, 0, len(preds))
+		livePreds := make([]*ssa.BasicBlock, 0, len(preds))
 		liveEdges := make([]ssa.Value, 0, len(preds))
 		for i, pred := range preds {
 			if live != nil && (!live[pred.Index] || !corov2.LiveEdge(pred, v.Block())) {
 				continue
 			}
 			bblks = append(bblks, p.fn.Block(pred.Index))
+			livePreds = append(livePreds, pred)
 			liveEdges = append(liveEdges, edges[i])
 		}
 		phi.AddIncoming(b, bblks, func(i int, blk llssa.BasicBlock) llssa.Expr {
+			if st != nil && st.fastBlks != nil {
+				if st.fastBlks[livePreds[i].Index] {
+					p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+				} else {
+					p.fn.SetCoroV2Lpad(st.lpadBlk)
+				}
+			}
 			b.SetBlockEx(blk, llssa.BeforeLast, false)
 			return p.compileValue(b, liveEdges[i])
 		})
@@ -2110,6 +2209,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		ret = b.MakeInterface(t, x)
 	case *ssa.MakeSlice:
 		t := p.type_(v.Type(), llssa.InGo)
+		if localSlice, ok := p.tryCoroV2StackMakeSlice(b, v, t); ok {
+			ret = localSlice
+			break
+		}
 		nLen := p.compileValue(b, v.Len)
 		nCap := p.compileValue(b, v.Cap)
 		ret = b.MakeSlice(t, nLen, nCap)
@@ -2522,9 +2625,8 @@ func (p *context) assertNilDerefBase(b llssa.Builder, addr ssa.Value) {
 }
 
 func (p *context) jumpTo(v *ssa.Jump) llssa.BasicBlock {
-	fn := p.fn
 	succs := v.Block().Succs
-	return fn.Block(succs[0].Index)
+	return p.coroV2BlockTarget(v.Block(), succs[0])
 }
 
 func (p *context) getDebugLocScope(v *ssa.Function, pos token.Pos) *types.Scope {
@@ -2641,17 +2743,16 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		b.Return(results...)
 	case *ssa.If:
 		p.coroV2MaybePreemptBackEdge(v.Block(), v.Pos())
-		fn := p.fn
 		succs := v.Block().Succs
 		if p.coroV2LiveBlocks != nil {
 			if idx, ok := corov2.LiveIfTarget(v.Cond); ok {
-				b.Jump(fn.Block(succs[idx].Index))
+				b.Jump(p.coroV2BlockTarget(v.Block(), succs[idx]))
 				return
 			}
 		}
 		cond := p.compileValue(b, v.Cond)
-		thenb := fn.Block(succs[0].Index)
-		elseb := fn.Block(succs[1].Index)
+		thenb := p.coroV2BlockTarget(v.Block(), succs[0])
+		elseb := p.coroV2BlockTarget(v.Block(), succs[1])
 		b.If(cond, thenb, elseb)
 	case *ssa.MapUpdate:
 		m := p.compileValue(b, v.Map)

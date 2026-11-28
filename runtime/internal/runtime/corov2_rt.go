@@ -104,7 +104,7 @@ func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64, gen u
 	}
 	h.Deadline = deadlineNs
 	h.periodic = periodNs > 0
-	return coroSched.ScheduleInlineTimerArg(&h.timer, deadlineNs, periodNs, coroV2TimerFiredCB, unsafe.Pointer(h), gen)
+	return coroSched.ScheduleInlineTimerArgOn(coroV2CurrentG(), &h.timer, deadlineNs, periodNs, coroV2TimerFiredCB, unsafe.Pointer(h), gen)
 }
 
 func CoroV2EnterSyscall() {
