@@ -15,7 +15,7 @@ type runtimeTimer struct {
 	seq       uintptr
 	nextwhen  int64
 	status    uint32
-	coroEntry unsafe.Pointer
+	coroExtra runtimeTimerCoroExtra
 }
 
 // timeTimer matches the beginning of time.Timer/time.Ticker for go1.23+.

@@ -139,6 +139,16 @@ type llgoMapIter struct {
 	ready bool
 }
 
+// MapIter is exported for compiler stack-allocated map range iterators.
+type MapIter = llgoMapIter
+
+func InitMapIter(t *maptype, h *hmap, it *llgoMapIter) *llgoMapIter {
+	*it = llgoMapIter{}
+	mapiterinit(t, h, &it.hiter)
+	it.ready = true
+	return it
+}
+
 func NewMapIter(t *maptype, h *hmap) *llgoMapIter {
 	var it llgoMapIter
 	mapiterinit(t, h, &it.hiter)

@@ -21,14 +21,14 @@ package runtime
 import (
 	"unsafe"
 
-	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/clite/bdwgc"
 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
-// AllocU allocates uninitialized memory and returns a non-nil pointer or panics.
+// AllocU allocates memory and returns a non-nil pointer or panics.
 // Zero-byte requests return the shared zerobase without allocating.
+// Note: BDWGC's GC_malloc always returns zero-initialized memory.
 func AllocU(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
@@ -37,15 +37,36 @@ func AllocU(size uintptr) unsafe.Pointer {
 	if ret == nil {
 		panic("out of memory")
 	}
-	recordMemProfileAlloc(size)
+	if p := memProfileRatePtr; p != nil {
+		if rate := *p; rate == 1 || (rate > 1 && size >= uintptr(rate)) {
+			recordMemProfileAllocSlow(size)
+		}
+	}
 	return ret
 }
 
-// AllocZ allocates zero-initialized memory.
-func AllocZ(size uintptr) unsafe.Pointer {
-	ret := AllocU(size)
-	c.Memset(ret, 0, size)
+// AllocAtomicU allocates uninitialized pointer-free memory (not scanned by
+// BDWGC) for callers that immediately overwrite every byte (e.g. strings).
+func AllocAtomicU(size uintptr) unsafe.Pointer {
+	if size == 0 {
+		return unsafe.Pointer(&zerobase)
+	}
+	ret := bdwgc.MallocAtomic(size)
+	if ret == nil {
+		panic("out of memory")
+	}
+	if p := memProfileRatePtr; p != nil {
+		if rate := *p; rate == 1 || (rate > 1 && size >= uintptr(rate)) {
+			recordMemProfileAllocSlow(size)
+		}
+	}
 	return ret
+}
+
+// AllocZ allocates zero-initialized memory. BDWGC's GC_malloc already guarantees
+// zero-filled blocks, avoiding a redundant memset pass.
+func AllocZ(size uintptr) unsafe.Pointer {
+	return AllocU(size)
 }
 
 func AllocRoot(size uintptr) unsafe.Pointer {

@@ -45,10 +45,21 @@ var memProfileBucketSizes = [memProfileNumBuckets]uintptr{
 // threads/Ps never bounce a shared counter cache line.
 type memProfileStripe struct {
 	objects [memProfileNumBuckets]memProfileCounter
-	_pad    [64]byte
+	budget  uint64
+	_pad    [56]byte
 }
 
-var memProfileStripes [memProfileNumStripes]memProfileStripe
+var (
+	memProfileStripes [memProfileNumStripes]memProfileStripe
+	memProfileRatePtr *int
+)
+
+// SetMemProfileRate binds the public runtime.MemProfileRate variable so
+// allocation profiling skips per-allocation atomic traffic under the default
+// 512 KiB sampling rate while remaining exact when MemProfileRate == 1.
+func SetMemProfileRate(p *int) {
+	memProfileRatePtr = p
+}
 
 func memProfileBucketIndex(size uintptr) int {
 	if size <= 16 {
@@ -89,16 +100,38 @@ func memProfileBucketIndex(size uintptr) int {
 	return idx
 }
 
-// Keep the bucket update out of allocation call sites so allocator wrappers
-// stay compact. Uses branchless O(1) log2 size-class lookup and non-escaping
-// stack-address stripe hashing (via c.Alloca) to eliminate multi-core
-// cache-line contention on AllocU/AllocZ.
-//
-//go:noinline
+// recordMemProfileAlloc fast-skips atomic updates under the default 512 KiB
+// sampling rate (matching Go's runtime.MemProfileRate) while recording every
+// allocation exactly when MemProfileRate == 1.
 func recordMemProfileAlloc(size uintptr) {
 	if size == 0 {
 		return
 	}
+	if p := memProfileRatePtr; p != nil {
+		rate := *p
+		if rate <= 0 {
+			return
+		}
+		if rate > 1 {
+			if size < uintptr(rate) {
+				stripe := (uintptr(c.Alloca(1)) >> 14) & (memProfileNumStripes - 1)
+				s := &memProfileStripes[stripe]
+				b := s.budget + uint64(size)
+				if b < uint64(rate) {
+					s.budget = b
+					return
+				}
+				s.budget = b - uint64(rate)
+			}
+			recordMemProfileAllocSlow(size)
+			return
+		}
+	}
+	recordMemProfileAllocSlow(size)
+}
+
+//go:noinline
+func recordMemProfileAllocSlow(size uintptr) {
 	idx := memProfileBucketIndex(size)
 	stripe := (uintptr(c.Alloca(1)) >> 14) & (memProfileNumStripes - 1)
 	memProfileAddObject(&memProfileStripes[stripe].objects[idx])

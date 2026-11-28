@@ -660,6 +660,149 @@ func (b Builder) BeginCoroV2(fn Function, gParam, resParam Expr, descGlobal llvm
 	return c
 }
 
+// EmitCoroV2ClearPendingRecover clears g.PendingRecover (1-byte store) for a
+// non-coroutine tail-async function that has no CoroV2Builder.
+func (b Builder) EmitCoroV2ClearPendingRecover(gParam llvm.Value) {
+	prog := b.Prog
+	off := llvm.ConstInt(prog.tyInt32(), uint64(CoroV2OffsetSlabCur+3*prog.PointerSize()), false)
+	ptr := b.impl.CreateInBoundsGEP(prog.tyInt8(), gParam, []llvm.Value{off}, "corov2.pending_rec.ptr")
+	b.impl.CreateStore(llvm.ConstInt(prog.tyInt8(), 0, false), ptr)
+}
+
+// EmitCoroV2TailReturn packs Go return expressions into fn's %res slot (when
+// non-null) and returns ptr null directly without a coroutine frame.
+func (b Builder) EmitCoroV2TailReturn(fn Function, origSig *types.Signature, results []Expr) {
+	prog := b.Prog
+	ptrTy := prog.VoidPtr().ll
+	nullPtr := llvm.ConstNull(ptrTy)
+	declSig := prog.FuncDecl(origSig, InGo).raw.Type.(*types.Signature)
+	tret := declSig.Results()
+	var retVal llvm.Value
+	switch len(results) {
+	case 0:
+	case 1:
+		retVal = checkExpr(results[0], tret.At(0).Type(), b).impl
+	default:
+		n := tret.Len()
+		typs := make([]Type, n)
+		for i := 0; i < n; i++ {
+			typs[i] = prog.Type(tret.At(i).Type(), InC)
+		}
+		typ := prog.Struct(typs...)
+		retVal = b.aggregateValue(typ, llvmParams(0, results, tret, b)...).impl
+	}
+	if !retVal.IsNil() && prog.td.TypeAllocSize(retVal.Type()) > 0 {
+		resParam := fn.CoroV2ResParam().impl
+		ctx := prog.ctx
+		nonNull := b.impl.CreateICmp(llvm.IntNE, resParam, nullPtr, "corov2.res.nn")
+		stBlk := ctx.AddBasicBlock(fn.impl, "corov2.tailret.store")
+		doneBlk := ctx.AddBasicBlock(fn.impl, "corov2.tailret.done")
+		b.impl.CreateCondBr(nonNull, stBlk, doneBlk)
+		b.impl.SetInsertPointAtEnd(stBlk)
+		b.impl.CreateStore(retVal, resParam)
+		b.impl.CreateBr(doneBlk)
+		b.impl.SetInsertPointAtEnd(doneBlk)
+	}
+	b.impl.CreateRet(nullPtr)
+}
+
+// EmitCoroV2TailCallAsync forwards (g, res, args...) directly to an Async
+// callee in tail position and returns its handle with zero coroutine frame.
+func (b Builder) EmitCoroV2TailCallAsync(
+	fn Function,
+	callee llvm.Value,
+	calleeTy llvm.Type,
+	envVal llvm.Value,
+	origSig *types.Signature,
+	args []Expr,
+) {
+	prog := b.Prog
+	asyncSig := CoroV2AsyncSig(origSig)
+	loweredSig := prog.FuncDecl(asyncSig, InGo).raw.Type.(*types.Signature)
+	goParams := loweredSig.Params()
+	var callArgs []llvm.Value
+	if !envVal.IsNil() {
+		callArgs = append(callArgs, envVal)
+	}
+	callArgs = append(callArgs, fn.CoroV2GParam().impl, fn.CoroV2ResParam().impl)
+	for i, arg := range args {
+		v := arg
+		if i+2 < goParams.Len() {
+			v = checkExpr(arg, goParams.At(i+2).Type(), b)
+		}
+		callArgs = append(callArgs, v.impl)
+	}
+	hdl := b.impl.CreateCall(calleeTy, callee, callArgs, "corov2.tail")
+	if !envVal.IsNil() {
+		prog.markClosureEnvCall(hdl, 0)
+	}
+	b.impl.CreateRet(hdl)
+}
+
+// EmitCoroV2TailCallClosure tail-calls a Go closure/funcval from a tail-async
+// function, forwarding (g, res) directly.
+func (b Builder) EmitCoroV2TailCallClosure(
+	fn Function,
+	closureExpr Expr,
+	origSig *types.Signature,
+	args []Expr,
+) {
+	prog := b.Prog
+	codeExpr := b.Field(closureExpr, 0)
+	envExpr := b.Field(closureExpr, 1)
+	b.AssertNilDeref(codeExpr)
+
+	asyncSig := CoroV2AsyncSig(origSig)
+	envParam := types.NewParam(token.NoPos, nil, "$env", types.Typ[types.UnsafePointer])
+	envSig := FuncAddCtx(envParam, asyncSig)
+	envFnTy := prog.FuncDecl(envSig, InGo).ll
+
+	if prog.closureEnvABI() != closureEnvExplicit {
+		hiddenCode := b.hideClosureCodeIdentity(codeExpr)
+		b.EmitCoroV2TailCallAsync(fn, hiddenCode.impl, envFnTy, envExpr.impl, origSig, args)
+		return
+	}
+	ctx := prog.ctx
+	noEnvFnTy := prog.FuncDecl(asyncSig, InGo).ll
+	isNull := b.impl.CreateICmp(llvm.IntEQ, envExpr.impl, llvm.ConstNull(prog.VoidPtr().ll), "env.null")
+	noEnvBlk := ctx.AddBasicBlock(fn.impl, "tail.noenv")
+	withEnvBlk := ctx.AddBasicBlock(fn.impl, "tail.env")
+	b.impl.CreateCondBr(isNull, noEnvBlk, withEnvBlk)
+	b.impl.SetInsertPointAtEnd(noEnvBlk)
+	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, noEnvFnTy, llvm.Value{}, origSig, args)
+	b.impl.SetInsertPointAtEnd(withEnvBlk)
+	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, envFnTy, envExpr.impl, origSig, args)
+}
+
+// EmitCoroV2TailCallIfaceMethod tail-calls an interface method pair {ifn, data}
+// from a tail-async function, forwarding (g, res) directly.
+func (b Builder) EmitCoroV2TailCallIfaceMethod(
+	fn Function,
+	imethodExpr Expr,
+	origSig *types.Signature,
+	args []Expr,
+) {
+	prog := b.Prog
+	codeExpr := b.Field(imethodExpr, 0)
+	recvData := b.Field(imethodExpr, 1)
+
+	recvParam := types.NewParam(token.NoPos, nil, "$recv", types.Typ[types.UnsafePointer])
+	withRecvSig := FuncAddCtx(recvParam, origSig)
+	asyncSig := CoroV2AsyncSig(withRecvSig)
+	calleeTy := prog.FuncDecl(asyncSig, InGo).ll
+
+	allArgs := make([]Expr, 0, len(args)+1)
+	allArgs = append(allArgs, recvData)
+	allArgs = append(allArgs, args...)
+	b.EmitCoroV2TailCallAsync(fn, codeExpr.impl, calleeTy, llvm.Value{}, withRecvSig, allArgs)
+}
+
+// EmitCoroV2TailPersonality attaches the cleanup personality function to a
+// non-coroutine tail-async function so Plain panics unwind cleanly into lpad.
+func (b Builder) EmitCoroV2TailPersonality(fn Function) {
+	fn.impl.SetPersonality(b.Pkg.coroV2PersonalityFunc())
+}
+
 // EmitClearPendingRecover clears g.PendingRecover (1-byte store) at the entry
 // of a non-recover Async function so a direct deferred call's recover token
 // cannot leak into sub-calls made by that deferred function.

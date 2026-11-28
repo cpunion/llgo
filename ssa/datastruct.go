@@ -481,6 +481,45 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		return
 	}
 	if max.IsNil() {
+		if prog.CoroV2Enabled() && !prog.is32Bits {
+			// Inline fast path for 2-index slice on 64-bit: since 0 <= nCap <= MaxInt64,
+			// unsigned comparisons high <=u nCap && low <=u high are equivalent to
+			// 0 <= low <= high <= nCap for both signed and unsigned indices.
+			origBlk := b.blk
+			jOK := llvm.CreateICmp(b.impl, llvm.IntULE, highArg.impl, nCap.impl)
+			iOK := llvm.CreateICmp(b.impl, llvm.IntULE, lowArg.impl, highArg.impl)
+			ok := Expr{b.impl.CreateAnd(jOK, iOK, ""), prog.Bool()}
+			blks := b.Func.MakeBlocks(2)
+			b.If(ok, blks[1], blks[0])
+			b.SetBlockEx(blks[0], AtEnd, false)
+			b.Call(
+				b.Pkg.rtFunc("NewSlice2"),
+				base,
+				nEltSize,
+				nCap,
+				lowArg,
+				highArg,
+				prog.BoolVal(lowSigned),
+				prog.BoolVal(highSigned),
+				prog.BoolVal(upperIsLen),
+			)
+			b.Jump(blks[0])
+			b.SetBlockEx(blks[1], AtEnd, false)
+			if origBlk != nil {
+				origBlk.last = blks[1].last
+			}
+			newLen := b.impl.CreateSub(highArg.impl, lowArg.impl, "")
+			newCap := b.impl.CreateSub(nCap.impl, lowArg.impl, "")
+			byteOff := lowArg.impl
+			if c := nEltSize.impl.IsAConstantInt(); c.IsNil() || c.ZExtValue() != 1 {
+				byteOff = b.impl.CreateMul(lowArg.impl, nEltSize.impl, "")
+			}
+			adv := b.impl.CreateInBoundsGEP(prog.tyInt8(), base.impl, []llvm.Value{byteOff}, "")
+			hasCap := llvm.CreateICmp(b.impl, llvm.IntSGT, newCap, llvm.ConstInt(newCap.Type(), 0, false))
+			newData := llvm.CreateSelect(b.impl, hasCap, adv, base.impl)
+			ret.impl = b.aggregateValue(ret.Type, newData, newLen, newCap).impl
+			return
+		}
 		ret.impl = b.InlineCall(
 			b.Pkg.rtFunc("NewSlice2"),
 			base,
@@ -867,9 +906,17 @@ func (b Builder) mapKeyPtr(m, x Expr) Expr {
 func (b Builder) Range(x Expr) Expr {
 	switch x.kind {
 	case vkString:
+		if b.Prog.CoroV2Enabled() {
+			it := b.Alloc(b.Prog.rtType("StringIter"), false)
+			return b.InlineCall(b.Pkg.rtFunc("InitStringIter"), x, it)
+		}
 		return b.InlineCall(b.Pkg.rtFunc("NewStringIter"), x)
 	case vkMap:
 		typ := b.abiType(x.raw.Type)
+		if b.Prog.CoroV2Enabled() {
+			it := b.Alloc(b.Prog.rtType("MapIter"), false)
+			return b.InlineCall(b.Pkg.rtFunc("InitMapIter"), typ, x, it)
+		}
 		return b.InlineCall(b.Pkg.rtFunc("NewMapIter"), typ, x)
 	}
 	panic("unsupport range for " + x.raw.Type.String())

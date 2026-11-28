@@ -54,13 +54,18 @@ func coroV2TimerDispatchLoop() {
 	}
 }
 
+type runtimeTimerCoroExtra struct {
+	entry  coroTimerEntry
+	inited bool
+}
+
 func getOrAllocCoroTimerEntry(r *runtimeTimer) *coroTimerEntry {
-	if r.coroEntry != nil {
-		return (*coroTimerEntry)(r.coroEntry)
+	entry := &r.coroExtra.entry
+	if !r.coroExtra.inited {
+		entry.r = r
+		entry.handle.Payload = unsafe.Pointer(entry)
+		r.coroExtra.inited = true
 	}
-	entry := &coroTimerEntry{r: r}
-	entry.handle.Payload = unsafe.Pointer(entry)
-	r.coroEntry = unsafe.Pointer(entry)
 	return entry
 }
 
@@ -85,10 +90,10 @@ func startRuntimeTimer(r *runtimeTimer) {
 }
 
 func stopRuntimeTimer(r *runtimeTimer) bool {
-	if r == nil || r.coroEntry == nil {
+	if r == nil || !r.coroExtra.inited {
 		return false
 	}
-	entry := (*coroTimerEntry)(r.coroEntry)
+	entry := &r.coroExtra.entry
 	latomic.AddUintptr(&entry.gen, 1)
 	if !latomic.CompareAndSwapUint32(&entry.active, 1, 0) {
 		return false

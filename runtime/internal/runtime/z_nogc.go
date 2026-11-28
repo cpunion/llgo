@@ -38,6 +38,10 @@ func AllocU(size uintptr) unsafe.Pointer {
 	return ret
 }
 
+func AllocAtomicU(size uintptr) unsafe.Pointer {
+	return AllocU(size)
+}
+
 // AllocZ allocates zero-initialized memory.
 func AllocZ(size uintptr) unsafe.Pointer {
 	ret := AllocU(size)

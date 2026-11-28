@@ -404,6 +404,22 @@ func (b Builder) checkUnsafeBuiltinBounds(name string, data, size Expr, elemSize
 }
 
 func (b Builder) assertRuntimeError(check llvm.Value, msg string) {
+	if b.Prog.CoroV2Enabled() {
+		if c := check.IsAConstantInt(); !c.IsNil() && c.ZExtValue() == 0 {
+			return
+		}
+		origBlk := b.blk
+		blks := b.Func.MakeBlocks(2)
+		b.If(Expr{check, b.Prog.Bool()}, blks[0], blks[1])
+		b.SetBlockEx(blks[0], AtEnd, false)
+		b.Call(b.Pkg.rtFunc("AssertRuntimeError"), b.Prog.BoolVal(true), b.Str(msg))
+		b.Jump(blks[0])
+		b.SetBlockEx(blks[1], AtEnd, false)
+		if origBlk != nil {
+			origBlk.last = blks[1].last
+		}
+		return
+	}
 	b.InlineCall(b.Pkg.rtFunc("AssertRuntimeError"), Expr{check, b.Prog.Bool()}, b.Str(msg))
 }
 
@@ -567,7 +583,20 @@ func (b Builder) BinOp(op token.Token, x, y Expr) Expr {
 						zero := llvm.ConstInt(y.ll, 0, false)
 						isZero := llvm.CreateICmp(b.impl, llvm.IntEQ, y.impl, zero)
 						check := Expr{isZero, b.Prog.Bool()}
-						b.InlineCall(b.Pkg.rtFunc("AssertDivideByZero"), check)
+						if b.Prog.CoroV2Enabled() {
+							origBlk := b.blk
+							blks := b.Func.MakeBlocks(2)
+							b.If(check, blks[0], blks[1])
+							b.SetBlockEx(blks[0], AtEnd, false)
+							b.Call(b.Pkg.rtFunc("AssertDivideByZero"), b.Prog.BoolVal(true))
+							b.Jump(blks[0])
+							b.SetBlockEx(blks[1], AtEnd, false)
+							if origBlk != nil {
+								origBlk.last = blks[1].last
+							}
+						} else {
+							b.InlineCall(b.Pkg.rtFunc("AssertDivideByZero"), check)
+						}
 						safeY = llvm.CreateSelect(b.impl, isZero, llvm.ConstInt(y.ll, 1, false), y.impl)
 					}
 				}
@@ -736,6 +765,18 @@ func (b Builder) BinOp(op token.Token, x, y Expr) Expr {
 				return Expr{b.impl.CreateICmp(llvm.IntNE, dx, dy, ""), tret}
 			}
 		case vkIface, vkEface:
+			if prog.CoroV2Enabled() && (x.impl.IsNull() || y.impl.IsNull()) {
+				nonNil := x
+				if x.impl.IsNull() {
+					nonNil = y
+				}
+				tab := b.faceItab(nonNil.impl)
+				pred := llvm.IntEQ
+				if op == token.NEQ {
+					pred = llvm.IntNE
+				}
+				return Expr{b.impl.CreateICmp(pred, tab, llvm.ConstNull(tab.Type()), ""), tret}
+			}
 			toEface := func(x Expr, emtpy bool) Expr {
 				if emtpy {
 					return x

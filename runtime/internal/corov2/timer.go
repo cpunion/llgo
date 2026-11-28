@@ -33,6 +33,18 @@ func (h *timerHeap) push(t *Timer) {
 	h.siftUp(t.heapIdx)
 }
 
+// update moves an already-active timer to newDeadline in place with a single
+// directional sift instead of remove+push churn.
+func (h *timerHeap) update(t *Timer, newDeadline int64) {
+	old := t.deadline
+	t.deadline = newDeadline
+	if newDeadline < old {
+		h.siftUp(t.heapIdx)
+	} else if newDeadline > old {
+		h.siftDown(t.heapIdx)
+	}
+}
+
 func (h *timerHeap) remove(t *Timer) bool {
 	if !t.active || t.heapIdx < 0 || t.heapIdx >= len(h.items) {
 		return false
@@ -180,10 +192,14 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 	}
 	deadline := s.hooks.NowNs() + durationNs
 	s.timerMu.lock()
-	wasActive := s.timers.remove(t)
 	prevEarliest, hadPrev := s.timers.nextDeadline()
-	t.deadline = deadline
-	s.timers.push(t)
+	wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(s.timers.items)
+	if wasActive {
+		s.timers.update(t, deadline)
+	} else {
+		t.deadline = deadline
+		s.timers.push(t)
+	}
 	s.syncNextTimerLocked()
 	wake := !hadPrev || deadline < prevEarliest
 	s.timerMu.unlock()
@@ -201,16 +217,20 @@ func (s *Scheduler) ScheduleInlineTimer(t *Timer, deadlineNs, periodNs int64, fn
 		return false
 	}
 	s.timerMu.lock()
-	wasActive := s.timers.remove(t)
 	prevEarliest, hadPrev := s.timers.nextDeadline()
-	t.deadline = deadlineNs
 	t.period = periodNs
 	t.fn = fn
 	t.fnArg = nil
 	t.arg = nil
 	t.seq = 0
 	t.waitG = nil
-	s.timers.push(t)
+	wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(s.timers.items)
+	if wasActive {
+		s.timers.update(t, deadlineNs)
+	} else {
+		t.deadline = deadlineNs
+		s.timers.push(t)
+	}
 	s.syncNextTimerLocked()
 	wake := !hadPrev || deadlineNs < prevEarliest
 	s.timerMu.unlock()
@@ -228,16 +248,20 @@ func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64,
 		return false
 	}
 	s.timerMu.lock()
-	wasActive := s.timers.remove(t)
 	prevEarliest, hadPrev := s.timers.nextDeadline()
-	t.deadline = deadlineNs
 	t.period = periodNs
 	t.fn = nil
 	t.fnArg = fn
 	t.arg = arg
 	t.seq = seq
 	t.waitG = nil
-	s.timers.push(t)
+	wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(s.timers.items)
+	if wasActive {
+		s.timers.update(t, deadlineNs)
+	} else {
+		t.deadline = deadlineNs
+		s.timers.push(t)
+	}
 	s.syncNextTimerLocked()
 	wake := !hadPrev || deadlineNs < prevEarliest
 	s.timerMu.unlock()

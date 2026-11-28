@@ -69,6 +69,11 @@ func UnregisterMyThread() c.Int
 //go:linkname Malloc C.GC_malloc
 func Malloc(size uintptr) c.Pointer
 
+// MallocAtomic allocates uninitialized pointer-free memory (not scanned by GC).
+//
+//go:linkname MallocAtomic C.GC_malloc_atomic
+func MallocAtomic(size uintptr) c.Pointer
+
 // MallocUncollectable allocates scanned memory that is not reclaimed until Free.
 //
 //go:linkname MallocUncollectable C.GC_malloc_uncollectable

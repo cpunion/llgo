@@ -1188,6 +1188,9 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 				cgoReturned = true
 			}
 		} else {
+			if p.coroV2TryTailCall(b, instr) {
+				break
+			}
 			p.compileInstr(b, instr)
 			// llgo.unreachable is an LLVM terminator. Go SSA still appends a
 			// synthetic Return for a direct tail call, so do not lower that
@@ -1454,6 +1457,187 @@ func (p *context) isRecoverSlotAddr(v ssa.Value) bool {
 		return p.isRecoverSlotAddr(v.X)
 	}
 	return false
+}
+
+// isBlockInLoop reports whether blk can reach itself along CFG edges.
+func isBlockInLoop(blk *ssa.BasicBlock) bool {
+	if blk == nil || len(blk.Succs) == 0 {
+		return false
+	}
+	seen := make(map[*ssa.BasicBlock]bool, 8)
+	stack := make([]*ssa.BasicBlock, 0, len(blk.Succs))
+	for _, s := range blk.Succs {
+		if s == blk {
+			return true
+		}
+		if !seen[s] {
+			seen[s] = true
+			stack = append(stack, s)
+		}
+	}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, s := range cur.Succs {
+			if s == blk {
+				return true
+			}
+			if !seen[s] {
+				seen[s] = true
+				stack = append(stack, s)
+			}
+		}
+	}
+	return false
+}
+
+// isCoroV2NonEscapingAlloc performs a conservative escape check for non-loop
+// local allocations (up to 256 bytes) when corov2 is enabled, tracing up to
+// two intra-package static callee hops. Eliminates heap allocations for
+// strictly local addressable values such as sync/atomic.Value.Load/Store,
+// bytes.TrimLeft's asciiSet, and map_fast* key locals without risking
+// loop-aliasing or pointer escape.
+func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
+	if !v.Heap || !p.prog.CoroV2Enabled() || (p.coroV2 != nil && p.coroV2.tailOnly) {
+		return false
+	}
+	fn := v.Parent()
+	if fn == nil || len(fn.Blocks) == 0 || isBlockInLoop(v.Block()) {
+		return false
+	}
+	if sz := p.prog.SizeOf(elem); sz == 0 || sz > 256 {
+		return false
+	}
+	return coroV2ValueDoesNotEscape(v, fn.Pkg, 0)
+}
+
+func coroV2ValueDoesNotEscape(root ssa.Value, rootPkg *ssa.Package, depth int) bool {
+	work := []ssa.Value{root}
+	seen := map[ssa.Value]bool{root: true}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		refs, ok := nonDebugReferrers(cur)
+		if !ok {
+			return false
+		}
+		for _, ref := range refs {
+			switch r := ref.(type) {
+			case *ssa.FieldAddr:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.IndexAddr:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.Slice:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.ChangeType:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.Convert:
+				if r.X != cur {
+					return false
+				}
+				// Only allow pointer-to-pointer / unsafe.Pointer conversions;
+				// reject conversions to uintptr which could hide pointer escapes.
+				switch rt := r.Type().Underlying().(type) {
+				case *types.Pointer:
+				case *types.Basic:
+					if rt.Kind() != types.UnsafePointer {
+						return false
+					}
+				default:
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.UnOp:
+				if r.Op != token.MUL || r.X != cur {
+					return false
+				}
+			case *ssa.Store:
+				// Safe only when storing INTO the local address, never when
+				// storing the local's address as a value.
+				if r.Addr != cur || r.Val == cur {
+					return false
+				}
+			case *ssa.BinOp:
+				if r.Op != token.EQL && r.Op != token.NEQ {
+					return false
+				}
+			case *ssa.Call:
+				if r.Call.IsInvoke() {
+					return false
+				}
+				callee := r.Call.StaticCallee()
+				if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
+					return false
+				}
+				pkgPath := callee.Pkg.Pkg.Path()
+				name := callee.Name()
+				switch {
+				case pkgPath == llssa.PkgRuntime && (name == "noescape" || name == "stringStructOf"):
+					// These return the same pointer; trace their result too.
+					if !seen[r] {
+						seen[r] = true
+						work = append(work, r)
+					}
+				case pkgPath == llssa.PkgRuntime && (name == "memhash" || name == "memhash32" || name == "memhash64" || name == "strhash" || name == "memequal" || name == "memequal32" || name == "memequal64" || name == "strequal" || name == "readUnaligned32" || name == "readUnaligned64"):
+					// Pure leaf readers: pointer never escapes.
+				case pkgPath == "github.com/xgo-dev/llgo/runtime/internal/clite" && (name == "Memcmp" || name == "Memset" || name == "Memcpy" || name == "Memmove"):
+					// Pure C memory leaf ops: pointer never escapes.
+				default:
+					// Bounded intra-package static callee check: if cur is only
+					// passed as argument(s) to a same-package function whose
+					// corresponding parameter(s) never escape (and aren't returned),
+					// cur stays non-escaping (e.g. bytes.trimLeftASCII(&as)).
+					if depth >= 2 || callee.Pkg != rootPkg || len(callee.Blocks) == 0 {
+						return false
+					}
+					if r.Call.Value == cur {
+						return false
+					}
+					for idx, arg := range r.Call.Args {
+						if arg != cur {
+							continue
+						}
+						if idx >= len(callee.Params) {
+							return false
+						}
+						if !coroV2ValueDoesNotEscape(callee.Params[idx], rootPkg, depth+1) {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isNoEscapeSyscallVarargs(v *ssa.Alloc) bool {
@@ -1833,7 +2017,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			return
 		}
 		elem := p.type_(t.Elem(), llssa.InGo)
-		heap := v.Heap && !isNoEscapeSyscallVarargs(v)
+		heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
 		ret = b.Alloc(elem, heap)
 		p.debugAlloc(b, v, ret)
 		p.markRecoverSlot(v)
@@ -2506,7 +2690,7 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		p.emitPCLineLabel(b, p.deferRunPos(v.Pos()))
 		b.RunDefers()
 	case *ssa.Panic:
-		if p.coroV2 != nil {
+		if p.coroV2 != nil && !p.coroV2.tailOnly {
 			p.coroV2Panic(b, v)
 			return
 		}

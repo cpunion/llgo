@@ -497,10 +497,17 @@ func (g *G) FreeFrameSlow(ptr unsafe.Pointer, size uintptr, freeFn func(unsafe.P
 	}
 }
 
-// ResetArena releases all overflow slabs and resets g's embedded inline slab
-// for reuse in the free-G pool (keepInline=true) or final teardown.
+// ResetArena releases overflow slabs and resets g's embedded inline slab for
+// reuse in the free-G pool (keepInline=true) or final teardown. Pooled Gs keep
+// at most one small zeroed overflow slab (<= 4096B) in ovfSpare so recycled
+// short-lived goroutines (e.g. net/http backgroundRead) reuse slabs with zero
+// GC_malloc calls, while never inflating 100k parked-G memory.
 func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
-	if sp := g.ovfSpare; sp != nil {
+	var keptSpare *arenaSlab
+	if keepInline && g.ovfSpare != nil && g.ovfSpare.cap <= 4096 {
+		keptSpare = g.ovfSpare
+		g.ovfSpare = nil
+	} else if sp := g.ovfSpare; sp != nil {
 		g.ovfSpare = nil
 		if freeFn != nil && sp.backing == nil {
 			freeFn(sp.base)
@@ -518,12 +525,24 @@ func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
 			memZero(s.base, s.top)
 		}
 		g.ovfCur = s.prev
+		s.prev = nil
+		s.top = uintptr(s.start) - uintptr(s.base)
+		if keepInline && s.cap <= 4096 && (keptSpare == nil || s.cap > keptSpare.cap) {
+			if keptSpare != nil {
+				if freeFn != nil && keptSpare.backing == nil {
+					freeFn(keptSpare.base)
+				}
+				keptSpare.base = nil
+				keptSpare.backing = nil
+			}
+			keptSpare = s
+			continue
+		}
 		if freeFn != nil && s.backing == nil {
 			freeFn(s.base)
 		}
 		s.base = nil
 		s.backing = nil
-		s.prev = nil
 	}
 	base, start, startOff, _ := g.inlineBounds()
 	top := uintptr(g.inlineTop)
@@ -538,6 +557,7 @@ func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
 	}
 	if keepInline {
 		g.InitInlineArena()
+		g.ovfSpare = keptSpare
 	} else {
 		g.ovfNextCap = 0
 		g.ovfDepth = 0

@@ -239,6 +239,14 @@ func (b Builder) MakeInterface(tinter Type, x Expr) (ret Expr) {
 	b.recordUseIface(typ)
 	tabi := b.abiType(typ.raw.Type)
 	if !directIfaceType(typ.raw.Type) {
+		if prog.CoroV2Enabled() && !x.impl.IsAConstant().IsNil() {
+			g := llvm.AddGlobal(b.Pkg.mod, typ.ll, "")
+			g.SetInitializer(x.impl)
+			g.SetGlobalConstant(true)
+			g.SetUnnamedAddr(true)
+			g.SetLinkage(llvm.PrivateLinkage)
+			return Expr{b.unsafeInterface(rawIntf, typ.raw.Type, tabi, g), tinter}
+		}
 		vptr := b.AllocU(typ)
 		b.Store(vptr, x)
 		return Expr{b.unsafeInterface(rawIntf, typ.raw.Type, tabi, vptr.impl), tinter}
@@ -246,6 +254,14 @@ func (b Builder) MakeInterface(tinter Type, x Expr) (ret Expr) {
 	kind, _, lvl := abi.DataKindOf(typ.raw.Type, 0, prog.is32Bits)
 	switch kind {
 	case abi.Indirect:
+		if prog.CoroV2Enabled() && !x.impl.IsAConstant().IsNil() {
+			g := llvm.AddGlobal(b.Pkg.mod, typ.ll, "")
+			g.SetInitializer(x.impl)
+			g.SetGlobalConstant(true)
+			g.SetUnnamedAddr(true)
+			g.SetLinkage(llvm.PrivateLinkage)
+			return Expr{b.unsafeInterface(rawIntf, typ.raw.Type, tabi, g), tinter}
+		}
 		vptr := b.AllocU(typ)
 		b.Store(vptr, x)
 		return Expr{b.unsafeInterface(rawIntf, typ.raw.Type, tabi, vptr.impl), tinter}
@@ -528,6 +544,35 @@ func (b Builder) faceItab(x llvm.Value) llvm.Value {
 
 func (b Builder) faceAbiType(x Expr) Expr {
 	if x.kind == vkIface {
+		if b.Prog.CoroV2Enabled() {
+			prog := b.Prog
+			abiTypePtr := prog.AbiTypePtr()
+			if x.impl.IsNull() {
+				return prog.Nil(abiTypePtr)
+			}
+			tab := b.faceItab(x.impl)
+			origBlk := b.blk
+			predBlk := b.impl.GetInsertBlock()
+			nilTab := llvm.ConstNull(tab.Type())
+			isNil := Expr{llvm.CreateICmp(b.impl, llvm.IntEQ, tab, nilTab), prog.Bool()}
+			blks := b.Func.MakeBlocks(2)
+			b.If(isNil, blks[1], blks[0])
+			b.SetBlockEx(blks[0], AtEnd, false)
+			// runtime.itab layout: { inter *InterfaceType, _type *Type, ... }
+			typeFieldPtr := b.impl.CreateInBoundsGEP(
+				prog.rtType("Itab").ll, tab,
+				[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(1, prog.Int32()).impl}, "",
+			)
+			loaded := b.impl.CreateLoad(abiTypePtr.ll, typeFieldPtr, "")
+			b.Jump(blks[1])
+			b.SetBlockEx(blks[1], AtEnd, false)
+			phi := b.impl.CreatePHI(abiTypePtr.ll, "")
+			phi.AddIncoming([]llvm.Value{llvm.ConstNull(abiTypePtr.ll), loaded}, []llvm.BasicBlock{predBlk, blks[0].last})
+			if origBlk != nil {
+				origBlk.last = blks[1].last
+			}
+			return Expr{phi, abiTypePtr}
+		}
 		return b.InlineCall(b.Pkg.rtFunc("IfaceType"), x)
 	}
 	typ := llvm.CreateExtractValue(b.impl, x.impl, 0)

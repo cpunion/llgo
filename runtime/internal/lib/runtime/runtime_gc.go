@@ -6,10 +6,12 @@ import (
 	"runtime"
 
 	"github.com/xgo-dev/llgo/runtime/internal/clite/bdwgc"
+	llrt "github.com/xgo-dev/llgo/runtime/internal/runtime"
 )
 
 func init() {
 	bdwgc.Init()
+	llrt.SetMemProfileRate(&MemProfileRate)
 	enableForeignThreadRegistration()
 }
 

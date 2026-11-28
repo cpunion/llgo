@@ -104,8 +104,12 @@ func TestStructLayoutsAndGInlineArena(t *testing.T) {
 	}
 	g.FreeFrameSlow(p3, 256, nil)
 	g.ResetArena(true, nil)
+	if g.ovfCur != nil || g.ovfSpare == nil || g.ovfSpare.base != spareBase {
+		t.Fatalf("ResetArena(true) should retain small cached spare slab: ovfCur=%v ovfSpare=%v", g.ovfCur, g.ovfSpare)
+	}
+	g.ResetArena(false, nil)
 	if g.ovfCur != nil || g.ovfSpare != nil {
-		t.Fatalf("ResetArena left overflow slabs attached")
+		t.Fatalf("ResetArena(false) left overflow slabs attached")
 	}
 }
 

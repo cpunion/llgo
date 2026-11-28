@@ -38,7 +38,7 @@ type String struct {
 // StringCat concatenates two strings.
 func StringCat(a, b String) String {
 	n := a.len + b.len
-	dest := AllocU(uintptr(n))
+	dest := AllocAtomicU(uintptr(n))
 	c.Memcpy(dest, a.data, uintptr(a.len))
 	c.Memcpy(c.Advance(dest, a.len), b.data, uintptr(b.len))
 	return String{dest, n}
@@ -83,6 +83,12 @@ func StringSlice2(base String, i, j int64, iSigned, jSigned bool) String {
 type StringIter struct {
 	s   string
 	pos int
+}
+
+func InitStringIter(s string, it *StringIter) *StringIter {
+	it.s = s
+	it.pos = 0
+	return it
 }
 
 func NewStringIter(s string) *StringIter {
@@ -147,7 +153,7 @@ func StringFrom(data unsafe.Pointer, n int) (s String) {
 		return
 	}
 	s.len = n
-	s.data = AllocU(uintptr(n))
+	s.data = AllocAtomicU(uintptr(n))
 	c.Memcpy(s.data, data, uintptr(n))
 	return
 }
@@ -195,14 +201,10 @@ func StringEqual(x, y String) bool {
 	if x.len != y.len {
 		return false
 	}
-	if x.data != y.data {
-		for i := 0; i < x.len; i++ {
-			if *(*byte)(c.Advance(x.data, i)) != *(*byte)(c.Advance(y.data, i)) {
-				return false
-			}
-		}
+	if x.len == 0 || x.data == y.data {
+		return true
 	}
-	return true
+	return c.Memcmp(x.data, y.data, uintptr(x.len)) == 0
 }
 
 func StringLess(x, y String) bool {
