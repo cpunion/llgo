@@ -1149,3 +1149,138 @@ func main() {
 		t.Fatalf("LowerCoroV2Module failed: %v", err)
 	}
 }
+
+func TestCoroV2StaticCalleePlainSpecialization(t *testing.T) {
+	// Models internal/poll.ignoringEINTRIO across Unix (Read, Write, ReadDirent)
+	// plus soundness counterexamples (dynamic closure and Async target).
+	const pollSrc = `package poll
+
+const eintr = 4
+
+func plainRead(fd int, p []byte) (int, int) {
+	if len(p) == 0 {
+		return 0, 0
+	}
+	return fd + len(p), 0
+}
+
+func plainWrite(fd int, p []byte) (int, int) {
+	return fd + len(p)*2, 0
+}
+
+func plainReadDirent(fd int, p []byte) (int, int) {
+	return fd + len(p)*3, 0
+}
+
+func asyncOp(fd int, p []byte) (int, int) {
+	ch := make(chan int, 1)
+	ch <- fd
+	return <-ch + len(p), 0
+}
+
+func ignoringEINTRIO(fn func(fd int, p []byte) (int, int), fd int, p []byte) (int, int) {
+	for {
+		n, err := fn(fd, p)
+		if err != eintr {
+			return n, err
+		}
+	}
+}
+
+func callStaticPlain(fd int, p []byte) int {
+	ch := make(chan int, 1)
+	ch <- 1
+	a, _ := ignoringEINTRIO(plainRead, fd, p)
+	b, _ := ignoringEINTRIO(plainWrite, fd, p)
+	c, _ := ignoringEINTRIO(plainReadDirent, fd, p)
+	// Second call with plainWrite must deduplicate to the same specialization.
+	d, _ := ignoringEINTRIO(plainWrite, fd+1, p)
+	return a + b + c + d + <-ch
+}
+
+func callDynamicAndAsync(fd int, p []byte, bias int) int {
+	a, _ := ignoringEINTRIO(asyncOp, fd, p)
+	clos := func(f int, buf []byte) (int, int) {
+		return f + len(buf) + bias, 0
+	}
+	b, _ := ignoringEINTRIO(clos, fd, p)
+	return a + b
+}
+`
+	compilePkg := func(pkgPath, pkgName, src string) string {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, pkgName+".go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf := types.Config{Importer: importer.Default()}
+		ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage(pkgPath, pkgName), []*ast.File{file}, ssa.SanityCheckFunctions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
+		defer prog.Dispose()
+		prog.TypeSizes(types.SizesFor("gc", "arm64"))
+		prog.EnableCoroV2(true)
+		prog.EnableFuncInfoMetadata(true)
+		rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog.SetRuntime(rtPkg)
+
+		lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+			prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+			cl.Options{CoroV2: true},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+			t.Fatalf("LowerCoroV2Module failed: %v\nIR:\n%s", err, lpkg.String())
+		}
+		return lpkg.String()
+	}
+
+	ir := compilePkg("internal/poll", "poll", pollSrc)
+
+	// All three static Plain targets (including ReadDirent) must emit internal Plain clones.
+	for _, want := range []string{
+		`define internal { i64, i64 } @"internal/poll.ignoringEINTRIO$corov2spec$p0=internal/poll.plainRead"(`,
+		`define internal { i64, i64 } @"internal/poll.ignoringEINTRIO$corov2spec$p0=internal/poll.plainWrite"(`,
+		`define internal { i64, i64 } @"internal/poll.ignoringEINTRIO$corov2spec$p0=internal/poll.plainReadDirent"(`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Fatalf("missing expected Plain specialization %s in IR", want)
+		}
+	}
+	// Static Plain callsites in callStaticPlain must NOT call ignoringEINTRIO$async.
+	start := strings.Index(ir, `define ptr @"internal/poll.callStaticPlain$async"(`)
+	if start < 0 {
+		t.Fatalf("missing callStaticPlain$async in IR")
+	}
+	end := strings.Index(ir[start:], "\n}")
+	callStaticBody := ir[start : start+end]
+	if strings.Contains(callStaticBody, `ignoringEINTRIO$async`) {
+		t.Fatalf("callStaticPlain$async should not call ignoringEINTRIO$async:\n%s", callStaticBody)
+	}
+	// Async target and dynamic closure MUST NOT specialize to Plain; they stay on ignoringEINTRIO$async.
+	if strings.Contains(ir, `ignoringEINTRIO$corov2spec$p0=internal/poll.asyncOp`) {
+		t.Fatalf("asyncOp must NOT be specialized to Plain")
+	}
+	dynStart := strings.Index(ir, `define ptr @"internal/poll.callDynamicAndAsync$async"(`)
+	if dynStart < 0 {
+		t.Fatalf("missing callDynamicAndAsync$async in IR")
+	}
+	dynEnd := strings.Index(ir[dynStart:], "\n}")
+	if !strings.Contains(ir[dynStart:dynStart+dynEnd], `ignoringEINTRIO$async`) {
+		t.Fatalf("callDynamicAndAsync$async must fall back to ignoringEINTRIO$async")
+	}
+
+	// Same looping helper in a non-leaf-loop user package MUST NOT specialize to Plain.
+	userIR := compilePkg("example.com/user", "user", strings.Replace(pollSrc, "package poll", "package user", 1))
+	if strings.Contains(userIR, `$corov2spec`) {
+		t.Fatalf("looping helper in non-leaf-loop package must NOT specialize to Plain")
+	}
+}

@@ -231,6 +231,9 @@ type context struct {
 	coroV2LiveBlocks    []bool
 	coroV2ReadOnly      map[*ssa.Function]bool
 	coroV2UnsafeGlobals map[*ssa.Global]bool
+	coroV2SpecFuncs     map[string]llssa.Function
+	coroV2SpecParamMap  map[*ssa.Parameter]*ssa.Function
+	coroV2SpecParamIdx  map[*ssa.Parameter]int
 	coroV2GoSeq         int
 	files               []*ast.File
 }
@@ -2925,6 +2928,11 @@ func (p *context) compileValue(b llssa.Builder, v ssa.Value) llssa.Expr {
 	}
 	switch v := v.(type) {
 	case *ssa.Parameter:
+		if p.coroV2SpecParamIdx != nil {
+			if idx, ok := p.coroV2SpecParamIdx[v]; ok {
+				return b.Param(idx)
+			}
+		}
 		fn := v.Parent()
 		for idx, param := range fn.Params {
 			if param == v {

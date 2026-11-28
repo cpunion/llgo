@@ -75,6 +75,101 @@ func (a *Analyzer) MaySuspend(fn *ssa.Function) bool {
 	return a.analyzeLocked(fn)
 }
 
+// MaySuspendWithStaticParams reports whether fn may suspend when the specified
+// function-typed parameters are bound to concrete static Plain functions.
+//
+// Soundness requirements:
+//   - fn has a body, no FreeVars, and is not an AlwaysSuspend function.
+//   - bound is non-empty; every bound parameter belongs to fn.Params and is
+//     used exclusively as the direct call target of non-invoke *ssa.Call
+//     instructions (never passed as an argument, stored, compared, or escaped).
+//   - Every bound target is a non-nil, non-closure *ssa.Function distinct from
+//     fn whose MaySuspend is false.
+//   - Walking LiveBlocks(fn) finds no Send/Select/Defer/Recv, no other
+//     suspending/dynamic/invoke calls, no direct or mutual recursion, and if fn
+//     has a reachable CFG back-edge, funcPkgPath(fn) must satisfy
+//     isLeafLoopPlainPkg.
+func (a *Analyzer) MaySuspendWithStaticParams(fn *ssa.Function, bound map[*ssa.Parameter]*ssa.Function) bool {
+	if fn == nil || len(bound) == 0 {
+		return true
+	}
+	fn = a.resolveFn(fn)
+	if fn == nil || len(fn.Blocks) == 0 || len(fn.FreeVars) > 0 || isAlwaysSuspendFunc(fn) {
+		return true
+	}
+	paramSet := make(map[*ssa.Parameter]bool, len(fn.Params))
+	for _, p := range fn.Params {
+		paramSet[p] = true
+	}
+	for param, target := range bound {
+		if !paramSet[param] || target == nil || len(target.FreeVars) > 0 {
+			return true
+		}
+		resolved := a.resolveFn(target)
+		if resolved == nil || resolved == fn || a.MaySuspend(resolved) {
+			return true
+		}
+		refs := param.Referrers()
+		if refs == nil {
+			return true
+		}
+		for _, r := range *refs {
+			if _, isDbg := r.(*ssa.DebugRef); isDbg {
+				continue
+			}
+			call, ok := r.(*ssa.Call)
+			if !ok || call.Call.IsInvoke() || call.Call.Value != param {
+				return true
+			}
+			for _, arg := range call.Call.Args {
+				if arg == param {
+					return true
+				}
+			}
+		}
+	}
+
+	reachable := LiveBlocks(fn)
+	for _, blk := range fn.Blocks {
+		if !reachable[blk.Index] {
+			continue
+		}
+		for _, instr := range blk.Instrs {
+			switch ins := instr.(type) {
+			case *ssa.Send, *ssa.Select, *ssa.Defer:
+				return true
+			case *ssa.UnOp:
+				if ins.Op == token.ARROW {
+					return true
+				}
+			case *ssa.Call:
+				if !ins.Call.IsInvoke() {
+					if param, ok := ins.Call.Value.(*ssa.Parameter); ok {
+						if _, isBound := bound[param]; isBound {
+							continue
+						}
+					}
+				}
+				susp, callee := inspectCall(&ins.Call)
+				if susp {
+					return true
+				}
+				if callee != nil {
+					callee = a.resolveFn(callee)
+					if callee == fn || a.MaySuspend(callee) {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	if hasReachableCFGBackEdge(fn, reachable) && !isLeafLoopPlainPkg(funcPkgPath(fn)) {
+		return true
+	}
+	return false
+}
+
 func (a *Analyzer) analyzeLocked(root *ssa.Function) bool {
 	// Tarjan SCC on the static call subgraph reachable from root.
 	var (

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo/cl/blocks"
 	"github.com/xgo-dev/llgo/internal/corov2"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
@@ -634,7 +635,7 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, map[
 							return nil, nil, nil, false
 						}
 						_, _, ftype := p.funcName(cv)
-						if ftype == goFunc && p.coroV2FuncIsAsync(cv) {
+						if ftype == goFunc && p.coroV2FuncIsAsync(cv) && !p.coroV2CanSpecializePlainCall(cv, &iv.Call) {
 							if cv.Pkg != nil && cv.Pkg.Pkg != nil && cv.Pkg.Pkg.Path() == "reflect" {
 								return nil, nil, nil, false
 							}
@@ -939,7 +940,7 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 					case llgoAlloca, llgoAllocaCStr, llgoAllocaCStrs, llgoSigsetjmp:
 						return false
 					case goFunc:
-						if p.coroV2FuncIsAsync(cv) {
+						if p.coroV2FuncIsAsync(cv) && !p.coroV2CanSpecializePlainCall(cv, &iv.Call) {
 							return false
 						}
 					}
@@ -1246,7 +1247,7 @@ func (p *context) coroV2FastWrapperPlan(f *ssa.Function) []bool {
 					case llgoAlloca, llgoAllocaCStr, llgoAllocaCStrs, llgoSigsetjmp:
 						return false
 					case goFunc:
-						if p.coroV2FuncIsAsync(cv) {
+						if p.coroV2FuncIsAsync(cv) && !p.coroV2CanSpecializePlainCall(cv, &iv.Call) {
 							return false
 						}
 					}
@@ -2403,6 +2404,14 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 		if handled, ret := p.coroV2TrySpecialRuntimeCall(b, cv, call, line); handled {
 			return ret, true
 		}
+		if specFn, keepIdx, ok := p.coroV2TrySpecializePlainCall(cv, call); ok {
+			filtered := make([]ssa.Value, len(keepIdx))
+			for i, idx := range keepIdx {
+				filtered[i] = call.Args[idx]
+			}
+			cArgs := p.compileValues(b, filtered, fnNormal)
+			return b.Call(specFn.Expr, cArgs...), true
+		}
 		aFn, _, ftype := p.compileFunction(cv)
 		if ftype != goFunc || !p.coroV2FuncIsAsync(cv) {
 			return llssa.Nil, false
@@ -2999,4 +3008,239 @@ func (p *context) assertNilDerefAt(b llssa.Builder, ptr llssa.Expr, pos token.Po
 		return
 	}
 	b.AssertNilDeref(ptr)
+}
+
+func coroV2ParamCallOnly(param *ssa.Parameter) bool {
+	if param == nil {
+		return false
+	}
+	refs := param.Referrers()
+	if refs == nil || len(*refs) == 0 {
+		return false
+	}
+	hasCall := false
+	for _, r := range *refs {
+		if _, isDbg := r.(*ssa.DebugRef); isDbg {
+			continue
+		}
+		call, ok := r.(*ssa.Call)
+		if !ok || call.Call.IsInvoke() || call.Call.Value != param {
+			return false
+		}
+		for _, arg := range call.Call.Args {
+			if arg == param {
+				return false
+			}
+		}
+		hasCall = true
+	}
+	return hasCall
+}
+
+// coroV2SpecializePlainPlan checks whether a same-package call to a small Async
+// helper passing concrete static Plain function argument(s) (e.g.
+// internal/poll.ignoringEINTRIO(syscall.Read/Write/ReadDirent, ...)) can be
+// monomorphized into a provably Plain internal clone with zero coroutine frame.
+func (p *context) coroV2SpecializePlainPlan(
+	callee *ssa.Function, call *ssa.CallCommon,
+) (bound map[*ssa.Parameter]*ssa.Function, boundIdx []int, keepIdx []int, live []bool, ok bool) {
+	if !p.coroV2Enabled() || callee == nil || call == nil || call.IsInvoke() {
+		return nil, nil, nil, nil, false
+	}
+	if p.pkg != nil && corov2.IsRuntimeCorePkg(p.pkg.Path()) {
+		return nil, nil, nil, nil, false
+	}
+	if callee.Pkg != p.goPkg || len(callee.Blocks) == 0 || len(callee.FreeVars) > 0 {
+		return nil, nil, nil, nil, false
+	}
+	if callee.Signature == nil || callee.Signature.Recv() != nil || callee.Signature.Variadic() {
+		return nil, nil, nil, nil, false
+	}
+	if len(call.Args) != len(callee.Params) {
+		return nil, nil, nil, nil, false
+	}
+	if callee.Recover != nil || isCgoExternSymbol(callee) || callee.Name() == "init" || strings.HasPrefix(callee.Name(), "init$") {
+		return nil, nil, nil, nil, false
+	}
+	if p.funcKind(callee) != fnNormal {
+		return nil, nil, nil, nil, false
+	}
+	_, _, ftype := p.funcName(callee)
+	if ftype != goFunc || !p.coroV2FuncIsAsync(callee) || p.functionUsesRecover(callee) {
+		return nil, nil, nil, nil, false
+	}
+
+	live = corov2.LiveBlocks(callee)
+	liveBlks, liveInstrs := 0, 0
+	for _, blk := range callee.Blocks {
+		if !live[blk.Index] {
+			continue
+		}
+		liveBlks++
+		for _, ins := range blk.Instrs {
+			if _, isDbg := ins.(*ssa.DebugRef); !isDbg {
+				liveInstrs++
+			}
+		}
+	}
+	if liveBlks > 8 || liveInstrs > 48 {
+		return nil, nil, nil, nil, false
+	}
+
+	for i, arg := range call.Args {
+		param := callee.Params[i]
+		canBind := false
+		if argFn, isFn := arg.(*ssa.Function); isFn && argFn != nil && len(argFn.FreeVars) == 0 {
+			if _, _, argFType := p.funcName(argFn); argFType == goFunc && p.funcKind(argFn) == fnNormal && !p.coroV2FuncIsAsync(argFn) {
+				if _, isSig := param.Type().Underlying().(*types.Signature); isSig &&
+					types.Identical(p.patchType(argFn.Signature), p.patchType(param.Type().Underlying())) &&
+					coroV2ParamCallOnly(param) {
+					if bound == nil {
+						bound = make(map[*ssa.Parameter]*ssa.Function, 1)
+					}
+					bound[param] = argFn
+					boundIdx = append(boundIdx, i)
+					canBind = true
+				}
+			}
+		}
+		if !canBind {
+			keepIdx = append(keepIdx, i)
+		}
+	}
+	if len(bound) == 0 {
+		return nil, nil, nil, nil, false
+	}
+	if p.coroV2Analyzer.MaySuspendWithStaticParams(callee, bound) {
+		return nil, nil, nil, nil, false
+	}
+	return bound, boundIdx, keepIdx, live, true
+}
+
+func (p *context) coroV2CanSpecializePlainCall(callee *ssa.Function, call *ssa.CallCommon) bool {
+	_, _, _, _, ok := p.coroV2SpecializePlainPlan(callee, call)
+	return ok
+}
+
+// coroV2TrySpecializePlainCall gets or emits a deduplicated internal Plain
+// specialization of callee with static Plain function parameters bound to their
+// concrete targets, returning the specialized function and remaining arg indices.
+func (p *context) coroV2TrySpecializePlainCall(callee *ssa.Function, call *ssa.CallCommon) (llssa.Function, []int, bool) {
+	bound, boundIdx, keepIdx, live, ok := p.coroV2SpecializePlainPlan(callee, call)
+	if !ok {
+		return nil, nil, false
+	}
+	pkgTypes, calleeName, _ := p.funcName(callee)
+	var key strings.Builder
+	key.WriteString(calleeName)
+	key.WriteString("$corov2spec")
+	for _, idx := range boundIdx {
+		_, targetName, _ := p.funcName(bound[callee.Params[idx]])
+		key.WriteString("$p")
+		key.WriteString(strconv.Itoa(idx))
+		key.WriteByte('=')
+		key.WriteString(targetName)
+	}
+	specName := key.String()
+	if p.coroV2SpecFuncs == nil {
+		p.coroV2SpecFuncs = make(map[string]llssa.Function, 4)
+	}
+	if existing, exists := p.coroV2SpecFuncs[specName]; exists {
+		return existing, keepIdx, true
+	}
+
+	origSig := p.patchType(callee.Signature).(*types.Signature)
+	keptVars := make([]*types.Var, len(keepIdx))
+	paramIdxMap := make(map[*ssa.Parameter]int, len(keepIdx))
+	for newIdx, oldIdx := range keepIdx {
+		param := callee.Params[oldIdx]
+		keptVars[newIdx] = types.NewParam(param.Pos(), nil, param.Name(), p.patchType(param.Type()))
+		paramIdxMap[param] = newIdx
+	}
+	specSig := types.NewSignatureType(nil, nil, nil, types.NewTuple(keptVars...), origSig.Results(), false)
+
+	specFn := p.pkg.NewFuncEx(specName, specSig, llssa.InGo, false, false)
+	specFn.LLVMValue().SetLinkage(llvm.InternalLinkage)
+	if disableInline || hasNoInlineDirective(callee) || needsRuntimeStackNoInline(pkgTypes, callee) || p.needsPCLineNoInline(callee) {
+		specFn.Inline(llssa.NoInline)
+	}
+	specFn.MakeBlocks(len(callee.Blocks))
+	if p.prog.FuncInfoMetadataEnabled() {
+		goName := calleeName
+		if pkgTypes != nil {
+			goName = funcName(pkgTypes, callee, false)
+		}
+		pos := p.funcInfoPosition(callee)
+		p.pkg.EmitFuncInfo(specFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
+	}
+	p.coroV2SpecFuncs[specName] = specFn
+
+	savedState := p.state
+	p.inits = append(p.inits, func() {
+		oldFn, oldGoFn := p.fn, p.goFn
+		oldMethodNil, oldRecvNil := p.methodNilDerefChecks, p.recvNilDerefChecks
+		oldCallerMark := p.callerFrameMark
+		oldLocality := p.locality.function
+		oldRecoverSlots, oldImplicitDefers := p.recoverSlots, p.implicitDeferResults
+		oldGCRoots, oldGCClosRoot := p.gcRoots, p.gcClosureRoot
+		oldSafeEntry, oldSafepoints := p.safepointEntry, p.safepoints
+		oldCoroV2, oldCoroV2Live := p.coroV2, p.coroV2LiveBlocks
+		oldSpecMap, oldSpecIdx := p.coroV2SpecParamMap, p.coroV2SpecParamIdx
+		oldDebug, oldDebugSyms := p.options.Debug, p.options.DebugSymbols
+		oldDIVars, oldAllocVars := p.debugDIVars, p.debugAllocVars
+		oldBvals, oldPhis, oldBlkInfos := p.bvals, p.phis, p.blkInfos
+		oldState := p.state
+		defer func() {
+			p.fn, p.goFn = oldFn, oldGoFn
+			p.methodNilDerefChecks, p.recvNilDerefChecks = oldMethodNil, oldRecvNil
+			p.callerFrameMark = oldCallerMark
+			p.locality.function = oldLocality
+			p.recoverSlots, p.implicitDeferResults = oldRecoverSlots, oldImplicitDefers
+			p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosRoot
+			p.safepointEntry, p.safepoints = oldSafeEntry, oldSafepoints
+			p.coroV2, p.coroV2LiveBlocks = oldCoroV2, oldCoroV2Live
+			p.coroV2SpecParamMap, p.coroV2SpecParamIdx = oldSpecMap, oldSpecIdx
+			p.options.Debug, p.options.DebugSymbols = oldDebug, oldDebugSyms
+			p.debugDIVars, p.debugAllocVars = oldDIVars, oldAllocVars
+			p.bvals, p.phis, p.blkInfos = oldBvals, oldPhis, oldBlkInfos
+			p.state = oldState
+		}()
+
+		p.fn = specFn
+		p.goFn = callee
+		p.coroV2 = nil
+		p.coroV2LiveBlocks = live
+		p.coroV2SpecParamMap = bound
+		p.coroV2SpecParamIdx = paramIdxMap
+		p.options.Debug = false
+		p.options.DebugSymbols = false
+		p.debugDIVars = nil
+		p.debugAllocVars = nil
+		p.callerFrameMark = llssa.Nil
+		p.locality.function = localityFunction{}
+		p.state = savedState
+		p.recoverSlots = nil
+		p.phis = nil
+		p.prepareExportedLocalContext(callee)
+		p.bvals = make(map[ssa.Value]llssa.Expr)
+		p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(callee, p.options.ReceiverNilChecks)
+		p.prepareCooperativeSafepoints(callee, false)
+		p.prepareGCRoots(callee, false)
+
+		b := specFn.NewBuilder()
+		p.initGCRoots(b, callee)
+		off := make([]int, len(callee.Blocks))
+		for i, block := range callee.Blocks {
+			off[i] = p.compilePhis(b, block)
+		}
+		p.blkInfos = blocks.Infos(callee.Blocks)
+		for i := 0; i >= 0; i = p.blkInfos[i].Next {
+			p.compileBlock(b, callee.Blocks[i], off[i], false)
+		}
+		for _, phi := range p.phis {
+			phi()
+		}
+		b.EndBuild()
+	})
+	return specFn, keepIdx, true
 }

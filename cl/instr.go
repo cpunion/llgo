@@ -2531,6 +2531,13 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 		return r
 	}
 	cv := call.Value
+	if p.coroV2SpecParamMap != nil && call.Method == nil {
+		if param, ok := cv.(*ssa.Parameter); ok {
+			if target, ok := p.coroV2SpecParamMap[param]; ok {
+				cv = target
+			}
+		}
+	}
 	mayRecover := p.callMayRecover(cv)
 	if mthd := call.Method; mthd != nil {
 		reflectCheck := p.reflectTypeMethodCheck(call, mthd)
@@ -2591,6 +2598,17 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 		args := p.compileValues(b, args, kind)
 		ret = p.emitDo(b, act, ds, false, llssa.Builtin(fn), llssa.Builder.Call, args...)
 	case *ssa.Function:
+		if p.coroV2Enabled() && act == llssa.Call {
+			if specFn, keepIdx, ok := p.coroV2TrySpecializePlainCall(cv, call); ok {
+				filtered := make([]ssa.Value, len(keepIdx))
+				for i, idx := range keepIdx {
+					filtered[i] = args[idx]
+				}
+				cArgs := p.compileValues(b, filtered, fnNormal)
+				ret = p.emitDo(b, act, ds, mayRecover, specFn.Expr, llssa.Builder.Call, cArgs...)
+				return
+			}
+		}
 		aFn, pyFn, ftype := p.compileFunction(cv)
 		// TODO(xsw): check ca != llssa.Call
 		switch ftype {
