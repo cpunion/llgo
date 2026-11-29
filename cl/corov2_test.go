@@ -34,6 +34,14 @@ func plainAdd(a, b int) int { return a + b }
 
 func plainPanic(s []int, i int) int { return s[i] }
 
+func nestedLoops(ch chan int, n int) {
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			ch <- j
+		}
+	}
+}
+
 func testRecoverAsync() (res int) {
 	ch := make(chan int, 1)
 	defer func() {
@@ -74,6 +82,7 @@ func main() {
 	var adder Adder = Offset(5)
 	_ = fn(adder.Add(10), sum+selSum)
 	_ = testRecoverAsync()
+	nestedLoops(a, 0)
 	println("COROV2_OK", sum, selSum)
 }
 `
@@ -104,6 +113,23 @@ func main() {
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	nested := lpkg.Module().NamedFunction("main.nestedLoops$async.slow")
+	if nested.IsNil() {
+		nested = lpkg.Module().NamedFunction("main.nestedLoops$async")
+	}
+	if nested.IsNil() {
+		t.Fatal("missing nested loop coroutine")
+	}
+	ir := nested.String()
+	loopPolls := 0
+	for _, line := range strings.Split(ir, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "%corov2.need_yield") && strings.Contains(line, " = icmp ") {
+			loopPolls++
+		}
+	}
+	if fairPolls := strings.Count(ir, "@__llgo_coro_poll_fair_root("); loopPolls != 2 || fairPolls != 1 {
+		t.Fatalf("got %d loop polls and %d fairness polls, want 2 and 1", loopPolls, fairPolls)
 	}
 	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
 		t.Fatalf("LowerCoroV2Module failed: %v\nIR:\n%s", err, lpkg.String())

@@ -958,3 +958,43 @@ func TestLocalRunqFairnessUnderContinuousRunnext(t *testing.T) {
 	}
 	t.Logf("displaced p.ring FIFO waiter ran at exchange %d / %d (singleP budget=%d)", at, exchangesTotal, maxRunnextStreakSingleP)
 }
+
+func TestLocalFairnessPollPreservesPendingHandoff(t *testing.T) {
+	var p P
+	p.init(0, maxRunnextStreakSingleP)
+	wrapper := &Frame{Desc: &FrameDesc{Name: "main._llgo_coro_go$0$async"}}
+	root := &Frame{Desc: &FrameDesc{Name: "main.work"}, Parent: wrapper}
+	child := &Frame{Desc: root.Desc, Parent: root} // recursive activation shares the descriptor
+
+	g := &G{Preempt: preemptFair, curP: &p, fairRoot: fairRootFrame(child)}
+	if g.fairRoot != root {
+		t.Fatalf("fairness root = %v, want %v", g.fairRoot, root)
+	}
+	if g.pollFairRoot(child) || g.fairYield {
+		t.Fatal("a nested Go frame consumed the fairness request")
+	}
+
+	peer := &G{ID: 2}
+	p.pushLocal(peer, true)
+	if g.pollFairRoot(root) || g.fairYield {
+		t.Fatal("fairness would interrupt a pending runnext handoff")
+	}
+	if got := p.popLocal(); got != peer {
+		t.Fatalf("pending handoff = %v, want %v", got, peer)
+	}
+	if !g.pollFairRoot(root) || !g.fairYield {
+		t.Fatal("outer loop with no pending handoff should yield locally")
+	}
+
+	g.fairYield = false
+	g.Preempt = preemptFair
+	g.MarkYield()
+	if g.fairYield {
+		t.Fatal("an explicit yield inherited an unconsumed fairness request")
+	}
+	g.Preempt = preemptNormal
+	p.pushLocal(peer, true)
+	if !g.pollFairRoot(child) || g.fairYield {
+		t.Fatal("ordinary preemption should remain independent of local fairness")
+	}
+}

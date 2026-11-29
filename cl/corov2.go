@@ -4100,10 +4100,40 @@ func (p *context) coroV2MaybePreemptBackEdge(from *ssa.BasicBlock, pos token.Pos
 	}
 	for _, s := range from.Succs {
 		if s.Dominates(from) {
-			p.coroV2.coro.EmitPreemptCheck(p.coroV2Line(pos))
+			p.coroV2.coro.EmitPreemptCheck(p.coroV2Line(pos), coroV2IsOuterLoop(s))
 			return
 		}
 	}
+}
+
+// coroV2IsOuterLoop is true when the header is outside every enclosing
+// natural loop. For each dominating header, walk backwards from its latches.
+func coroV2IsOuterLoop(header *ssa.BasicBlock) bool {
+	for outer := header.Idom(); outer != nil; outer = outer.Idom() {
+		var work []*ssa.BasicBlock
+		for _, pred := range outer.Preds {
+			if pred != outer && outer.Dominates(pred) {
+				work = append(work, pred)
+			}
+		}
+		if len(work) == 0 {
+			continue
+		}
+		seen := make(map[*ssa.BasicBlock]bool)
+		for len(work) != 0 {
+			b := work[len(work)-1]
+			work = work[:len(work)-1]
+			if b == header {
+				return false
+			}
+			if b == outer || seen[b] || !outer.Dominates(b) {
+				continue
+			}
+			seen[b] = true
+			work = append(work, b.Preds...)
+		}
+	}
+	return true
 }
 
 // isCoroV2AbiClosureVal reports whether a Plain closure call invokes a Go

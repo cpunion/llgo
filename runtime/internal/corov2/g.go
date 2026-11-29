@@ -10,6 +10,12 @@ const (
 	GDead     uint8 = 6
 )
 
+// Preemption modes consumed by the CoroV2 compiler.
+const (
+	preemptNormal uint32 = 1
+	preemptFair   uint32 = 2
+)
+
 // Two-phase lock-free park/ready FSM prevents waking a goroutine while its
 // caller chain is still unwinding back to the scheduler loop.
 const (
@@ -71,7 +77,7 @@ type gPanicState struct {
 // at the top of the struct so LLVM loads them with small immediate offsets from %g.
 type G struct {
 	// Hot compiler-visible fields (offsets 0..32 on 64-bit):
-	Preempt        uint32         // offset 0: non-zero requests cooperative yield at loop backedge
+	Preempt        uint32         // offset 0: cooperative preemption mode
 	Panicking      uint8          // offset 4: non-zero while unwinding a panic or Goexit
 	Goexiting      uint8          // offset 5: non-zero when unwind was initiated by runtime.Goexit
 	Completed      uint8          // offset 6: set to 1 when a resumed coroutine frame finishes
@@ -84,7 +90,7 @@ type G struct {
 	yielded        bool
 	Status         uint8 // GRunnable / GRunning / GWaiting / GDead
 	inSyscall      uint8 // 1 if this G owns p.inSyscall==1 (prevents comp-M ExitSyscall deadlock)
-	_pad0          uint8
+	fairYield      bool
 	ovfDepth       uint16 // current overflow slab chain depth (triggers trampoline unwind on deep recursion)
 
 	// Per-G overflow slab stack (nil while frames fit inside inlineBuf).
@@ -115,6 +121,7 @@ type G struct {
 	// Embedded inline base slab (208-216 usable 16-byte-aligned bytes; total
 	// sizeof(G) <= 384 bytes) so small goroutines require zero extra allocations.
 	inlineBuf [27]uint64
+	fairRoot  *Frame
 }
 
 func (g *G) ensurePanicState() *gPanicState {
@@ -175,6 +182,21 @@ func (g *G) SpliceSuspended() bool {
 // wait queue (channel, timer, semaphore, netpoll) and suspends its coroutine.
 func (g *G) ArmPark() {
 	atomicStoreU32(&g.parkState, parkArmed)
+}
+
+// pollFairRoot admits a local fairness yield only at the goroutine's outer
+// loop and only after its current handoff has no remaining runnable successor.
+func (g *G) pollFairRoot(frame *Frame) bool {
+	mode := atomicLoadU32(&g.Preempt)
+	if mode == preemptNormal {
+		return true
+	}
+	p := g.curP
+	if mode != preemptFair || frame == nil || frame != g.fairRoot || p == nil || atomicLoadU32(&p.hasRunnext) != 0 {
+		return false
+	}
+	g.fairYield = true
+	return true
 }
 
 // MarkYield marks g as cooperatively yielding (to be re-enqueued when its

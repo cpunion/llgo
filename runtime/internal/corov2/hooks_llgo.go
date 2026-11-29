@@ -35,6 +35,11 @@ func coroV2PushFrameHook(gp, framePtr, hdl, desc unsafe.Pointer, line uint32) {
 	g.PushSuspendFrame(f)
 }
 
+//go:linkname coroV2PollFairRoot __llgo_coro_poll_fair_root
+func coroV2PollFairRoot(gp, frame unsafe.Pointer) bool {
+	return (*G)(gp).pollFairRoot((*Frame)(frame))
+}
+
 //go:linkname coroV2YieldHook __llgo_coro_yield
 func coroV2YieldHook(gp unsafe.Pointer) {
 	(*G)(gp).MarkYield()

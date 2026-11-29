@@ -6,10 +6,12 @@ const (
 	localRunqCap            = 256
 	maxRunnextStreak        = 8
 	maxRunnextStreakSingleP = 512
-	maxFreeGPerP            = 128
-	gFreeBatch              = 64
-	maxGlobalFreeG          = 32768
-	goidBatchSize           = 16
+	// Prefer a cooperative turn at a loop boundary before the hard limit.
+	singlePFairnessThreshold = 128
+	maxFreeGPerP             = 128
+	gFreeBatch               = 64
+	maxGlobalFreeG           = 32768
+	goidBatchSize            = 16
 )
 
 // Hooks connects the pure-Go scheduler core to host OS / LLVM runtime services.
@@ -48,24 +50,24 @@ type Hooks struct {
 
 // P holds per-processor local scheduling state (LIFO runnext + circular runq).
 type P struct {
-	id           int32
-	mu           spinLock
-	ringCount    uint32 // atomic: number of Gs in ring (tail - head)
-	hasRunnext   uint32 // atomic: 1 if runnext != nil
-	runnext      *G
-	ring         [localRunqCap]*G
+	id            int32
+	mu            spinLock
+	ringCount     uint32 // atomic: number of Gs in ring (tail - head)
+	hasRunnext    uint32 // atomic: 1 if runnext != nil
+	runnext       *G
+	ring          [localRunqCap]*G
 	head          uint32
 	tail          uint32
 	schedTick     uint32
 	runnextStreak uint32
 	runnextBudget uint32
 	rng           uint32
-	curG         unsafe.Pointer // atomic *G currently running on this P
-	freeG        *G             // single-M owned free G list (reuses base slab)
-	freeGCount   int
-	goidCache    uint64
-	goidCacheEnd uint64
-	liveDelta    int64 // atomic: per-P spawn/exit delta (avoids cross-core liveGs ping-pong)
+	curG          unsafe.Pointer // atomic *G currently running on this P
+	freeG         *G             // single-M owned free G list (reuses base slab)
+	freeGCount    int
+	goidCache     uint64
+	goidCacheEnd  uint64
+	liveDelta     int64 // atomic: per-P spawn/exit delta (avoids cross-core liveGs ping-pong)
 
 	// Per-P sharded timer heap (eliminates global timerMu contention on multi-P).
 	timerMu     spinLock
@@ -151,6 +153,8 @@ func (p *P) freeGToPool(s *Scheduler, g *G) {
 	g.Completed = 0
 	g.inSyscall = 0
 	g.yielded = false
+	g.fairYield = false
+	g.fairRoot = nil
 	g.panicState = nil
 	g.SuspendHead = nil
 	g.SuspendTail = nil
@@ -310,7 +314,7 @@ func (p *P) stealHalf(victim *P, stealRunNext bool) *G {
 	if take == 0 {
 		take = 1
 	}
-	var batch [localRunqCap / 2 + 1]*G
+	var batch [localRunqCap/2 + 1]*G
 	for i := uint32(0); i < take; i++ {
 		batch[i] = victim.ring[victim.head%localRunqCap]
 		victim.ring[victim.head%localRunqCap] = nil
@@ -754,7 +758,7 @@ func (s *Scheduler) PreemptAll() {
 	for i := range s.ps {
 		if ptr := atomicLoadPtr(&s.ps[i].curG); ptr != nil {
 			g := (*G)(ptr)
-			atomicStoreU32(&g.Preempt, 1)
+			atomicStoreU32(&g.Preempt, preemptNormal)
 		}
 	}
 }
@@ -1172,6 +1176,29 @@ func (s *Scheduler) injectReadyList(p *P, head *G) *G {
 	return first
 }
 
+// fairRootFrame finds the outermost Go frame beneath any synthetic go wrapper.
+func fairRootFrame(top *Frame) *Frame {
+	var root *Frame
+	for frame := top; frame != nil; frame = frame.Parent {
+		if frame.Desc == nil {
+			continue
+		}
+		const wrapper = "._llgo_coro_go$"
+		name := frame.Desc.Name
+		synthetic := false
+		for i := 0; i+len(wrapper) <= len(name); i++ {
+			if name[i:i+len(wrapper)] == wrapper {
+				synthetic = true
+				break
+			}
+		}
+		if !synthetic {
+			root = frame
+		}
+	}
+	return root
+}
+
 func (s *Scheduler) execG(p *P, g *G) {
 	g.curP = p
 	g.Status = GRunning
@@ -1192,6 +1219,11 @@ func (s *Scheduler) execG(p *P, g *G) {
 	}
 	if s.hooks.OnBindG != nil {
 		s.hooks.OnBindG(g)
+	}
+	if p.runnextBudget == maxRunnextStreakSingleP && p.runnextStreak >= singlePFairnessThreshold {
+		if root := fairRootFrame(g.Top); root != nil && atomicCasU32(&g.Preempt, 0, preemptFair) {
+			g.fairRoot = root
+		}
 	}
 
 	// First activation: run eager-start root function.
@@ -1245,6 +1277,9 @@ func (s *Scheduler) execG(p *P, g *G) {
 		}
 	}
 
+	if g.fairRoot != nil {
+		g.fairRoot = nil
+	}
 	if s.hooks.OnBindG != nil {
 		s.hooks.OnBindG(nil)
 	}
@@ -1293,6 +1328,13 @@ func (s *Scheduler) execG(p *P, g *G) {
 	// gopreempt_m / Gosched) so queued workers drain fairly and recycle Gs.
 	if g.yielded {
 		g.yielded = false
+		if g.fairYield {
+			// The suspension completed a local handoff. Put this G behind
+			// the queued work on the same P.
+			g.fairYield = false
+			s.enqueue(g, p, false, false)
+			return
+		}
 		g.Status = GRunnable
 		s.pushGlobal(g)
 		if len(s.ps) > 1 {

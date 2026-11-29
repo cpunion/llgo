@@ -762,7 +762,7 @@ func (b Builder) beginCoroV2(
 
 		b.impl.SetInsertPointAtEnd(slowPreemptBlk)
 		preemptVal := b.impl.CreateLoad(i32Ty, gParam.impl, "corov2.slow.preempt")
-		needYield := b.impl.CreateICmp(llvm.IntNE, preemptVal, llvm.ConstInt(i32Ty, 0, false), "corov2.slow.yield")
+		needYield := b.impl.CreateICmp(llvm.IntEQ, preemptVal, llvm.ConstInt(i32Ty, coroV2NormalPreempt, false), "corov2.slow.yield")
 		b.impl.CreateCondBr(needYield, slowYieldBlk, bodyStart)
 
 		b.impl.SetInsertPointAtEnd(slowYieldBlk)
@@ -1582,20 +1582,40 @@ func (c *CoroV2Builder) EmitCheckPanic(unwindBlk llvm.BasicBlock) llvm.BasicBloc
 	return okBlk
 }
 
-// EmitPreemptCheck emits a single-load cooperative preemption check:
-//
-//	if *(uint32*)(%g + 0) != 0 { __llgo_coro_yield(%g); suspend }
-func (c *CoroV2Builder) EmitPreemptCheck(line uint32) llvm.BasicBlock {
+// Preemption modes shared with runtime/internal/corov2.
+const (
+	coroV2NormalPreempt = 1
+	coroV2FairPreempt   = 2
+)
+
+// EmitPreemptCheck emits a cooperative preemption poll. A local fairness
+// request may yield only at a qualifying loop boundary.
+func (c *CoroV2Builder) EmitPreemptCheck(line uint32, fairBoundary bool) llvm.BasicBlock {
 	b := c.b
 	ctx := b.Prog.ctx
 	i32Ty := b.Prog.tyInt32()
 
 	preemptVal := b.impl.CreateLoad(i32Ty, c.gParam, "corov2.preempt")
-	needYield := b.impl.CreateICmp(llvm.IntNE, preemptVal, llvm.ConstInt(i32Ty, 0, false), "corov2.need_yield")
-
 	yieldBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield")
 	contBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield.cont")
-	b.impl.CreateCondBr(needYield, yieldBlk, contBlk)
+	if fairBoundary {
+		needYield := b.impl.CreateICmp(llvm.IntNE, preemptVal, llvm.ConstInt(i32Ty, 0, false), "corov2.need_yield")
+		checkBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield.check")
+		fairBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield.fair")
+		b.impl.CreateCondBr(needYield, checkBlk, contBlk)
+
+		b.impl.SetInsertPointAtEnd(checkBlk)
+		fair := b.impl.CreateICmp(llvm.IntEQ, preemptVal, llvm.ConstInt(i32Ty, coroV2FairPreempt, false), "corov2.fair")
+		b.impl.CreateCondBr(fair, fairBlk, yieldBlk)
+
+		b.impl.SetInsertPointAtEnd(fairBlk)
+		pollFn, pollTy := b.Pkg.coroV2PollFairRoot()
+		allow := b.impl.CreateCall(pollTy, pollFn, []llvm.Value{c.gParam, c.frameSlot}, "corov2.yield.allowed")
+		b.impl.CreateCondBr(allow, yieldBlk, contBlk)
+	} else {
+		needYield := b.impl.CreateICmp(llvm.IntEQ, preemptVal, llvm.ConstInt(i32Ty, coroV2NormalPreempt, false), "corov2.need_yield")
+		b.impl.CreateCondBr(needYield, yieldBlk, contBlk)
+	}
 
 	b.impl.SetInsertPointAtEnd(yieldBlk)
 	yieldFn, yieldFnTy := b.Pkg.coroV2YieldHook()
@@ -3040,6 +3060,11 @@ func (p Package) coroV2PushFrameHook() (llvm.Value, llvm.Type) {
 	ptrTy := p.Prog.VoidPtr().ll
 	i32Ty := p.Prog.tyInt32()
 	return p.declareCoroV2Hook("__llgo_coro_push_frame", p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy, ptrTy, ptrTy, i32Ty})
+}
+
+func (p Package) coroV2PollFairRoot() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.VoidPtr().ll
+	return p.declareCoroV2Hook("__llgo_coro_poll_fair_root", p.Prog.ctx.Int1Type(), []llvm.Type{ptrTy, ptrTy})
 }
 
 func (p Package) coroV2YieldHook() (llvm.Value, llvm.Type) {
