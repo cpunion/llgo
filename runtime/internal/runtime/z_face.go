@@ -248,6 +248,10 @@ func IfaceType(i iface) *abi.Type {
 	return i.tab._type
 }
 
+func EfaceType(e eface) *abi.Type {
+	return e._type
+}
+
 func IfacePtrData(i iface) unsafe.Pointer {
 	if i.tab == nil {
 		panic(errorString("invalid memory address or nil pointer dereference"))

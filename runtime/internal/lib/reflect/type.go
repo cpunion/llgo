@@ -844,22 +844,23 @@ func (t *structType) FieldByName(name string) (f StructField, present bool) {
 	return t.FieldByNameFunc(func(s string) bool { return s == name })
 }
 
+//go:linkname efaceType github.com/xgo-dev/llgo/runtime/internal/runtime.EfaceType
+func efaceType(i any) *abi.Type
+
 // TypeOf returns the reflection Type that represents the dynamic type of i.
 // If i is a nil interface value, TypeOf returns nil.
 func TypeOf(i any) Type {
-	eface := *(*emptyInterface)(unsafe.Pointer(&i))
+	typ := efaceType(i)
 	// check nil
-	if eface.typ == nil {
+	if typ == nil {
 		return nil
 	}
 	// check closure type
-	if eface.typ.IsClosure() {
-		ft := toFuncType(eface.typ.StructType())
+	if typ.IsClosure() {
+		ft := toFuncType(typ.StructType())
 		return toType(&ft.Type)
 	}
-	// Noescape so this doesn't make i to escape. See the comment
-	// at Value.typ for why this is safe.
-	return toType((*abi.Type)(unsafe.Pointer(eface.typ)))
+	return toType(typ)
 }
 
 var namedFuncMap sync.Map // map[*abi.StructType]*abi.FuncType
