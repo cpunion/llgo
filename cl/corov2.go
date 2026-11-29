@@ -1268,7 +1268,7 @@ func (p *context) coroV2FastAllocSafeAcrossCoroBegin(alloc *ssa.Alloc, fastBlks 
 	if directOnly {
 		return true
 	}
-	return coroV2ValueStaysInBlocks(alloc, fastBlks) && p.coroV2ValueDoesNotEscape(alloc, 0)
+	return coroV2ValueStaysInBlocks(alloc, fastBlks) && p.coroV2ValueDoesNotEscape(alloc, 0, false)
 }
 
 // coroV2ValueStaysInBlocks conservatively reports whether root and all values

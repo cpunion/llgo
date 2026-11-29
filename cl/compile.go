@@ -1639,7 +1639,7 @@ func isBlockInLoop(blk *ssa.BasicBlock) bool {
 
 // isCoroV2NonEscapingAlloc performs a conservative escape check for non-loop
 // local allocations (up to 512 bytes) when corov2 is enabled, tracing up to
-// two static Plain callee hops. Eliminates heap allocations for strictly local
+// four static callee hops. Eliminates heap allocations for strictly local
 // addressable values such as sync/atomic.Value.Load/Store, bytes.TrimLeft's
 // asciiSet, small local buffers, and map_fast* key locals without risking
 // loop-aliasing or pointer escape.
@@ -1659,7 +1659,12 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 			return false
 		}
 	}
-	return p.coroV2ValueDoesNotEscape(v, 0)
+	// Only a split coroutine can keep an address stable while a child
+	// suspends. Lazy/fast wrappers may forward ownership from their
+	// native stack to a continuation, so keep their existing restriction.
+	st := p.coroV2
+	frameLocal := st != nil && st.coro != nil && st.fastBlks == nil
+	return p.coroV2ValueDoesNotEscape(v, 0, frameLocal)
 }
 
 // isNonEscapingAppendVarargsAlloc reports whether v is a small heap-marked
@@ -1760,7 +1765,7 @@ func (p *context) tryCoroV2StackMakeSlice(b llssa.Builder, v *ssa.MakeSlice, t l
 			return llssa.Nil, false
 		}
 	}
-	if !p.coroV2ValueDoesNotEscape(v, 0) {
+	if !p.coroV2ValueDoesNotEscape(v, 0, false) {
 		return llssa.Nil, false
 	}
 	arrTy := p.type_(types.NewArray(sliceTy.Elem(), nCap), llssa.InGo)
@@ -1774,7 +1779,7 @@ func (p *context) tryCoroV2StackMakeSlice(b llssa.Builder, v *ssa.MakeSlice, t l
 	return ret, true
 }
 
-func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int) bool {
+func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal bool) bool {
 	work := []ssa.Value{root}
 	seen := map[ssa.Value]bool{root: true}
 	for len(work) > 0 {
@@ -1904,12 +1909,21 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int) bool {
 				case pkgPath == "github.com/xgo-dev/llgo/runtime/internal/clite" && (name == "Memcmp" || name == "Memset" || name == "Memcpy" || name == "Memmove"):
 					// Pure C memory leaf ops: pointer never escapes.
 				default:
-					// Bounded static Plain callee check (intra- or cross-package):
-					// if cur is only passed as argument(s) to a loaded Plain function
-					// whose corresponding parameter(s) never escape (and aren't returned),
-					// cur stays non-escaping (e.g. bytes.trimLeftASCII, encoding/binary).
-					if depth >= 2 || len(callee.Blocks) == 0 || p.coroV2FuncIsAsync(callee) {
+					if depth >= 4 {
 						return false
+					}
+					callee = p.resolveNonRedirectedGoCallee(callee)
+					if callee == nil {
+						return false
+					}
+					if p.coroV2FuncIsAsync(callee) {
+						// Limit suspend-crossing arguments to individual
+						// addresses, which CoroSplit keeps in the parent
+						// frame when they escape into a child call.
+						_, pointer := cur.Type().Underlying().(*types.Pointer)
+						if !frameLocal || !pointer {
+							return false
+						}
 					}
 					if r.Call.Value == cur {
 						return false
@@ -1921,7 +1935,7 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int) bool {
 						if idx >= len(callee.Params) {
 							return false
 						}
-						if !p.coroV2ValueDoesNotEscape(callee.Params[idx], depth+1) {
+						if !p.coroV2ValueDoesNotEscape(callee.Params[idx], depth+1, frameLocal) {
 							return false
 						}
 					}

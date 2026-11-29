@@ -195,7 +195,7 @@ func (v *noPtrBSSVerifier) isSafeScalarAtomicCallee(callee *ssa.Function, argIdx
 	return false
 }
 
-func (v *noPtrBSSVerifier) resolveGoCallee(callee *ssa.Function) *ssa.Function {
+func (p *context) resolveNonRedirectedGoCallee(callee *ssa.Function) *ssa.Function {
 	if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
 		return nil
 	}
@@ -203,12 +203,12 @@ func (v *noPtrBSSVerifier) resolveGoCallee(callee *ssa.Function) *ssa.Function {
 	if path == "unsafe" || path == "reflect" || path == "C" || path == "runtime/cgo" {
 		return nil
 	}
-	if _, _, ftype := v.ctx.funcName(callee); ftype != goFunc {
+	if _, _, ftype := p.funcName(callee); ftype != goFunc {
 		return nil
 	}
 	// If this package has an LLGo runtime/stdlib patch, resolve functions AND
 	// methods through patch.Alt so we never inspect an overridden unpatched body.
-	if patch, ok := v.ctx.patches[path]; ok && patch.Alt != nil && patch.Alt != callee.Pkg {
+	if patch, ok := p.patches[path]; ok && patch.Alt != nil && patch.Alt != callee.Pkg {
 		if resolved := resolveCoroV2InPatchedPkg(callee.Prog, patch, callee); resolved != nil {
 			callee = resolved
 		}
@@ -217,12 +217,12 @@ func (v *noPtrBSSVerifier) resolveGoCallee(callee *ssa.Function) *ssa.Function {
 		return nil
 	}
 	// Fail closed if the callee is redirected by a forward or reverse //go:linkname.
-	if callee.Parent() == nil && v.ctx.prog != nil {
+	if callee.Parent() == nil && p.prog != nil {
 		orgName := funcName(callee.Pkg.Pkg, callee, false)
-		if target, ok := v.ctx.prog.Linkname(orgName); ok && target != orgName {
+		if target, ok := p.prog.Linkname(orgName); ok && target != orgName {
 			return nil
 		}
-		if v.ctx.prog.HasLinknameTarget(orgName) {
+		if p.prog.HasLinknameTarget(orgName) {
 			return nil
 		}
 	}
@@ -239,7 +239,7 @@ func (v *noPtrBSSVerifier) verifyParam(callee *ssa.Function, argIdx int, argType
 	if v.isSafeScalarAtomicCallee(callee, argIdx, argType) {
 		return true
 	}
-	resolved := v.resolveGoCallee(callee)
+	resolved := v.ctx.resolveNonRedirectedGoCallee(callee)
 	if resolved == nil || argIdx < 0 || argIdx >= len(resolved.Params) {
 		return false
 	}
@@ -266,7 +266,7 @@ func (v *noPtrBSSVerifier) verifyParamField(callee *ssa.Function, argIdx, fieldI
 	if depth > maxNoPtrVerifyDepth || callee == nil {
 		return false
 	}
-	resolved := v.resolveGoCallee(callee)
+	resolved := v.ctx.resolveNonRedirectedGoCallee(callee)
 	if resolved == nil || argIdx < 0 || argIdx >= len(resolved.Params) {
 		return false
 	}
@@ -302,7 +302,7 @@ func (v *noPtrBSSVerifier) verifyConstructor(callee *ssa.Function, argIdx int, a
 	if !isStrictlyPointerFreeAddrOrSlice(v.ctx.patchType(argType)) {
 		return -1, false
 	}
-	resolved := v.resolveGoCallee(callee)
+	resolved := v.ctx.resolveNonRedirectedGoCallee(callee)
 	if resolved == nil || argIdx < 0 || argIdx >= len(resolved.Params) {
 		return -1, false
 	}
