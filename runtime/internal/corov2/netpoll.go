@@ -350,7 +350,7 @@ func netpollWriteDeadlineCB(arg unsafe.Pointer, seq uintptr) {
 
 // SetDeadline sets or clears relative read/write deadlines (in ns) on pd.
 // d == 0 clears the deadline; d < 0 marks immediately expired; d > 0 schedules
-// an inline timer firing after d ns.
+// a deadline d ns in the future.
 func (np *Netpoller) SetDeadline(pd *PollDesc, d int64, mode int) {
 	if pd == nil {
 		return
@@ -372,30 +372,10 @@ func (np *Netpoller) SetDeadline(pd *PollDesc, d int64, mode int) {
 		return
 	}
 	if mode == 'r' || mode == 'r'+'w' {
-		pd.rseq++
-		seq := pd.rseq
-		atomicStoreI64(&pd.rd, abs)
-		if abs > 0 {
-			np.sched.ScheduleInlineTimerArg(&pd.rt, abs, 0, netpollReadDeadlineCB, unsafe.Pointer(pd), seq)
-		} else {
-			np.sched.StopTimer(&pd.rt)
-			if abs < 0 {
-				rg = np.unblockSlot(&pd.rg, false)
-			}
-		}
+		rg = np.setDeadlineLocked(pd, 'r', abs)
 	}
 	if mode == 'w' || mode == 'r'+'w' {
-		pd.wseq++
-		seq := pd.wseq
-		atomicStoreI64(&pd.wd, abs)
-		if abs > 0 {
-			np.sched.ScheduleInlineTimerArg(&pd.wt, abs, 0, netpollWriteDeadlineCB, unsafe.Pointer(pd), seq)
-		} else {
-			np.sched.StopTimer(&pd.wt)
-			if abs < 0 {
-				wg = np.unblockSlot(&pd.wg, false)
-			}
-		}
+		wg = np.setDeadlineLocked(pd, 'w', abs)
 	}
 	pd.mu.unlock()
 
@@ -407,18 +387,45 @@ func (np *Netpoller) SetDeadline(pd *PollDesc, d int64, mode int) {
 	}
 }
 
-func (np *Netpoller) deadlineFired(pd *PollDesc, seq uintptr, isRead bool) {
-	var woken *G
-	pd.mu.lock()
-	if isRead {
-		if pd.rseq == seq && atomicLoadI64(&pd.rd) > 0 {
-			atomicStoreI64(&pd.rd, -1)
-			woken = np.unblockSlot(&pd.rg, false)
-		}
+func (np *Netpoller) setDeadlineLocked(pd *PollDesc, mode int, abs int64) *G {
+	d, seq, timer, waiter, callback := &pd.rd, &pd.rseq, &pd.rt, &pd.rg, netpollReadDeadlineCB
+	if mode == 'w' {
+		d, seq, timer, waiter, callback = &pd.wd, &pd.wseq, &pd.wt, &pd.wg, netpollWriteDeadlineCB
+	}
+	old := atomicLoadI64(d)
+	atomicStoreI64(d, abs)
+	// An existing timer at or before the new deadline can check the latest
+	// timestamp when it fires. Extending busy sockets in this way avoids
+	// moving their entries in the timer heap on each operation.
+	if old > 0 && abs >= old {
+		return nil
+	}
+	(*seq)++
+	if abs > 0 {
+		np.sched.ScheduleInlineTimerArg(timer, abs, 0, callback, unsafe.Pointer(pd), *seq)
 	} else {
-		if pd.wseq == seq && atomicLoadI64(&pd.wd) > 0 {
-			atomicStoreI64(&pd.wd, -1)
-			woken = np.unblockSlot(&pd.wg, false)
+		np.sched.StopTimer(timer)
+		if abs < 0 {
+			return np.unblockSlot(waiter, false)
+		}
+	}
+	return nil
+}
+
+func (np *Netpoller) deadlineFired(pd *PollDesc, seq uintptr, isRead bool) {
+	pd.mu.lock()
+	d, currentSeq, timer, waiter, callback := &pd.rd, pd.rseq, &pd.rt, &pd.rg, netpollReadDeadlineCB
+	if !isRead {
+		d, currentSeq, timer, waiter, callback = &pd.wd, pd.wseq, &pd.wt, &pd.wg, netpollWriteDeadlineCB
+	}
+	deadline := atomicLoadI64(d)
+	var woken *G
+	if currentSeq == seq && deadline > 0 {
+		if np.sched.NowNs() < deadline {
+			np.sched.ScheduleInlineTimerArg(timer, deadline, 0, callback, unsafe.Pointer(pd), seq)
+		} else {
+			atomicStoreI64(d, -1)
+			woken = np.unblockSlot(waiter, false)
 		}
 	}
 	pd.mu.unlock()
