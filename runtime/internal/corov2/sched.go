@@ -3,11 +3,12 @@ package corov2
 import "unsafe"
 
 const (
-	localRunqCap   = 256
-	maxFreeGPerP   = 128
-	gFreeBatch     = 64
-	maxGlobalFreeG = 32768
-	goidBatchSize  = 16
+	localRunqCap     = 256
+	maxRunnextStreak = 8
+	maxFreeGPerP     = 128
+	gFreeBatch       = 64
+	maxGlobalFreeG   = 32768
+	goidBatchSize    = 16
 )
 
 // Hooks connects the pure-Go scheduler core to host OS / LLVM runtime services.
@@ -52,10 +53,11 @@ type P struct {
 	hasRunnext   uint32 // atomic: 1 if runnext != nil
 	runnext      *G
 	ring         [localRunqCap]*G
-	head         uint32
-	tail         uint32
-	schedTick    uint32
-	rng          uint32
+	head          uint32
+	tail          uint32
+	schedTick     uint32
+	runnextStreak uint32
+	rng           uint32
 	curG         unsafe.Pointer // atomic *G currently running on this P
 	freeG        *G             // single-M owned free G list (reuses base slab)
 	freeGCount   int
@@ -249,17 +251,25 @@ func (p *P) popLocal() *G {
 		return nil
 	}
 	p.mu.lock()
-	if g := p.runnext; g != nil {
+	hasRing := p.head != p.tail
+	if g := p.runnext; g != nil && (!hasRing || p.runnextStreak < maxRunnextStreak) {
 		p.runnext = nil
 		atomicStoreU32(&p.hasRunnext, 0)
+		if hasRing {
+			p.runnextStreak++
+		} else {
+			p.runnextStreak = 0
+		}
 		p.mu.unlock()
 		return g
 	}
-	if p.head == p.tail {
+	if !hasRing {
+		p.runnextStreak = 0
 		atomicStoreU32(&p.ringCount, 0)
 		p.mu.unlock()
 		return nil
 	}
+	p.runnextStreak = 0
 	g := p.ring[p.head%localRunqCap]
 	p.ring[p.head%localRunqCap] = nil
 	p.head++

@@ -797,3 +797,163 @@ func TestFreeSuspFrameRewindAndNoLeak(t *testing.T) {
 	g.FreeFrameSlow(frameA, 96, nil)
 	g.ResetArena(false, nil)
 }
+
+// TestLocalRunqFairnessUnderContinuousRunnext verifies that continuous LIFO
+// runnext replenishment cannot starve goroutines waiting at the head of p.ring,
+// while leaving empty-ring runnext handoffs untouched.
+func TestLocalRunqFairnessUnderContinuousRunnext(t *testing.T) {
+	// Part 1: Direct P.popLocal() contract check.
+	var p P
+	p.init(0)
+	waiter1 := &G{ID: 1}
+	waiter2 := &G{ID: 2}
+	hot := &G{ID: 3}
+
+	// Empty ring: runnext pops immediately and streak stays 0.
+	for i := 0; i < maxRunnextStreak*3; i++ {
+		if _, _, _, ovf := p.pushLocal(hot, true); ovf {
+			t.Fatalf("unexpected overflow pushing hot")
+		}
+		if got := p.popLocal(); got != hot {
+			t.Fatalf("empty ring iter %d: got %v, want hot", i, got)
+		}
+		if p.runnextStreak != 0 {
+			t.Fatalf("empty ring iter %d: runnextStreak=%d, want 0", i, p.runnextStreak)
+		}
+	}
+
+	// Populate ring with [waiter1, waiter2] and keep replenishing runnext with hot.
+	p.pushLocal(waiter1, false)
+	p.pushLocal(waiter2, false)
+	for round, wantWaiter := range []*G{waiter1, waiter2} {
+		for i := 0; i < maxRunnextStreak; i++ {
+			if p.runnext == nil {
+				p.pushLocal(hot, true)
+			}
+			if got := p.popLocal(); got != hot {
+				t.Fatalf("round %d step %d: got %v, want hot before budget reached", round, i, got)
+			}
+		}
+		// Replenish runnext once more; budget is now exhausted so FIFO head must win,
+		// leaving hot intact in p.runnext.
+		p.pushLocal(hot, true)
+		if got := p.popLocal(); got != wantWaiter {
+			t.Fatalf("round %d fairness step: got %v, want FIFO head %v", round, got, wantWaiter)
+		}
+		if p.runnext != hot || p.runnextStreak != 0 {
+			t.Fatalf("round %d after FIFO pop: runnext=%v (want hot), streak=%d (want 0)", round, p.runnext, p.runnextStreak)
+		}
+	}
+	if got := p.popLocal(); got != hot {
+		t.Fatalf("final drain: got %v, want hot", got)
+	}
+	if got := p.popLocal(); got != nil {
+		t.Fatalf("expected empty P, got %v", got)
+	}
+
+	// Part 2: End-to-end 1-P scheduler test under continuous channel ping-pong
+	// replenishing runnext while a ready waiter sits in p.ring.
+	sched := newTestScheduler(t, 1)
+	chA := NewChan(8, 0, nil)
+	chB := NewChan(8, 0, nil)
+	const exchangesTotal = 50
+	var exchanges int64
+	var waiterAt int64 = -1
+
+	spawnWaiter := func(from *G) {
+		sched.Spawn(from, func(wg *G) unsafe.Pointer {
+			return runMockCoro(sched, func(g *G, _ *mockFrame) bool {
+				atomic.StoreInt64(&waiterAt, atomic.LoadInt64(&exchanges))
+				return false
+			})(wg)
+		})
+	}
+	spawnPong := func(from *G) {
+		sched.Spawn(from, func(qg *G) unsafe.Pointer {
+			var i int
+			var spawnedWaiter bool
+			var phase int // 0=start recvA, 1=start sendB
+			var v int64
+			var w Waiter
+			return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+				if !spawnedWaiter {
+					spawnedWaiter = true
+					// Put waiter into p.runnext; chA.RecvStart below wakes ping into
+					// p.runnext, deterministically displacing waiter into p.ring.
+					spawnWaiter(g)
+				}
+				for i < exchangesTotal {
+					if phase == 0 {
+						phase = 1
+						w = Waiter{}
+						if _, ok := chA.RecvStart(g, unsafe.Pointer(&v), &w); !ok {
+							self.pc--
+							return true
+						}
+					}
+					phase = 0
+					i++
+					w = Waiter{}
+					if ok, _ := chB.SendStart(g, unsafe.Pointer(&v), &w); !ok {
+						self.pc--
+						return true
+					}
+				}
+				return false
+			})(qg)
+		})
+	}
+
+	sched.Spawn(nil, func(pg *G) unsafe.Pointer {
+		var i int
+		var spawnedPong bool
+		var phase int // 0=start sendA, 1=start recvB, 2=finish exchange
+		var v int64
+		var w Waiter
+		return runMockCoro(sched, func(g *G, self *mockFrame) bool {
+			if !spawnedPong {
+				spawnedPong = true
+				spawnPong(g)
+			}
+			for i < exchangesTotal {
+				if phase == 0 {
+					v = int64(i)
+					phase = 1
+					w = Waiter{}
+					if ok, _ := chA.SendStart(g, unsafe.Pointer(&v), &w); !ok {
+						self.pc--
+						return true
+					}
+				}
+				if phase == 1 {
+					phase = 2
+					w = Waiter{}
+					if _, ok := chB.RecvStart(g, unsafe.Pointer(&v), &w); !ok {
+						self.pc--
+						return true
+					}
+				}
+				phase = 0
+				atomic.AddInt64(&exchanges, 1)
+				i++
+			}
+			return false
+		})(pg)
+	})
+
+	sched.RunUntilIdle()
+
+	at := atomic.LoadInt64(&waiterAt)
+	if at < 0 {
+		t.Fatalf("waiter never ran")
+	}
+	if got := atomic.LoadInt64(&exchanges); got != exchangesTotal {
+		t.Fatalf("exchanges = %d, want %d", got, exchangesTotal)
+	}
+	// Each ping-pong exchange performs 2 runnext handoffs; waiter must advance
+	// well before the 50-exchange loop finishes (expected at ~maxRunnextStreak/2).
+	if at > int64(maxRunnextStreak) {
+		t.Fatalf("waiter starved in p.ring until exchange %d (want <= %d out of %d)", at, maxRunnextStreak, exchangesTotal)
+	}
+	t.Logf("displaced p.ring FIFO waiter ran at exchange %d / %d (maxRunnextStreak=%d)", at, exchangesTotal, maxRunnextStreak)
+}
