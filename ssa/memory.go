@@ -196,6 +196,39 @@ func (b Builder) Alloc(elem Type, heap bool) (ret Expr) {
 	return
 }
 
+// AllocEntry allocates a stack-local variable in the function's entry block
+// and zero-initializes it at the current insertion point. Placing the alloca
+// in the entry block prevents stack growth when the allocation occurs inside a
+// loop whose slot lifetime ends before the next iteration.
+func (b Builder) AllocEntry(elem Type) (ret Expr) {
+	dbgInstrf("AllocEntry %v\n", elem.RawType())
+	prog := b.Prog
+	size := SizeOf(prog, elem)
+	var allocaVal llvm.Value
+	if b.Func != nil && b.Func.coroV2 != nil {
+		allocaVal = b.Func.coroV2.EntryAlloca(elem.ll, "")
+	} else if b.Func != nil && !b.Func.impl.EntryBasicBlock().IsNil() {
+		savedBlk := b.impl.GetInsertBlock()
+		entryBlk := b.Func.impl.EntryBasicBlock()
+		first := entryBlk.FirstInstruction()
+		if !first.IsNil() {
+			b.impl.SetInsertPointBefore(first)
+		} else {
+			b.impl.SetInsertPointAtEnd(entryBlk)
+		}
+		allocaVal = b.impl.CreateAlloca(elem.ll, "")
+		if !savedBlk.IsNil() {
+			b.impl.SetInsertPointAtEnd(savedBlk)
+		}
+	} else {
+		allocaVal = llvm.CreateAlloca(b.impl, elem.ll)
+	}
+	ret = Expr{allocaVal, prog.VoidPtr()}
+	ret.impl = b.zeroinit(ret, size).impl
+	ret.Type = prog.Pointer(elem)
+	return
+}
+
 // AllocU allocates uninitialized space for n*sizeof(elem) bytes.
 func (b Builder) AllocU(elem Type, n ...int64) (ret Expr) {
 	prog := b.Prog

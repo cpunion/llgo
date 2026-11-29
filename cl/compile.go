@@ -1662,6 +1662,71 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 	return p.coroV2ValueDoesNotEscape(v, 0)
 }
 
+// isNonEscapingAppendVarargsAlloc reports whether v is a small heap-marked
+// fixed-size array allocation whose only uses are element stores and a single
+// slice consumed exclusively as the source operand (Args[1]) of builtin append
+// in the same basic block. Because append copies elements out of Args[1] and
+// never retains or exposes the array address, placing the slot in the entry
+// block via AllocEntry is sound even inside loops and in both normal and CoroV2
+// modes.
+func (p *context) isNonEscapingAppendVarargsAlloc(v *ssa.Alloc, elem llssa.Type) bool {
+	if v == nil || !v.Heap || v.Block() == nil {
+		return false
+	}
+	if _, ok := types.Unalias(elem.RawType()).Underlying().(*types.Array); !ok {
+		return false
+	}
+	if sz := p.prog.SizeOf(elem); sz == 0 || sz > 512 {
+		return false
+	}
+	refs, ok := nonDebugReferrers(v)
+	if !ok || len(refs) == 0 {
+		return false
+	}
+	var sliceInstr *ssa.Slice
+	for _, ref := range refs {
+		if ref.Block() != v.Block() {
+			return false
+		}
+		switch r := ref.(type) {
+		case *ssa.IndexAddr:
+			if r.X != v {
+				return false
+			}
+			idxRefs, ok2 := nonDebugReferrers(r)
+			if !ok2 || len(idxRefs) == 0 {
+				return false
+			}
+			for _, ir := range idxRefs {
+				st, ok3 := ir.(*ssa.Store)
+				if !ok3 || st.Block() != v.Block() || st.Addr != r || st.Val == r || st.Val == v {
+					return false
+				}
+			}
+		case *ssa.Slice:
+			if r.X != v || sliceInstr != nil {
+				return false
+			}
+			sliceInstr = r
+			slRefs, ok2 := nonDebugReferrers(r)
+			if !ok2 || len(slRefs) != 1 {
+				return false
+			}
+			call, ok3 := slRefs[0].(*ssa.Call)
+			if !ok3 || call.Block() != v.Block() || call.Call.IsInvoke() {
+				return false
+			}
+			bi, ok4 := call.Call.Value.(*ssa.Builtin)
+			if !ok4 || bi.Name() != "append" || len(call.Call.Args) != 2 || call.Call.Args[0] == r || call.Call.Args[1] != r {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return sliceInstr != nil
+}
+
 // tryCoroV2StackMakeSlice stack-allocates a non-loop, constant-len/cap
 // MakeSlice (<= 512 bytes) whose slice value provably does not escape.
 func (p *context) tryCoroV2StackMakeSlice(b llssa.Builder, v *ssa.MakeSlice, t llssa.Type) (llssa.Expr, bool) {
@@ -1809,6 +1874,13 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int) bool {
 				if bi, ok := r.Call.Value.(*ssa.Builtin); ok {
 					switch bi.Name() {
 					case "len", "cap", "copy":
+						continue
+					case "append":
+						// append(dst, src...) copies elements from src without retaining src;
+						// dst (Args[0]) may be returned directly and therefore escapes.
+						if len(r.Call.Args) != 2 || r.Call.Args[0] == cur || r.Call.Args[1] != cur {
+							return false
+						}
 						continue
 					default:
 						return false
@@ -2270,8 +2342,12 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			return
 		}
 		elem := p.type_(t.Elem(), llssa.InGo)
-		heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
-		ret = b.Alloc(elem, heap)
+		if p.isNonEscapingAppendVarargsAlloc(v, elem) {
+			ret = b.AllocEntry(elem)
+		} else {
+			heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
+			ret = b.Alloc(elem, heap)
+		}
 		p.debugAlloc(b, v, ret)
 		p.markRecoverSlot(v)
 		if p.isRecoverSlotAddr(v) {
