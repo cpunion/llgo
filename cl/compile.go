@@ -1667,6 +1667,93 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 	return p.coroV2ValueDoesNotEscape(v, 0, frameLocal)
 }
 
+// deferCoroV2CaptureCopy keeps the local copy of a parameter in the
+// coroutine. Only generated closures that capture it by reference need a
+// heap box, and a read-only parameter can be copied when they are created.
+func (p *context) deferCoroV2CaptureCopy(v *ssa.Alloc, elem llssa.Type) bool {
+	st := p.coroV2
+	if st == nil || st.coro == nil || st.fastBlks != nil || v.Block() == nil ||
+		v.Block() != v.Parent().Blocks[0] || p.prog.SizeOf(elem) > 128 {
+		return false
+	}
+	refs, ok := nonDebugReferrers(v)
+	if !ok {
+		return false
+	}
+	var init *ssa.Store
+	captured := false
+	for _, ref := range refs {
+		switch r := ref.(type) {
+		case *ssa.Store:
+			param, ok := r.Val.(*ssa.Parameter)
+			if !ok || init != nil || r.Addr != v || param.Parent() != v.Parent() || r.Block() != v.Block() {
+				return false
+			}
+			init = r
+		case *ssa.UnOp:
+			if r.Op != token.MUL || r.X != v {
+				return false
+			}
+		case *ssa.MakeClosure:
+			child, ok := r.Fn.(*ssa.Function)
+			if !ok || child.Parent() != v.Parent() || len(child.FreeVars) != len(r.Bindings) {
+				return false
+			}
+			for i, binding := range r.Bindings {
+				if binding != v {
+					continue
+				}
+				free := child.FreeVars[i]
+				uses, ok := nonDebugReferrers(free)
+				if !ok {
+					return false
+				}
+				for _, use := range uses {
+					load, ok := use.(*ssa.UnOp)
+					if !ok || load.Op != token.MUL || load.X != free {
+						return false
+					}
+				}
+				captured = true
+			}
+		default:
+			return false
+		}
+	}
+	if init == nil || !captured {
+		return false
+	}
+	// The initialization must run before any use in the entry block,
+	// and dominates the remaining uses because it is in the entry.
+	for _, instr := range v.Block().Instrs {
+		if instr == init {
+			break
+		}
+		for _, ref := range refs {
+			if instr == ref {
+				return false
+			}
+		}
+	}
+	if st.readonlyCaptured == nil {
+		st.readonlyCaptured = make(map[*ssa.Alloc]bool)
+	}
+	st.readonlyCaptured[v] = true
+	return true
+}
+
+func (p *context) coroV2CopyReadonlyCapture(b llssa.Builder, binding ssa.Value, value llssa.Expr) llssa.Expr {
+	st := p.coroV2
+	if st != nil && st.readonlyCaptured != nil {
+		if alloc, ok := binding.(*ssa.Alloc); ok && st.readonlyCaptured[alloc] {
+			box := b.AllocU(p.prog.Elem(value.Type))
+			b.Store(box, b.Load(value))
+			return box
+		}
+	}
+	return value
+}
+
 // isNonEscapingAppendVarargsAlloc reports whether v is a small heap-marked
 // fixed-size array allocation whose only uses are element stores and a single
 // slice consumed exclusively as the source operand (Args[1]) of builtin append
@@ -2360,6 +2447,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			ret = b.AllocEntry(elem)
 		} else {
 			heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
+			heap = heap && !p.deferCoroV2CaptureCopy(v, elem)
 			ret = b.Alloc(elem, heap)
 		}
 		p.debugAlloc(b, v, ret)
@@ -2474,6 +2562,9 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		goFn, _ := v.Fn.(*ssa.Function)
 		if !p.canElideZeroSizedClosureEnv(goFn) {
 			bindings = p.compileValues(b, v.Bindings, 0)
+			for i, binding := range v.Bindings {
+				bindings[i] = p.coroV2CopyReadonlyCapture(b, binding, bindings[i])
+			}
 		}
 		ret = b.MakeClosure(fn, bindings)
 	case *ssa.TypeAssert:
