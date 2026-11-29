@@ -802,9 +802,9 @@ func TestFreeSuspFrameRewindAndNoLeak(t *testing.T) {
 // runnext replenishment cannot starve goroutines waiting at the head of p.ring,
 // while leaving empty-ring runnext handoffs untouched.
 func TestLocalRunqFairnessUnderContinuousRunnext(t *testing.T) {
-	// Part 1: Direct P.popLocal() contract check.
+	// Part 1: Direct P.popLocal() contract check with multi-P budget.
 	var p P
-	p.init(0)
+	p.init(0, maxRunnextStreak)
 	waiter1 := &G{ID: 1}
 	waiter2 := &G{ID: 2}
 	hot := &G{ID: 3}
@@ -856,7 +856,7 @@ func TestLocalRunqFairnessUnderContinuousRunnext(t *testing.T) {
 	sched := newTestScheduler(t, 1)
 	chA := NewChan(8, 0, nil)
 	chB := NewChan(8, 0, nil)
-	const exchangesTotal = 50
+	const exchangesTotal = maxRunnextStreakSingleP
 	var exchanges int64
 	var waiterAt int64 = -1
 
@@ -951,9 +951,10 @@ func TestLocalRunqFairnessUnderContinuousRunnext(t *testing.T) {
 		t.Fatalf("exchanges = %d, want %d", got, exchangesTotal)
 	}
 	// Each ping-pong exchange performs 2 runnext handoffs; waiter must advance
-	// well before the 50-exchange loop finishes (expected at ~maxRunnextStreak/2).
-	if at > int64(maxRunnextStreak) {
-		t.Fatalf("waiter starved in p.ring until exchange %d (want <= %d out of %d)", at, maxRunnextStreak, exchangesTotal)
+	// well before the loop finishes (expected at ~maxRunnextStreakSingleP/2).
+	maxExpected := int64(maxRunnextStreakSingleP/2) + 2
+	if at > maxExpected {
+		t.Fatalf("waiter starved in p.ring until exchange %d (want <= %d out of %d)", at, maxExpected, exchangesTotal)
 	}
-	t.Logf("displaced p.ring FIFO waiter ran at exchange %d / %d (maxRunnextStreak=%d)", at, exchangesTotal, maxRunnextStreak)
+	t.Logf("displaced p.ring FIFO waiter ran at exchange %d / %d (singleP budget=%d)", at, exchangesTotal, maxRunnextStreakSingleP)
 }

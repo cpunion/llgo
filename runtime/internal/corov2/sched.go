@@ -3,12 +3,13 @@ package corov2
 import "unsafe"
 
 const (
-	localRunqCap     = 256
-	maxRunnextStreak = 8
-	maxFreeGPerP     = 128
-	gFreeBatch       = 64
-	maxGlobalFreeG   = 32768
-	goidBatchSize    = 16
+	localRunqCap            = 256
+	maxRunnextStreak        = 8
+	maxRunnextStreakSingleP = 512
+	maxFreeGPerP            = 128
+	gFreeBatch              = 64
+	maxGlobalFreeG          = 32768
+	goidBatchSize           = 16
 )
 
 // Hooks connects the pure-Go scheduler core to host OS / LLVM runtime services.
@@ -57,6 +58,7 @@ type P struct {
 	tail          uint32
 	schedTick     uint32
 	runnextStreak uint32
+	runnextBudget uint32
 	rng           uint32
 	curG         unsafe.Pointer // atomic *G currently running on this P
 	freeG        *G             // single-M owned free G list (reuses base slab)
@@ -81,8 +83,9 @@ type P struct {
 	_pad [64]byte // avoid false sharing between adjacent Ps
 }
 
-func (p *P) init(id int32) {
+func (p *P) init(id int32, runnextBudget uint32) {
 	p.id = id
+	p.runnextBudget = runnextBudget
 	p.rng = uint32(id)*0x9e3779b9 + 0x243f6a88
 	p.retakeMu.init()
 	p.retakeCond.init(&p.retakeMu)
@@ -252,7 +255,7 @@ func (p *P) popLocal() *G {
 	}
 	p.mu.lock()
 	hasRing := p.head != p.tail
-	if g := p.runnext; g != nil && (!hasRing || p.runnextStreak < maxRunnextStreak) {
+	if g := p.runnext; g != nil && (!hasRing || p.runnextBudget == 0 || p.runnextStreak < p.runnextBudget) {
 		p.runnext = nil
 		atomicStoreU32(&p.hasRunnext, 0)
 		if hasRing {
@@ -387,8 +390,12 @@ func NewScheduler(maxProcs int, hooks Hooks) *Scheduler {
 	s.cond.init(&s.mu)
 	s.compMu.init()
 	s.compCond.init(&s.compMu)
+	budget := uint32(maxRunnextStreak)
+	if maxProcs == 1 {
+		budget = maxRunnextStreakSingleP
+	}
 	for i := range s.ps {
-		s.ps[i].init(int32(i))
+		s.ps[i].init(int32(i), budget)
 	}
 	return s
 }
