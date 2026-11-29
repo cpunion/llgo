@@ -55,16 +55,14 @@ func coroV2TimerDispatchLoop() {
 }
 
 type runtimeTimerCoroExtra struct {
-	entry  coroTimerEntry
-	inited bool
+	entry coroTimerEntry
 }
 
 func getOrAllocCoroTimerEntry(r *runtimeTimer) *coroTimerEntry {
 	entry := &r.coroExtra.entry
-	if !r.coroExtra.inited {
+	if entry.r == nil {
 		entry.r = r
 		entry.handle.Payload = unsafe.Pointer(entry)
-		r.coroExtra.inited = true
 	}
 	return entry
 }
@@ -90,7 +88,7 @@ func startRuntimeTimer(r *runtimeTimer) {
 }
 
 func stopRuntimeTimer(r *runtimeTimer) bool {
-	if r == nil || !r.coroExtra.inited {
+	if r == nil || r.coroExtra.entry.r == nil {
 		return false
 	}
 	entry := &r.coroExtra.entry

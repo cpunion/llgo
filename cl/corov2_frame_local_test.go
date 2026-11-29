@@ -44,14 +44,18 @@ func frameEscape(ch <-chan int) int {
 		{name: "frameLocal"},
 		{name: "frameEscape", wantHeap: true},
 	} {
-		var found, heap bool
+		var found, matched, heap bool
 		for _, line := range strings.Split(ir, "\n") {
 			if strings.HasPrefix(line, "define ") {
 				found = strings.Contains(line, "@\"foo."+tc.name+"$async")
+				matched = matched || found
 			}
 			if found && strings.Contains(line, "call ptr ") && strings.Contains(line, "AllocAtomicZ") {
 				heap = true
 			}
+		}
+		if !matched {
+			t.Fatalf("missing async definition for %s", tc.name)
 		}
 		if heap != tc.wantHeap {
 			t.Errorf("%s heap allocation = %t, want %t", tc.name, heap, tc.wantHeap)
