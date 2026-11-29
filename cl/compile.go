@@ -2249,6 +2249,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			}
 		}
 		x := p.compileValue(b, v.X)
+		if canElideBytesToStringCopy(v) {
+			ret = b.BytesToStringView(lltyp, x)
+			break
+		}
 		ret = b.Convert(lltyp, x)
 	case *ssa.FieldAddr:
 		x := p.compileValue(b, v.X)
@@ -2746,6 +2750,100 @@ func instructionPrecedes(before, after ssa.Instruction) bool {
 		}
 		if instr == after {
 			break
+		}
+	}
+	return false
+}
+
+// canElideBytesToStringCopy reports whether a []byte -> string conversion is
+// consumed exclusively by a single read-only map lookup, map delete, or string
+// comparison in the same basic block with no intervening mutating or
+// synchronizing instructions. Such uses never retain the string header and
+// cannot observe later mutations to the source byte slice, matching Go's
+// slicebytetostringtmp optimization.
+func canElideBytesToStringCopy(v *ssa.Convert) bool {
+	if v == nil || v.Block() == nil {
+		return false
+	}
+	dst, ok := types.Unalias(v.Type()).Underlying().(*types.Basic)
+	if !ok || dst.Kind() != types.String {
+		return false
+	}
+	src, ok := types.Unalias(v.X.Type()).Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	elem, ok := types.Unalias(src.Elem()).Underlying().(*types.Basic)
+	if !ok || elem.Kind() != types.Byte {
+		return false
+	}
+	refs, ok := nonDebugReferrers(v)
+	if !ok || len(refs) != 1 {
+		return false
+	}
+	ref := refs[0]
+	if ref.Block() != v.Block() {
+		return false
+	}
+	switch use := ref.(type) {
+	case *ssa.Lookup:
+		if use.Index != v {
+			return false
+		}
+		if _, ok := types.Unalias(use.X.Type()).Underlying().(*types.Map); !ok {
+			return false
+		}
+	case *ssa.BinOp:
+		switch use.Op {
+		case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+		default:
+			return false
+		}
+		if use.X != v && use.Y != v {
+			return false
+		}
+	case *ssa.Call:
+		if use.Call.IsInvoke() {
+			return false
+		}
+		bi, ok := use.Call.Value.(*ssa.Builtin)
+		if !ok || bi.Name() != "delete" || len(use.Call.Args) != 2 || use.Call.Args[1] != v {
+			return false
+		}
+	default:
+		return false
+	}
+	return noMutatingInstrBetween(v, ref)
+}
+
+func noMutatingInstrBetween(from, to ssa.Instruction) bool {
+	block := from.Block()
+	if block == nil || block != to.Block() {
+		return false
+	}
+	seenFrom := false
+	for _, instr := range block.Instrs {
+		if instr == from {
+			seenFrom = true
+			continue
+		}
+		if !seenFrom {
+			continue
+		}
+		if instr == to {
+			return true
+		}
+		switch ins := instr.(type) {
+		case *ssa.DebugRef,
+			*ssa.Field, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Index,
+			*ssa.Extract, *ssa.Slice, *ssa.ChangeType, *ssa.ChangeInterface,
+			*ssa.Convert, *ssa.BinOp:
+		case *ssa.UnOp:
+			if ins.Op == token.ARROW {
+				return false
+			}
+		default:
+			return false
 		}
 	}
 	return false

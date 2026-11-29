@@ -347,6 +347,15 @@ func (b Builder) unsafeString(data, size llvm.Value) Expr {
 	return b.aggregateValue(prog.String(), data, size)
 }
 
+// BytesToStringView reinterprets a []byte slice as a non-owning string header
+// without copying. Callers must prove the view cannot observe later writes to
+// the slice's backing array or escape past the read-only consumer.
+func (b Builder) BytesToStringView(t Type, x Expr) Expr {
+	data := b.SliceData(x)
+	size := b.SliceLen(x)
+	return b.aggregateValue(b.Prog.rawType(t.raw.Type), data.impl, size.impl)
+}
+
 // unsafeSlice(data *T, size, cap int) []T
 func (b Builder) unsafeSlice(data Expr, size, cap llvm.Value) Expr {
 	prog := b.Prog
