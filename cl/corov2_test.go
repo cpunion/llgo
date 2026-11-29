@@ -1922,3 +1922,113 @@ func main() {
 		t.Fatalf("LowerCoroV2Module failed: %v", err)
 	}
 }
+
+func TestCoroV2SelectSendAndChainedDeferAllocaInFrame(t *testing.T) {
+	const src = `package main
+
+type Box struct{ p *int }
+
+//go:noinline
+func use(p *int) { *p++ }
+
+//go:noinline
+func selectSendSuspend(ch chan Box, stop chan struct{}, p *int) {
+	select {
+	case ch <- Box{p: p}:
+	case <-stop:
+	}
+}
+
+//go:noinline
+func chainedDefersAcrossSuspend(ch chan int, a, b *int, fail bool) {
+	if fail {
+		return
+	}
+	defer use(a)
+	defer use(b)
+	_ = <-ch
+}
+
+func main() {
+	x, y := 1, 2
+	ch := make(chan Box, 1)
+	stop := make(chan struct{})
+	selectSendSuspend(ch, stop, &x)
+	ich := make(chan int, 2)
+	chainedDefersAcrossSuspend(ich, &x, &y, false)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+	ir := lpkg.String()
+
+	frameLine := func(fn string) string {
+		needle := `%"` + fn + `.Frame" = type`
+		idx := strings.Index(ir, needle)
+		if idx < 0 {
+			t.Fatalf("missing %s in lowered IR:\n%s", needle, ir)
+		}
+		rest := ir[idx:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[:nl]
+		}
+		return rest
+	}
+	rampBody := func(fn string) string {
+		needle := `define ptr @"` + fn + `"(`
+		idx := strings.Index(ir, needle)
+		if idx < 0 {
+			t.Fatalf("missing %s in lowered IR", needle)
+		}
+		rest := ir[idx:]
+		end := strings.Index(rest, "\n}\n")
+		if end >= 0 {
+			rest = rest[:end+3]
+		}
+		return rest
+	}
+
+	selFrame := frameLine("main.selectSendSuspend$async")
+	if !strings.Contains(selFrame, "%main.Box") {
+		t.Fatalf("corov2.sel.sval (%s) missing from selectSendSuspend$async.Frame: %s", "%main.Box", selFrame)
+	}
+	if strings.Contains(rampBody("main.selectSendSuspend$async"), "corov2.sel.sval = alloca") {
+		t.Fatalf("corov2.sel.sval escaped to native stack in selectSendSuspend$async:\n%s", rampBody("main.selectSendSuspend$async"))
+	}
+
+	defFrame := frameLine("main.chainedDefersAcrossSuspend$async")
+	if got := strings.Count(defFrame, "{ ptr, i32, ptr }"); got != 2 {
+		t.Fatalf("expected both chained defer nodes in chainedDefersAcrossSuspend$async.Frame, got %d: %s", got, defFrame)
+	}
+	if strings.Contains(rampBody("main.chainedDefersAcrossSuspend$async"), "corov2.defer.node") && strings.Contains(rampBody("main.chainedDefersAcrossSuspend$async"), "= alloca { ptr, i32, ptr }") {
+		t.Fatalf("corov2.defer.node escaped to native stack in chainedDefersAcrossSuspend$async:\n%s", rampBody("main.chainedDefersAcrossSuspend$async"))
+	}
+}

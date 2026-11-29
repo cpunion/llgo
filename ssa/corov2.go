@@ -13,14 +13,19 @@ import (
 // module before normal LLVM optimization passes run.
 const CoroV2LoweringPipeline = "coro-early,cgscc(coro-split,function(simplifycfg<no-simplify-cond-branch;no-speculate-blocks>)),coro-cleanup"
 
-// CoroV2PreSplitPipeline promotes non-escaping local allocas in presplit
+// CoroV2PreSplitPipeline promotes non-escaping scalar allocas in presplit
 // coroutines (excluding returns_twice and >64 KiB aggregate functions) before
-// coro-split lays out coroutine frames. Deliberately omits early-cse: running
-// early-cse before coro-split causes CoroSplit to eagerly load and spill
-// adjacent select receive slots before the case switch, which -O2 then widens
-// into 128-bit SIMD loads/stores that trigger Apple Silicon store-to-load
-// forwarding stalls.
-const CoroV2PreSplitPipeline = "function(sroa)"
+// coro-split lays out coroutine frames.
+//
+// Deliberately uses mem2reg instead of sroa/early-cse/instsimplify:
+//   - early-cse and instsimplify cause CoroSplit to eagerly load and spill
+//     adjacent select receive slots before the case switch, which -O2 widens
+//     into 128-bit SIMD loads/stores (ldr q0 / ext.16b / str q0) causing Apple
+//     Silicon store-to-load forwarding stalls.
+//   - sroa splits aggregate stores into insertvalue -> extractvalue -> store
+//     chains, triggering an LLVM 22 CoroFrame escape-tracking blindspot that
+//     can leave escaped allocas on the native stack across suspension points.
+const CoroV2PreSplitPipeline = "function(mem2reg)"
 
 // CoroV2SplitPipeline splits presplit coroutines and cleans up coro intrinsics.
 const CoroV2SplitPipeline = "cgscc(coro-split,function(simplifycfg<no-simplify-cond-branch;no-speculate-blocks>)),coro-cleanup"
@@ -2134,16 +2139,14 @@ func (c *CoroV2Builder) EmitSelect(states []*SelectState, blocking bool, line ui
 					valPtr = slot
 				}
 			}
-			opVal := llvm.Undef(opTy)
-			opVal = b.impl.CreateInsertValue(opVal, st.Chan.impl, 0, "")
-			opVal = b.impl.CreateInsertValue(opVal, valPtr, 1, "")
 			sendBit := uint64(0)
 			if st.Send {
 				sendBit = 1
 			}
-			opVal = b.impl.CreateInsertValue(opVal, llvm.ConstInt(i1Ty, sendBit, false), 2, "")
 			opPtr := b.impl.CreateInBoundsGEP(opTy, opsArr, []llvm.Value{llvm.ConstInt(i32Ty, uint64(i), false)}, "")
-			b.impl.CreateStore(opVal, opPtr)
+			b.impl.CreateStore(st.Chan.impl, b.impl.CreateStructGEP(opTy, opPtr, 0, ""))
+			b.impl.CreateStore(valPtr, b.impl.CreateStructGEP(opTy, opPtr, 1, ""))
+			b.impl.CreateStore(llvm.ConstInt(i1Ty, sendBit, false), b.impl.CreateStructGEP(opTy, opPtr, 2, ""))
 		}
 	} else {
 		opsArr = nullPtr
@@ -2675,6 +2678,150 @@ func fnHasOversizedAggregate(td llvm.TargetData, fn llvm.Value) bool {
 	return false
 }
 
+const coroV2AllocaEscapePinName = "__llgo_corov2_alloca_escape"
+
+// allocaEscapesViaExtractValue reports whether alloca flows (through pointer
+// casts/GEPs/PHIs/selects) into an InsertValue whose aggregate result
+// (through InsertValues/PHIs/selects) reaches an ExtractValue. LLVM 22's
+// CoroFrame AllocaUseVisitor stops escape propagation at ExtractValueInst,
+// which can otherwise leave such allocas on the native stack across suspends.
+func allocaEscapesViaExtractValue(alloca llvm.Value) bool {
+	ptrVisited := map[llvm.Value]bool{alloca: true}
+	ptrQueue := []llvm.Value{alloca}
+	aggVisited := map[llvm.Value]bool{}
+	var aggQueue []llvm.Value
+
+	for len(ptrQueue) > 0 {
+		v := ptrQueue[0]
+		ptrQueue = ptrQueue[1:]
+		for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
+			usr := u.User()
+			if usr.IsNil() || usr.IsAInstruction().IsNil() {
+				continue
+			}
+			switch usr.InstructionOpcode() {
+			case llvm.GetElementPtr, llvm.BitCast, llvm.PHI, llvm.Select:
+				if !ptrVisited[usr] {
+					ptrVisited[usr] = true
+					ptrQueue = append(ptrQueue, usr)
+				}
+			case llvm.InsertValue:
+				if !aggVisited[usr] {
+					aggVisited[usr] = true
+					aggQueue = append(aggQueue, usr)
+				}
+			}
+		}
+	}
+
+	for len(aggQueue) > 0 {
+		agg := aggQueue[0]
+		aggQueue = aggQueue[1:]
+		for u := agg.FirstUse(); !u.IsNil(); u = u.NextUse() {
+			usr := u.User()
+			if usr.IsNil() || usr.IsAInstruction().IsNil() {
+				continue
+			}
+			switch usr.InstructionOpcode() {
+			case llvm.ExtractValue:
+				return true
+			case llvm.InsertValue, llvm.PHI, llvm.Select:
+				if !aggVisited[usr] {
+					aggVisited[usr] = true
+					aggQueue = append(aggQueue, usr)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// pinCoroV2AggregateEscapedAllocas inserts temporary escape-pin calls right
+// after llvm.coro.begin for any presplit coroutine alloca that flows through
+// insertvalue -> ... -> extractvalue so LLVM 22 CoroSplit is guaranteed to
+// place the alloca in the coroutine frame. Calls and declaration are removed
+// immediately after CoroV2SplitPipeline by unpinCoroV2AggregateEscapedAllocas.
+func pinCoroV2AggregateEscapedAllocas(mod llvm.Module, presplitKind uint) {
+	ctx := mod.Context()
+	var pinFn llvm.Value
+	var pinFnTy llvm.Type
+	builder := ctx.NewBuilder()
+	defer builder.Dispose()
+
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if fn.IsDeclaration() || fn.GetEnumFunctionAttribute(presplitKind).IsNil() {
+			continue
+		}
+		entry := fn.EntryBasicBlock()
+		if entry.IsNil() {
+			continue
+		}
+		var escaped []llvm.Value
+		for ins := entry.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+			if alloca := ins.IsAAllocaInst(); !alloca.IsNil() {
+				if allocaEscapesViaExtractValue(alloca) {
+					escaped = append(escaped, alloca)
+				}
+			}
+		}
+		if len(escaped) == 0 {
+			continue
+		}
+		var coroBegin llvm.Value
+		for _, bb := range fn.BasicBlocks() {
+			for ins := bb.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+				if ins.InstructionOpcode() == llvm.Call {
+					callee := ins.CalledValue()
+					if !callee.IsNil() && callee.Name() == "llvm.coro.begin" {
+						coroBegin = ins
+						break
+					}
+				}
+			}
+			if !coroBegin.IsNil() {
+				break
+			}
+		}
+		if coroBegin.IsNil() {
+			continue
+		}
+		nextIns := llvm.NextInstruction(coroBegin)
+		if nextIns.IsNil() {
+			continue
+		}
+		if pinFn.IsNil() {
+			ptrTy := llvm.PointerType(ctx.Int8Type(), 0)
+			pinFnTy = llvm.FunctionType(ctx.VoidType(), []llvm.Type{ptrTy}, false)
+			pinFn = mod.NamedFunction(coroV2AllocaEscapePinName)
+			if pinFn.IsNil() {
+				pinFn = llvm.AddFunction(mod, coroV2AllocaEscapePinName, pinFnTy)
+			}
+		}
+		builder.SetInsertPointBefore(nextIns)
+		for _, alloca := range escaped {
+			builder.CreateCall(pinFnTy, pinFn, []llvm.Value{alloca}, "")
+		}
+	}
+}
+
+func unpinCoroV2AggregateEscapedAllocas(mod llvm.Module) {
+	pinFn := mod.NamedFunction(coroV2AllocaEscapePinName)
+	if pinFn.IsNil() {
+		return
+	}
+	var calls []llvm.Value
+	for u := pinFn.FirstUse(); !u.IsNil(); u = u.NextUse() {
+		usr := u.User()
+		if !usr.IsNil() && !usr.IsAInstruction().IsNil() {
+			calls = append(calls, usr)
+		}
+	}
+	for _, c := range calls {
+		c.EraseFromParentAsInstruction()
+	}
+	pinFn.EraseFromParentAsFunction()
+}
+
 // LowerCoroV2Module runs LLVM 22's coroutine splitting pipeline on mod and
 // verifies that no presplit llvm.coro.* intrinsics remain live.
 func LowerCoroV2Module(prog Program, mod llvm.Module) error {
@@ -2772,9 +2919,12 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 		}
 	}
 
+	pinCoroV2AggregateEscapedAllocas(mod, presplitKind)
 	if err := mod.RunPasses(CoroV2SplitPipeline, prog.TargetMachine(), pbo); err != nil {
+		unpinCoroV2AggregateEscapedAllocas(mod)
 		return fmt.Errorf("run corov2 split pipeline: %w", err)
 	}
+	unpinCoroV2AggregateEscapedAllocas(mod)
 	if err := mod.RunPasses(CoroV2PostCleanupPipeline, prog.TargetMachine(), pbo); err != nil {
 		return fmt.Errorf("run corov2 post-cleanup pipeline: %w", err)
 	}

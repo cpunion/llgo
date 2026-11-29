@@ -3267,18 +3267,17 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 	ptrTy := p.prog.VoidPtr().LLVMType()
 	oldHead := ib.CreateLoad(ptrTy, st.deferHead, "defer.old_head")
 
-	nodeVal := llvm.Undef(nodeTy.LLVMType())
-	nodeVal = ib.CreateInsertValue(nodeVal, oldHead, 0, "")
-	nodeVal = ib.CreateInsertValue(nodeVal, llvm.ConstInt(p.prog.Uint32().LLVMType(), uint64(siteID), false), 1, "")
+	nodeLLTy := nodeTy.LLVMType()
+	ib.CreateStore(oldHead, ib.CreateStructGEP(nodeLLTy, nodePtr, 0, ""))
+	ib.CreateStore(llvm.ConstInt(p.prog.Uint32().LLVMType(), uint64(siteID), false), ib.CreateStructGEP(nodeLLTy, nodePtr, 1, ""))
 	off := 2
 	if hasDynFn {
-		nodeVal = ib.CreateInsertValue(nodeVal, dynFn.LLVMValue(), 2, "")
+		ib.CreateStore(dynFn.LLVMValue(), ib.CreateStructGEP(nodeLLTy, nodePtr, 2, ""))
 		off = 3
 	}
 	for i, a := range args {
-		nodeVal = ib.CreateInsertValue(nodeVal, a.LLVMValue(), off+i, "")
+		ib.CreateStore(a.LLVMValue(), ib.CreateStructGEP(nodeLLTy, nodePtr, off+i, ""))
 	}
-	ib.CreateStore(nodeVal, nodePtr)
 	ib.CreateStore(nodePtr, st.deferHead)
 	if st.goFn.Recover != nil && !st.faultJmpEmitted && v.Block() == st.goFn.Blocks[0] {
 		st.faultJmpEmitted = true

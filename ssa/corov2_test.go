@@ -465,3 +465,139 @@ func TestCoroV2ZeroSizedParamAndValueAcrossSuspend(t *testing.T) {
 		t.Fatalf("expected makeEmpty$async.resume in lowered IR:\n%s", ir)
 	}
 }
+
+func TestCoroV2AggregateEscapedAllocaInFrame(t *testing.T) {
+	cases := []struct {
+		name      string
+		ir        string
+		wantSlots int // number of i64 escaped allocas expected in %f.Frame
+	}{
+		{
+			name:      "insertvalue_extractvalue_store",
+			wantSlots: 1,
+			ir: `
+declare token @llvm.coro.id(i32, ptr, ptr, ptr)
+declare ptr @llvm.coro.begin(token, ptr)
+declare i8 @llvm.coro.suspend(token, i1)
+declare void @llvm.coro.end(ptr, i1, token)
+declare ptr @llvm.coro.free(token, ptr)
+declare i64 @llvm.coro.size.i64()
+declare ptr @myalloc(i64)
+declare void @use_slot(ptr)
+
+define ptr @f(i1 %cond) presplitcoroutine {
+entry:
+  %a = alloca i64, align 8
+  %slot = alloca { ptr, i32 }, align 8
+  %id = call token @llvm.coro.id(i32 0, ptr null, ptr @f, ptr null)
+  %sz = call i64 @llvm.coro.size.i64()
+  %mem = call ptr @myalloc(i64 %sz)
+  %hdl = call ptr @llvm.coro.begin(token %id, ptr %mem)
+  store i64 42, ptr %a, align 8
+  %s0 = insertvalue { ptr, i32 } undef, ptr %a, 0
+  %s1 = insertvalue { ptr, i32 } %s0, i32 1, 1
+  %ex = extractvalue { ptr, i32 } %s1, 0
+  store ptr %ex, ptr %slot, align 8
+  %susp = call i8 @llvm.coro.suspend(token none, i1 false)
+  switch i8 %susp, label %suspend [i8 0, label %resume i8 1, label %cleanup]
+resume:
+  call void @use_slot(ptr %slot)
+  br label %cleanup
+cleanup:
+  %fmem = call ptr @llvm.coro.free(token %id, ptr %hdl)
+  br label %suspend
+suspend:
+  call void @llvm.coro.end(ptr %hdl, i1 false, token none)
+  ret ptr %hdl
+}
+`,
+		},
+		{
+			name:      "insertvalue_select_extractvalue_store",
+			wantSlots: 2,
+			ir: `
+declare token @llvm.coro.id(i32, ptr, ptr, ptr)
+declare ptr @llvm.coro.begin(token, ptr)
+declare i8 @llvm.coro.suspend(token, i1)
+declare void @llvm.coro.end(ptr, i1, token)
+declare ptr @llvm.coro.free(token, ptr)
+declare i64 @llvm.coro.size.i64()
+declare ptr @myalloc(i64)
+declare void @use_slot(ptr)
+
+define ptr @f(i1 %cond) presplitcoroutine {
+entry:
+  %a = alloca i64, align 8
+  %b = alloca i64, align 8
+  %slot = alloca { ptr, i32 }, align 8
+  %id = call token @llvm.coro.id(i32 0, ptr null, ptr @f, ptr null)
+  %sz = call i64 @llvm.coro.size.i64()
+  %mem = call ptr @myalloc(i64 %sz)
+  %hdl = call ptr @llvm.coro.begin(token %id, ptr %mem)
+  store i64 42, ptr %a, align 8
+  store i64 99, ptr %b, align 8
+  %s0 = insertvalue { ptr, i32 } undef, ptr %a, 0
+  %s1 = insertvalue { ptr, i32 } undef, ptr %b, 0
+  %sel = select i1 %cond, { ptr, i32 } %s0, { ptr, i32 } %s1
+  %ex = extractvalue { ptr, i32 } %sel, 0
+  store ptr %ex, ptr %slot, align 8
+  %susp = call i8 @llvm.coro.suspend(token none, i1 false)
+  switch i8 %susp, label %suspend [i8 0, label %resume i8 1, label %cleanup]
+resume:
+  call void @use_slot(ptr %slot)
+  br label %cleanup
+cleanup:
+  %fmem = call ptr @llvm.coro.free(token %id, ptr %hdl)
+  br label %suspend
+suspend:
+  call void @llvm.coro.end(ptr %hdl, i1 false, token none)
+  ret ptr %hdl
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := NewProgram(nil)
+			defer prog.Dispose()
+			llPath := filepath.Join(t.TempDir(), tc.name+".ll")
+			if err := os.WriteFile(llPath, []byte(tc.ir), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mb, err := llvm.NewMemoryBufferFromFile(llPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := prog.LLVMContext()
+			mod, err := ctx.ParseIR(mb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mod.Dispose()
+
+			if err := LowerCoroV2Module(prog, mod); err != nil {
+				t.Fatalf("LowerCoroV2Module failed: %v", err)
+			}
+			out := mod.String()
+			if strings.Contains(out, coroV2AllocaEscapePinName) {
+				t.Fatalf("temporary escape pin leaked into lowered IR:\n%s", out)
+			}
+			frameIdx := strings.Index(out, "%f.Frame = type")
+			if frameIdx < 0 {
+				t.Fatalf("missing %%f.Frame in lowered IR:\n%s", out)
+			}
+			frameLine := out[frameIdx:]
+			if nl := strings.IndexByte(frameLine, '\n'); nl >= 0 {
+				frameLine = frameLine[:nl]
+			}
+			if got := strings.Count(frameLine, "i64"); got < tc.wantSlots {
+				t.Fatalf("expected at least %d i64 alloca slots in %%f.Frame, got %d: %s\nfull IR:\n%s", tc.wantSlots, got, frameLine, out)
+			}
+			// Neither ramp nor resume/destroy/cleanup should retain live stack alloca i64.
+			if strings.Contains(out, "alloca i64") {
+				t.Fatalf("escaped i64 alloca remained on native stack:\n%s", out)
+			}
+		})
+	}
+}
