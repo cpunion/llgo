@@ -328,3 +328,112 @@ entry:
 		t.Fatalf("stored-load module is invalid: %v\n%s", err, mod.String())
 	}
 }
+
+func TestLowerLargeAggregatesInvoke(t *testing.T) {
+	const testIR = `
+%Large = type [65568 x i8]
+
+declare i32 @__gcc_personality_v0(...)
+declare void @may_panic()
+
+define %Large @make_large(ptr %src) personality ptr @__gcc_personality_v0 {
+entry:
+  invoke void @may_panic()
+          to label %ok unwind label %lpad
+ok:
+  %v = load %Large, ptr %src, align 1
+  ret %Large %v
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret %Large zeroinitializer
+}
+
+define i8 @caller_invoke_store(ptr %src, ptr %dst) personality ptr @__gcc_personality_v0 {
+entry:
+  %val = invoke %Large @make_large(ptr %src)
+          to label %ok unwind label %lpad
+ok:
+  store %Large %val, ptr %dst, align 1
+  %p = getelementptr inbounds %Large, ptr %dst, i64 0, i64 0
+  %b = load i8, ptr %p, align 1
+  ret i8 %b
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i8 -1
+}
+
+define i8 @caller_invoke_multipred_phi(i1 %cond, ptr %src, ptr %dst) personality ptr @__gcc_personality_v0 {
+entry:
+  br i1 %cond, label %callblk, label %altblk
+callblk:
+  %val = invoke %Large @make_large(ptr %src)
+          to label %merge unwind label %lpad
+altblk:
+  br label %merge
+merge:
+  %tag = phi i8 [ 1, %callblk ], [ 2, %altblk ]
+  ret i8 %tag
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i8 -1
+}
+
+define i8 @caller_invoke_multipred_nophi(i1 %cond, ptr %src) personality ptr @__gcc_personality_v0 {
+entry:
+  br i1 %cond, label %callblk, label %done
+callblk:
+  %unused = invoke %Large @make_large(ptr %src)
+          to label %done unwind label %lpad
+done:
+  ret i8 7
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i8 -1
+}
+`
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	path := filepath.Join(t.TempDir(), "large_invoke.ll")
+	if err := os.WriteFile(path, []byte(testIR), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := llvm.NewMemoryBufferFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := ctx.ParseIR(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Dispose()
+	td := llvm.NewTargetData("e-m:o-i64:64-i128:128-n32:64-S128")
+	defer td.Dispose()
+
+	LowerLargeAggregates(td, mod)
+
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatalf("large-invoke module is invalid: %v\n%s", err, mod.String())
+	}
+	makeLarge := mod.NamedFunction("make_large").String()
+	if !strings.Contains(makeLarge, "define void @make_large(ptr sret([65568 x i8])") {
+		t.Fatalf("make_large was not lowered to sret:\n%s", makeLarge)
+	}
+	if !strings.Contains(makeLarge, "personality ptr @__gcc_personality_v0") {
+		t.Fatalf("make_large lost personality function:\n%s", makeLarge)
+	}
+	for _, fnName := range []string{"caller_invoke_store", "caller_invoke_multipred_phi", "caller_invoke_multipred_nophi"} {
+		body := mod.NamedFunction(fnName).String()
+		if !strings.Contains(body, "invoke void @make_large(ptr sret([65568 x i8])") {
+			t.Fatalf("%s did not rewrite invoke to sret:\n%s", fnName, body)
+		}
+		if !strings.Contains(body, "abi.invoke.ok:") {
+			t.Fatalf("%s missing dedicated abi.invoke.ok normal edge:\n%s", fnName, body)
+		}
+		if strings.Contains(body, "load [65568 x i8]") || strings.Contains(body, "store [65568 x i8]") {
+			t.Fatalf("%s retained direct large aggregate load/store:\n%s", fnName, body)
+		}
+	}
+	if !strings.Contains(mod.NamedFunction("caller_invoke_store").String(), "call void @llvm.memcpy") {
+		t.Fatalf("caller_invoke_store did not rewrite stored invoke result to memcpy:\n%s", mod.NamedFunction("caller_invoke_store").String())
+	}
+}

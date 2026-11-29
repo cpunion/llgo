@@ -13,6 +13,7 @@ import (
 
 	"github.com/xgo-dev/llgo/cl"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -1455,19 +1456,38 @@ type W interface {
 	Write([]byte) (int, error)
 }
 
+type fd struct {
+	ch chan int
+}
+
+func (f *fd) Write(p []byte) (int, error) {
+	f.ch <- len(p)
+	return len(p), nil
+}
+
 type conn struct {
-	rwc       W
-	werr      error
-	cancelCtx func()
-	nwrite    int64
+	f      *fd
+	rwc    W
+	werr   error
+	nwrite int64
+}
+
+func (c *conn) Write(p []byte) (int, error) {
+	return c.f.Write(p)
+}
+
+func (c *conn) recordErr(err error) {
+	c.f.ch <- 0
+	c.werr = err
 }
 
 type persistConnWriter struct {
 	pc *conn
 }
 
+// Proven-acyclic static callee: eligible for sync fast-path + lazy .susp.
 func (w persistConnWriter) Write(p []byte) (n int, err error) {
-	n, err = w.pc.rwc.Write(p)
+	n, err = w.pc.Write(p)
 	w.pc.nwrite += int64(n)
 	return
 }
@@ -1476,22 +1496,23 @@ type checkConnErrorWriter struct {
 	c *conn
 }
 
+// Proven-acyclic static primary and cold secondary callees: eligible.
 func (w checkConnErrorWriter) Write(p []byte) (n int, err error) {
-	n, err = w.c.rwc.Write(p)
+	n, err = w.c.Write(p)
 	if err != nil && w.c.werr == nil {
-		w.c.werr = err
-		w.c.cancelCtx()
+		w.c.recordErr(err)
 	}
 	return
 }
 
 type flushWriter struct {
-	wr  W
+	wr  *conn
 	buf []byte
 	n   int
 	err error
 }
 
+// Proven-acyclic static callee: eligible.
 func (b *flushWriter) Flush() error {
 	if b.err != nil {
 		return b.err
@@ -1509,13 +1530,71 @@ func (b *flushWriter) Flush() error {
 	return nil
 }
 
+// Unprovably non-cyclic interface dispatch: must retain coroutine path.
+type ifaceWriter struct {
+	w W
+}
+
+func (iw ifaceWriter) Write(p []byte) (int, error) {
+	n, err := iw.w.Write(p)
+	return n + 1, err
+}
+
+// Unprovably non-cyclic indirect closure call: must retain coroutine path.
+func closureWrap(fn func() int) int {
+	return fn() + 1
+}
+
+// Direct self-recursion (peano.count pattern): must retain coroutine path.
+type Node struct {
+	next *Node
+}
+
+func selfRecCount(x *Node) int {
+	if x == nil {
+		return 0
+	}
+	return selfRecCount(x.next) + 1
+}
+
+// Mutual recursion: must retain coroutine path.
+func mutualEven(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	return mutualOdd(n-1) + 1
+}
+
+func mutualOdd(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return mutualEven(n-1) + 1
+}
+
+// Static helper that calls an interface method: wrapper cannot prove acyclic.
+func ifaceHelper(w W, p []byte) (int, error) {
+	return w.Write(p)
+}
+
+func wrapperViaIfaceHelper(w W, p []byte) (int, error) {
+	n, err := ifaceHelper(w, p)
+	return n + 2, err
+}
+
 func main() {
 	var a persistConnWriter
 	var b checkConnErrorWriter
 	var fw flushWriter
+	var iw ifaceWriter
 	_, _ = a.Write(nil)
 	_, _ = b.Write(nil)
 	_ = fw.Flush()
+	_, _ = iw.Write(nil)
+	_ = closureWrap(nil)
+	_ = selfRecCount(nil)
+	_ = mutualEven(4)
+	_, _ = wrapperViaIfaceHelper(nil, nil)
 }
 `
 	fset := token.NewFileSet()
@@ -1561,6 +1640,7 @@ func main() {
 		}
 		return rest[:end+3]
 	}
+	// Proven-acyclic static wrappers still get frameless sync fast-path + .susp.
 	for _, tc := range []struct {
 		fast string
 		susp string
@@ -1586,6 +1666,140 @@ func main() {
 		if !strings.Contains(ir, `__llgo_coro_free_susp`) {
 			t.Fatalf("missing __llgo_coro_free_susp in IR")
 		}
+	}
+	// Self-recursive, mutually recursive, interface, closure, and
+	// transitive-interface callers MUST stay on the bounded coroutine path.
+	for _, rejected := range []string{
+		`main.ifaceWriter.Write$async`,
+		`main.closureWrap$async`,
+		`main.selfRecCount$async`,
+		`main.mutualEven$async`,
+		`main.mutualOdd$async`,
+		`main.wrapperViaIfaceHelper$async`,
+	} {
+		if strings.Contains(ir, `define internal ptr @"`+rejected+`.susp"(`) {
+			t.Fatalf("non-acyclic/unprovable function %s must not use sync fast-path (.susp)", rejected)
+		}
+		hasResume := strings.Contains(ir, `define internal fastcc void @"`+rejected+`.resume"(`) ||
+			strings.Contains(ir, `define internal fastcc void @"`+rejected+`.slow.resume"(`)
+		if !hasResume {
+			t.Fatalf("non-acyclic/unprovable function %s must retain coroutine lowering (.resume/.slow.resume)", rejected)
+		}
+	}
+}
+
+func TestCoroV2DeadBranchDeferInitDominance(t *testing.T) {
+	const src = `package main
+
+const deadBranch = false
+
+func withDeadDefer(p *int, doPanic bool) int {
+	if deadBranch {
+		defer func() {
+			*p = 99
+		}()
+	}
+	sum := 0
+	for i := 0; i < 4; i++ {
+		sum += *p + i
+	}
+	if doPanic {
+		panic("boom")
+	}
+	return sum
+}
+
+func main() {
+	x := 1
+	_ = withDeadDefer(&x, false)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preIR := lpkg.String()
+	fnIdx := strings.Index(preIR, `define ptr @"main.withDeadDefer$async"(`)
+	if fnIdx < 0 {
+		t.Fatalf("missing main.withDeadDefer$async in IR:\n%s", preIR)
+	}
+	fnEnd := strings.Index(preIR[fnIdx:], "\n}\n")
+	fnIR := preIR[fnIdx : fnIdx+fnEnd+3]
+
+	// Locate corov2.body and verify deferHead is initialized to null inside it,
+	// dominating all reads even though the only defer sits behind `const false`.
+	bodyIdx := strings.Index(fnIR, "corov2.body:")
+	if bodyIdx < 0 {
+		t.Fatalf("missing corov2.body in withDeadDefer:\n%s", fnIR)
+	}
+	bodyRest := fnIR[bodyIdx:]
+	nextLbl := strings.Index(bodyRest[1:], "\n_llgo_")
+	bodyBlk := bodyRest
+	if nextLbl > 0 {
+		bodyBlk = bodyRest[:nextLbl+1]
+	}
+	if !strings.Contains(bodyBlk, "store ptr null, ptr %corov2.defer.head") {
+		t.Fatalf("deferHead null init store must live in corov2.body to dominate all reads:\n%s", fnIR)
+	}
+
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+	pbo := llvm.NewPassBuilderOptions()
+	defer pbo.Dispose()
+	if err := lpkg.Module().RunPasses("default<O2>", prog.TargetMachine(), pbo); err != nil {
+		t.Fatalf("O2 after corov2 split failed: %v", err)
+	}
+	postIR := lpkg.String()
+	// Locate the optimized ramp function main.withDeadDefer$async (LLVM O2 may
+	// attach attributes such as `noundef` before `ptr`). Because deferHead is
+	// initialized to null in corov2.body and the dead defer branch is
+	// unreachable, O2 must completely fold away corov2.defer.pop /
+	// __llgo_coro_arm_recover on the ramp's live path.
+	optNeedle := `@"main.withDeadDefer$async"(`
+	optDefIdx := -1
+	for off := 0; off < len(postIR); {
+		i := strings.Index(postIR[off:], optNeedle)
+		if i < 0 {
+			break
+		}
+		lineStart := strings.LastIndexByte(postIR[:off+i], '\n') + 1
+		if strings.HasPrefix(postIR[lineStart:], "define ") {
+			optDefIdx = lineStart
+			break
+		}
+		off += i + len(optNeedle)
+	}
+	if optDefIdx < 0 {
+		t.Fatalf("missing optimized main.withDeadDefer$async definition:\n%s", postIR)
+	}
+	optEnd := strings.Index(postIR[optDefIdx:], "\n}\n")
+	optFn := postIR[optDefIdx : optDefIdx+optEnd+3]
+	if strings.Contains(optFn, "__llgo_coro_arm_recover") || strings.Contains(optFn, "corov2.defer.pop") {
+		t.Fatalf("dead-branch defer leaked into live ramp path after SROA+O2:\n%s", optFn)
 	}
 }
 

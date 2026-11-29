@@ -13,10 +13,14 @@ import (
 // module before normal LLVM optimization passes run.
 const CoroV2LoweringPipeline = "coro-early,cgscc(coro-split,function(simplifycfg<no-simplify-cond-branch;no-speculate-blocks>)),coro-cleanup"
 
-// CoroV2PreSplitPipeline promotes non-escaping local allocas and removes
-// redundant GEPs/loads in presplit coroutines (excluding returns_twice
-// functions) before coro-split lays out coroutine frames.
-const CoroV2PreSplitPipeline = "function(sroa,early-cse)"
+// CoroV2PreSplitPipeline promotes non-escaping local allocas in presplit
+// coroutines (excluding returns_twice and >64 KiB aggregate functions) before
+// coro-split lays out coroutine frames. Deliberately omits early-cse: running
+// early-cse before coro-split causes CoroSplit to eagerly load and spill
+// adjacent select receive slots before the case switch, which -O2 then widens
+// into 128-bit SIMD loads/stores that trigger Apple Silicon store-to-load
+// forwarding stalls.
+const CoroV2PreSplitPipeline = "function(sroa)"
 
 // CoroV2SplitPipeline splits presplit coroutines and cleans up coro intrinsics.
 const CoroV2SplitPipeline = "cgscc(coro-split,function(simplifycfg<no-simplify-cond-branch;no-speculate-blocks>)),coro-cleanup"
@@ -2594,6 +2598,83 @@ func fnCallsReturnsTwice(fn llvm.Value, retTwiceKind uint) bool {
 	return false
 }
 
+func isZeroSizedAggregateType(td llvm.TargetData, ty llvm.Type) bool {
+	if ty.IsNil() {
+		return false
+	}
+	switch ty.TypeKind() {
+	case llvm.StructTypeKind, llvm.ArrayTypeKind:
+		return td.TypeAllocSize(ty) == 0
+	default:
+		return false
+	}
+}
+
+// sanitizeCoroV2ZeroSizedValues replaces all uses of zero-sized aggregate
+// parameters and SSA instructions inside presplit coroutines with
+// zeroinitializer before coro-early/coro-split run. LLVM 22 CoroSplit can
+// mis-spill/reload live-across-suspend zero-sized struct values ({}) as ptr
+// when C-ABI AttrVoid elision has not yet removed empty parameters.
+func sanitizeCoroV2ZeroSizedValues(td llvm.TargetData, mod llvm.Module, presplitKind uint) {
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if fn.IsDeclaration() || fn.GetEnumFunctionAttribute(presplitKind).IsNil() {
+			continue
+		}
+		for _, param := range fn.Params() {
+			ty := param.Type()
+			if isZeroSizedAggregateType(td, ty) && !param.FirstUse().IsNil() {
+				param.ReplaceAllUsesWith(llvm.ConstNull(ty))
+			}
+		}
+		var erase []llvm.Value
+		for _, bb := range fn.BasicBlocks() {
+			for ins := bb.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+				ty := ins.Type()
+				if !isZeroSizedAggregateType(td, ty) {
+					continue
+				}
+				if !ins.FirstUse().IsNil() {
+					ins.ReplaceAllUsesWith(llvm.ConstNull(ty))
+				}
+				switch ins.InstructionOpcode() {
+				case llvm.PHI, llvm.ExtractValue, llvm.InsertValue:
+					erase = append(erase, ins)
+				case llvm.Load:
+					if !ins.IsVolatile() {
+						erase = append(erase, ins)
+					}
+				}
+			}
+		}
+		for _, ins := range erase {
+			if ins.FirstUse().IsNil() {
+				ins.EraseFromParentAsInstruction()
+			}
+		}
+	}
+}
+
+func fnHasOversizedAggregate(td llvm.TargetData, fn llvm.Value) bool {
+	const maxPreSplitAggSize uint64 = 64 * 1024
+	for _, p := range fn.Params() {
+		ty := p.Type()
+		if (ty.TypeKind() == llvm.StructTypeKind || ty.TypeKind() == llvm.ArrayTypeKind) && td.TypeAllocSize(ty) > maxPreSplitAggSize {
+			return true
+		}
+	}
+	for _, bb := range fn.BasicBlocks() {
+		for ins := bb.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+			if alloca := ins.IsAAllocaInst(); !alloca.IsNil() {
+				ty := alloca.AllocatedType()
+				if (ty.TypeKind() == llvm.StructTypeKind || ty.TypeKind() == llvm.ArrayTypeKind) && td.TypeAllocSize(ty) > maxPreSplitAggSize {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // LowerCoroV2Module runs LLVM 22's coroutine splitting pipeline on mod and
 // verifies that no presplit llvm.coro.* intrinsics remain live.
 func LowerCoroV2Module(prog Program, mod llvm.Module) error {
@@ -2607,6 +2688,9 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 		}
 		return fmt.Errorf("verify module before corov2 split: %w", err)
 	}
+	presplitKind := llvm.AttributeKindID("presplitcoroutine")
+	sanitizeCoroV2ZeroSizedValues(prog.td, mod, presplitKind)
+
 	pbo := llvm.NewPassBuilderOptions()
 	defer pbo.Dispose()
 
@@ -2614,10 +2698,9 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 		return fmt.Errorf("run corov2 early pipeline: %w", err)
 	}
 
-	// Promote non-escaping allocas and eliminate duplicate GEPs/loads in
-	// presplit coroutines BEFORE coro-split builds coroutine frames, while
-	// leaving non-coroutines and returns_twice (sigsetjmp) coroutines untouched.
-	presplitKind := llvm.AttributeKindID("presplitcoroutine")
+	// Promote non-escaping allocas in presplit coroutines BEFORE coro-split
+	// builds coroutine frames, while leaving non-coroutines, returns_twice
+	// (sigsetjmp), and >64 KiB aggregate coroutines untouched.
 	retTwiceKind := llvm.AttributeKindID("returns_twice")
 	optNoneKind := llvm.AttributeKindID("optnone")
 	noInlineKind := llvm.AttributeKindID("noinline")
@@ -2639,7 +2722,7 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 			continue
 		}
 		isCoro := !fn.GetEnumFunctionAttribute(presplitKind).IsNil()
-		if isCoro && !fnCallsReturnsTwice(fn, retTwiceKind) {
+		if isCoro && !fnCallsReturnsTwice(fn, retTwiceKind) && !fnHasOversizedAggregate(prog.td, fn) {
 			hasEligibleCoro = true
 			continue
 		}

@@ -2199,15 +2199,18 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	ctx.pclnExternal = nil
 	ctx.stripDarwinLTOLocals = false
 	entryPkg := genMainModule(ctx, llssa.PkgRuntime, pkg, &preparation.gen)
+	cExports := preparation.gen.cExports
+	if len(cExports) != 0 {
+		llabi.LowerLargeAggregates(ctx.prog.TargetData(), entryPkg.LPkg.Module())
+	}
 	if ctx.buildConf.CoroV2 {
 		if err := llssa.LowerCoroV2Module(ctx.prog, entryPkg.LPkg.Module()); err != nil {
 			return nil, fmt.Errorf("lower corov2 main module failed: %w", err)
 		}
 	}
-	cExports := preparation.gen.cExports
 	if len(cExports) != 0 {
-		llabi.LowerLargeAggregates(ctx.prog.TargetData(), entryPkg.LPkg.Module())
 		ctx.cTransformer.TransformModule(entryPkg.LPkg.Path(), entryPkg.LPkg.Module())
+		llabi.LowerLargeAggregateCopies(ctx.prog.TargetData(), entryPkg.LPkg.Module())
 	}
 	if ctx.buildConf.deadcodeDropEnabled() {
 		if err := applyDeadcodeDropOverrides(preparation.linkedOrder, entryPkg, preparation.gen.rtInit, verbose); err != nil {
@@ -2866,10 +2869,13 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	pkgPath := pkg.PkgPath
 	ret := aPkg.LPkg
 
-	// Lower Route B presplit coroutines BEFORE C-ABI / large-aggregate lowering
-	// so transient call-staging allocas created by cabi/llabi live on the native
-	// stack of the split ramp/resume functions instead of inflating coroutine
-	// frames across suspend points.
+	// Lower oversized (>64 KiB) aggregate returns and copies BEFORE Route B
+	// coroutine splitting so pre-split SROA never processes huge SSA aggregate
+	// values. Then lower presplit coroutines BEFORE C-ABI lowering so transient
+	// call-staging allocas created by cabi live on the native stack of the split
+	// ramp/resume functions instead of inflating coroutine frames across
+	// suspend points.
+	llabi.LowerLargeAggregates(ctx.prog.TargetData(), ret.Module())
 	if ctx.buildConf.CoroV2 {
 		if err := llssa.LowerCoroV2Module(ctx.prog, ret.Module()); err != nil {
 			return fmt.Errorf("lower corov2 package %v failed: %w", pkgPath, err)
@@ -2877,9 +2883,9 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	}
 
 	ctx.cTransformer.SetSkipFuncs(cabiSkipFuncsForPlan9Asm(ctx, pkgPath, ret.Module()))
-	llabi.LowerLargeAggregates(ctx.prog.TargetData(), ret.Module())
 	ctx.cTransformer.TransformModule(ret.Path(), ret.Module())
 	ctx.cTransformer.SetSkipFuncs(nil)
+	llabi.LowerLargeAggregateCopies(ctx.prog.TargetData(), ret.Module())
 	if ctx.buildConf.Goos == "windows" {
 		pragmaSyntax := append([]*ast.File(nil), pkg.Syntax...)
 		if aPkg.AltPkg != nil {

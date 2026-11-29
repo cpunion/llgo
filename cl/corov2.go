@@ -1576,12 +1576,10 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 					isSusp bool
 					csig   *types.Signature
 				)
-				if mthd := iv.Call.Method; mthd != nil {
-					if p.reflectTypeMethodCheck(&iv.Call, mthd).Kind != 0 {
-						return nil
-					}
-					isSusp = true
-					csig = p.patchType(mthd.Type()).(*types.Signature)
+				if iv.Call.Method != nil {
+					// Interface dispatch cannot be proven non-cyclic (an
+					// implementation may re-enter f), so retain coroutine lowering.
+					return nil
 				} else {
 					kind := p.funcKind(iv.Call.Value)
 					if kind == fnIgnore {
@@ -1605,6 +1603,9 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 								if cv.Pkg != nil && cv.Pkg.Pkg != nil && cv.Pkg.Pkg.Path() == "reflect" {
 									return nil
 								}
+								if !p.coroV2Analyzer.IsProvenAcyclicCall(f, cv) {
+									return nil
+								}
 								isSusp = true
 								csig = p.patchType(cv.Signature).(*types.Signature)
 							}
@@ -1612,8 +1613,9 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 					default:
 						if _, ok := iv.Call.Value.Type().Underlying().(*types.Signature); ok {
 							if !p.type_(iv.Call.Value.Type(), llssa.InGo).IsFuncPtr() {
-								isSusp = true
-								csig = p.patchType(iv.Call.Signature()).(*types.Signature)
+								// Indirect closure / function-value calls cannot be
+								// proven non-cyclic, so retain coroutine lowering.
+								return nil
 							}
 						}
 					}
@@ -2926,10 +2928,26 @@ func (st *coroV2FuncState) initDeferSlots(b llssa.Builder) {
 	st.deferRetIdx = st.coro.EntryAlloca(i32Ty, "corov2.defer.retidx")
 	st.runDefersBlk = ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.rundefers")
 
-	ib := b.LLVMBuilder()
-	ib.CreateStore(llvm.ConstNull(ptrTy), st.deferHead)
-	ib.CreateStore(llvm.ConstInt(i1Ty, 0, false), st.deferInUnw)
-	ib.CreateStore(llvm.ConstInt(i32Ty, 0, false), st.deferRetIdx)
+	// Always place the initial stores at the start of coro.BodyStart() so they
+	// dominate every possible read (corov2.rundefers, corov2.unwind, defer
+	// push/pop) even when initDeferSlots is triggered lazily from a dead
+	// constant-false branch (e.g. `if false { defer ... }`) pruned by
+	// funcHasDefer's corov2.LiveBlocks walk.
+	initB := ctx.NewBuilder()
+	defer initB.Dispose()
+	bodyStart := st.coro.BodyStart()
+	ins := bodyStart.FirstInstruction()
+	for !ins.IsNil() && !ins.IsAPHINode().IsNil() {
+		ins = llvm.NextInstruction(ins)
+	}
+	if !ins.IsNil() {
+		initB.SetInsertPointBefore(ins)
+	} else {
+		initB.SetInsertPointAtEnd(bodyStart)
+	}
+	initB.CreateStore(llvm.ConstNull(ptrTy), st.deferHead)
+	initB.CreateStore(llvm.ConstInt(i1Ty, 0, false), st.deferInUnw)
+	initB.CreateStore(llvm.ConstInt(i32Ty, 0, false), st.deferRetIdx)
 }
 
 func (p *context) finishCoroV2Func(b llssa.Builder, f *ssa.Function) {

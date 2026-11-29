@@ -22,6 +22,14 @@ func LowerLargeAggregates(td llvm.TargetData, m llvm.Module) {
 	l.transformModule(m)
 }
 
+// LowerLargeAggregateCopies converts any remaining oversized (>64 KiB) direct
+// load/store pairs (for example, those materialized by C-ABI AttrPointer
+// parameter lowering) to llvm.memmove/llvm.memcpy before LLVM -O2 runs.
+func LowerLargeAggregateCopies(td llvm.TargetData, m llvm.Module) {
+	l := largeAggregateLowerer{td: td}
+	l.transformStoredLoads(m)
+}
+
 type largeAggregateLowerer struct {
 	td llvm.TargetData
 }
@@ -48,10 +56,12 @@ func (l largeAggregateLowerer) transformModule(m llvm.Module) {
 		}
 		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 			for instr := bb.FirstInstruction(); !instr.IsNil(); instr = llvm.NextInstruction(instr) {
-				if call := instr.IsACallInst(); !call.IsNil() &&
-					call.CalledValue().IntrinsicID() == 0 &&
-					l.isLargeAggregate(call.CalledFunctionType().ReturnType()) {
-					calls = append(calls, call)
+				isCall := !instr.IsACallInst().IsNil()
+				isInvoke := !instr.IsAInvokeInst().IsNil()
+				if (isCall || isInvoke) &&
+					instr.CalledValue().IntrinsicID() == 0 &&
+					l.isLargeAggregate(instr.CalledFunctionType().ReturnType()) {
+					calls = append(calls, instr)
 				}
 			}
 		}
@@ -140,18 +150,76 @@ func (l largeAggregateLowerer) transformCall(m llvm.Module, call llvm.Value) {
 	defer b.Dispose()
 	b.SetInsertPointBefore(call)
 
+	isInvoke := !call.IsAInvokeInst().IsNil()
 	result := l.allocResult(m, ctx, b, retType)
-	params := make([]llvm.Value, 1, oldType.ParamTypesCount()+1)
+	fixedCount := oldType.ParamTypesCount()
+	params := make([]llvm.Value, 1, fixedCount+1)
 	params[0] = result
 	reflectMethodByName := call.GetCallSiteStringAttribute(-1, "llgo.reflect.methodbyname")
 	reflectNameParam := -1
-	for i := 0; i < oldType.ParamTypesCount(); i++ {
+	for i := 0; i < fixedCount; i++ {
 		params = append(params, call.Operand(i))
 		if !call.GetCallSiteStringAttribute(i+1, "llgo.reflect.methodbyname.name").IsNil() {
 			reflectNameParam = i + 2
 		}
 	}
-	newCall := llvm.CreateCall(b, newType, call.CalledValue(), params)
+	if oldType.IsFunctionVarArg() {
+		tailOperands := 1
+		if isInvoke {
+			tailOperands = 3
+		}
+		for i, n := fixedCount, call.OperandsCount()-tailOperands; i < n; i++ {
+			params = append(params, call.Operand(i))
+		}
+	}
+
+	var newCall, value llvm.Value
+	if isInvoke {
+		normalDest := call.Successor(0)
+		unwindDest := call.Successor(1)
+		origPred := call.InstructionParent()
+		fn := origPred.Parent()
+		// Place the post-invoke load on an invoke-dedicated normal edge so
+		// it never executes on unwind and dominates its uses even when
+		// normalDest has multiple predecessors or PHI nodes.
+		splitCont := ctx.AddBasicBlock(fn, "abi.invoke.ok")
+		if firstNormal := normalDest.FirstInstruction(); !firstNormal.IsNil() && !firstNormal.IsAPHINode().IsNil() {
+			pb := ctx.NewBuilder()
+			defer pb.Dispose()
+			var oldPhis []llvm.Value
+			for cur := firstNormal; !cur.IsNil() && !cur.IsAPHINode().IsNil(); cur = llvm.NextInstruction(cur) {
+				oldPhis = append(oldPhis, cur)
+			}
+			for _, oldPhi := range oldPhis {
+				pb.SetInsertPointBefore(oldPhi)
+				newPhi := pb.CreatePHI(oldPhi.Type(), oldPhi.Name())
+				cnt := oldPhi.IncomingCount()
+				vals := make([]llvm.Value, cnt)
+				blks := make([]llvm.BasicBlock, cnt)
+				for i := 0; i < cnt; i++ {
+					vals[i] = oldPhi.IncomingValue(i)
+					blk := oldPhi.IncomingBlock(i)
+					if blk == origPred {
+						blk = splitCont
+					}
+					blks[i] = blk
+				}
+				newPhi.AddIncoming(vals, blks)
+				oldPhi.ReplaceAllUsesWith(newPhi)
+				oldPhi.EraseFromParentAsInstruction()
+			}
+		}
+		newCall = b.CreateInvoke(newType, call.CalledValue(), params, splitCont, unwindDest, "")
+		b.SetInsertPointAtEnd(splitCont)
+		value = b.CreateLoad(retType, result, "")
+		value.InstructionSetDebugLoc(call.InstructionDebugLoc())
+		b.CreateBr(normalDest)
+	} else {
+		newCall = llvm.CreateCall(b, newType, call.CalledValue(), params)
+		value = b.CreateLoad(retType, result, "")
+		value.InstructionSetDebugLoc(call.InstructionDebugLoc())
+	}
+
 	newCall.AddCallSiteAttribute(1, sretAttribute(ctx, retType))
 	copyClosureEnvCallAttrs(call, newCall, 1)
 	if !reflectMethodByName.IsNil() {
@@ -165,11 +233,20 @@ func (l largeAggregateLowerer) transformCall(m llvm.Module, call llvm.Value) {
 	newCall.SetInstructionCallConv(call.InstructionCallConv())
 	newCall.InstructionSetDebugLoc(call.InstructionDebugLoc())
 
-	value := b.CreateLoad(retType, result, "")
-	value.InstructionSetDebugLoc(call.InstructionDebugLoc())
 	call.ReplaceAllUsesWith(value)
 	call.EraseFromParentAsInstruction()
 	l.rewriteStoredResult(ctx, value, result, retType)
+}
+
+func funcHasLandingPad(fn llvm.Value) bool {
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for ins := bb.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+			if ins.InstructionOpcode() == llvm.LandingPad {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (l largeAggregateLowerer) transformFunc(m llvm.Module, fn llvm.Value) {
@@ -181,6 +258,7 @@ func (l largeAggregateLowerer) transformFunc(m llvm.Module, fn llvm.Value) {
 	fn.SetName("")
 	nfn := llvm.AddFunction(m, name, newType)
 	nfn.SetLinkage(fn.Linkage())
+	nfn.SetComdat(fn.Comdat())
 	nfn.SetFunctionCallConv(fn.FunctionCallConv())
 	nfn.AddAttributeAtIndex(1, sretAttribute(ctx, retType))
 	for _, attr := range fn.GetFunctionAttributes() {
@@ -208,6 +286,9 @@ func (l largeAggregateLowerer) transformFunc(m llvm.Module, fn llvm.Value) {
 			fn.Param(i).ReplaceAllUsesWith(nfn.Param(i + 1))
 		}
 		l.rewriteReturns(ctx, nfn, retType)
+		if pers := m.NamedFunction("__gcc_personality_v0"); !pers.IsNil() && funcHasLandingPad(nfn) {
+			nfn.SetPersonality(pers)
+		}
 	}
 
 	fn.ReplaceAllUsesWith(nfn)

@@ -415,3 +415,53 @@ func TestCoroV2SharedCallResSlotAndPreSplitSROA(t *testing.T) {
 		t.Fatalf("expected exactly 1 [40 x i8] slot in Frame struct, got %d: %s", got, frameLine)
 	}
 }
+
+func TestCoroV2ZeroSizedParamAndValueAcrossSuspend(t *testing.T) {
+	prog := NewProgram(nil)
+	defer prog.Dispose()
+	pkg := prog.NewPackage("corov2empty", "corov2empty")
+
+	emptyStruct := types.NewStruct(nil, nil)
+	calleeSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(
+			types.NewParam(token.NoPos, nil, "k", emptyStruct),
+			types.NewParam(token.NoPos, nil, "x", types.Typ[types.Int64]),
+		),
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.Bool])),
+		false,
+	)
+	callee := pkg.NewCoroV2Func("compareAndDelete$async", calleeSig, nil, false)
+
+	fn := pkg.NewCoroV2Func("makeEmpty$async", calleeSig, nil, false)
+	fn.MakeBlocks(1)
+	b := fn.NewBuilder()
+	b.SetBlock(fn.Block(0))
+	c := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), llvm.Value{}, false)
+	unwindBlk := prog.ctx.AddBasicBlock(fn.impl, "unwind")
+
+	// Suspend once while zero-sized parameter k (`type {}`) is live across the
+	// suspend point, then pass both k and a loaded zero-sized value to callee.
+	kParam := fn.Param(0)
+	xParam := fn.Param(1)
+	slot := c.EntryAlloca(kParam.Type.ll, "empty.slot")
+	b.impl.CreateStore(kParam.impl, slot)
+
+	c.EmitSuspendPoint(10)
+	reloaded := Expr{b.impl.CreateLoad(kParam.Type.ll, slot, "empty.load"), kParam.Type}
+	_ = c.EmitCallAsync(callee.impl, callee.Type.ll, llvm.Value{}, calleeSig, []Expr{kParam, xParam}, 11, unwindBlk)
+	res := c.EmitCallAsync(callee.impl, callee.Type.ll, llvm.Value{}, calleeSig, []Expr{reloaded, xParam}, 12, unwindBlk)
+	c.EmitReturn(res.impl)
+
+	b.impl.SetInsertPointAtEnd(unwindBlk)
+	c.EmitReturn(llvm.ConstInt(prog.Bool().ll, 0, false))
+	c.Finish()
+	b.EndBuild()
+
+	if err := LowerCoroV2Module(prog, pkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed on zero-sized param/value across suspend: %v\nIR:\n%s", err, pkg.String())
+	}
+	ir := pkg.String()
+	if !strings.Contains(ir, "makeEmpty$async.resume") {
+		t.Fatalf("expected makeEmpty$async.resume in lowered IR:\n%s", ir)
+	}
+}

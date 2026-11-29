@@ -827,9 +827,12 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
 		unwindDest = call.Successor(1)
 		needPostCall := info.Return.Kind == AttrPointer || info.Return.Kind == AttrWidthType || info.Return.Kind == AttrWidthType2
 		if needPostCall {
+			// Always place post-call return conversion/load on an invoke-dedicated
+			// normal edge so invoke results dominate their uses even when
+			// normalDest has multiple predecessors with or without PHI nodes.
+			origPred := call.InstructionParent()
+			splitCont = ctx.AddBasicBlock(fn, "cabi.invoke.ok")
 			if firstNormal := normalDest.FirstInstruction(); !firstNormal.IsNil() && !firstNormal.IsAPHINode().IsNil() {
-				origPred := call.InstructionParent()
-				splitCont = ctx.AddBasicBlock(fn, "cabi.invoke.ok")
 				pb := ctx.NewBuilder()
 				defer pb.Dispose()
 				var oldPhis []llvm.Value

@@ -249,3 +249,89 @@ func withDefer(fn func(fd int, p []byte) (int, int), fd int, p []byte) (int, int
 		t.Fatalf("expected looping helper in non-leaf-loop package to remain Async")
 	}
 }
+
+func TestAnalyzerIsProvenAcyclicCall(t *testing.T) {
+	const src = `package p
+
+type Writer interface {
+	Write([]byte) (int, error)
+}
+
+func plainAdd(a, b int) int { return a + b }
+
+func asyncLeaf(ch chan int) int {
+	return <-ch + plainAdd(1, 2)
+}
+
+func safeWrapper(ch chan int) int {
+	return asyncLeaf(ch) + 1
+}
+
+func selfRec(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return selfRec(n-1) + 1
+}
+
+func mutualA(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return mutualB(n-1) + 1
+}
+
+func mutualB(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return mutualA(n-1) + 1
+}
+
+func callsCyclicHelper(n int) int {
+	return selfRec(n) + 1
+}
+
+func ifaceHelper(w Writer, b []byte) (int, error) {
+	return w.Write(b)
+}
+
+func wrapperCallsIfaceHelper(w Writer, b []byte) (int, error) {
+	n, err := ifaceHelper(w, b)
+	return n + 1, err
+}
+
+func closureHelper(fn func() int) int {
+	return fn()
+}
+
+func wrapperCallsClosureHelper(fn func() int) int {
+	return closureHelper(fn) + 1
+}
+`
+	pkg := buildTestSSAPkg(t, src)
+	an := NewAnalyzer()
+
+	if !an.IsProvenAcyclicCall(pkg.Func("safeWrapper"), pkg.Func("asyncLeaf")) {
+		t.Fatalf("expected safeWrapper -> asyncLeaf to be proven acyclic")
+	}
+	if !an.IsProvenAcyclicCall(pkg.Func("safeWrapper"), pkg.Func("plainAdd")) {
+		t.Fatalf("expected safeWrapper -> plainAdd to be proven acyclic")
+	}
+	for _, tc := range []struct {
+		name   string
+		caller string
+		callee string
+	}{
+		{"self recursion", "selfRec", "selfRec"},
+		{"mutual recursion A->B", "mutualA", "mutualB"},
+		{"mutual recursion B->A", "mutualB", "mutualA"},
+		{"calls cyclic helper", "callsCyclicHelper", "selfRec"},
+		{"transitive interface call", "wrapperCallsIfaceHelper", "ifaceHelper"},
+		{"transitive closure call", "wrapperCallsClosureHelper", "closureHelper"},
+	} {
+		if an.IsProvenAcyclicCall(pkg.Func(tc.caller), pkg.Func(tc.callee)) {
+			t.Fatalf("%s (%s -> %s) must NOT be proven acyclic", tc.name, tc.caller, tc.callee)
+		}
+	}
+}

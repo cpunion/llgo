@@ -170,6 +170,172 @@ func (a *Analyzer) MaySuspendWithStaticParams(fn *ssa.Function, bound map[*ssa.P
 	return false
 }
 
+// IsProvenAcyclicCall reports whether calling static callee from Async caller
+// is provably free of self-recursion, mutual recursion, static call cycles, and
+// dynamic/interface/external callbacks that could re-enter caller on the native
+// stack. Used to guard frameless synchronous fast-path wrappers so recursive
+// or unprovably non-cyclic functions stay on the bounded-stack coroutine path.
+func (a *Analyzer) IsProvenAcyclicCall(caller, callee *ssa.Function) bool {
+	if caller == nil || callee == nil {
+		return false
+	}
+	caller = a.resolveFn(caller)
+	callee = a.resolveFn(callee)
+	if caller == nil || callee == nil || callee == caller {
+		return false
+	}
+
+	const maxVisited = 128
+	visited := make(map[*ssa.Function]bool, 16)
+	onStack := make(map[*ssa.Function]bool, 16)
+
+	var dfs func(cur *ssa.Function) bool
+	dfs = func(cur *ssa.Function) bool {
+		if cur == nil {
+			return false
+		}
+		cur = a.resolveFn(cur)
+		if cur == nil || cur == caller || onStack[cur] {
+			return false
+		}
+		if visited[cur] {
+			return true
+		}
+		if len(visited) >= maxVisited {
+			return false
+		}
+		// Plain functions can never call any Async function (including caller).
+		if !a.MaySuspend(cur) {
+			visited[cur] = true
+			return true
+		}
+		// Leaf runtime suspend/park primitives never invoke user Go callbacks.
+		if isLeafRuntimeSuspendFunc(cur) {
+			visited[cur] = true
+			return true
+		}
+		// Bodyless/external Async declarations outside the known leaf runtime
+		// set cannot be proven non-cyclic.
+		if len(cur.Blocks) == 0 {
+			return false
+		}
+
+		onStack[cur] = true
+		defer delete(onStack, cur)
+
+		reachable := LiveBlocks(cur)
+		for _, blk := range cur.Blocks {
+			if !reachable[blk.Index] {
+				continue
+			}
+			for _, instr := range blk.Instrs {
+				var call *ssa.CallCommon
+				switch ins := instr.(type) {
+				case *ssa.Call:
+					call = &ins.Call
+				case *ssa.Defer:
+					call = &ins.Call
+				default:
+					continue
+				}
+				if call.IsInvoke() {
+					return false
+				}
+				if _, isBuiltin := call.Value.(*ssa.Builtin); isBuiltin {
+					continue
+				}
+				sub, ok := call.Value.(*ssa.Function)
+				if !ok || sub == nil {
+					return false
+				}
+				sub = a.resolveFn(sub)
+				if a.callSpecializedPlain(sub, call) {
+					continue
+				}
+				if !dfs(sub) {
+					return false
+				}
+			}
+		}
+		visited[cur] = true
+		return true
+	}
+
+	return dfs(callee)
+}
+
+func (a *Analyzer) callSpecializedPlain(sub *ssa.Function, call *ssa.CallCommon) bool {
+	if sub == nil || len(sub.Params) == 0 || len(call.Args) != len(sub.Params) {
+		return false
+	}
+	var bound map[*ssa.Parameter]*ssa.Function
+	for i, arg := range call.Args {
+		fnArg, ok := arg.(*ssa.Function)
+		if !ok || fnArg == nil || len(fnArg.FreeVars) > 0 {
+			continue
+		}
+		resolved := a.resolveFn(fnArg)
+		if resolved == nil || a.MaySuspend(resolved) {
+			continue
+		}
+		if bound == nil {
+			bound = make(map[*ssa.Parameter]*ssa.Function, 2)
+		}
+		bound[sub.Params[i]] = resolved
+	}
+	if len(bound) == 0 {
+		return false
+	}
+	return !a.MaySuspendWithStaticParams(sub, bound)
+}
+
+// isLeafRuntimeSuspendFunc reports whether fn is a low-level runtime/sync/poll
+// suspend primitive that only parks or yields in the scheduler and never
+// invokes arbitrary user Go callbacks.
+func isLeafRuntimeSuspendFunc(fn *ssa.Function) bool {
+	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
+		return false
+	}
+	pkgPath := fn.Pkg.Pkg.Path()
+	name := fn.Name()
+	switch pkgPath + "." + name {
+	case "runtime.Gosched", "runtime.Goexit",
+		"time.Sleep",
+		"sync.runtime_Semacquire",
+		"sync.runtime_SemacquireMutex",
+		"sync.runtime_SemacquireRWMutexR",
+		"sync.runtime_SemacquireRWMutex",
+		"sync.runtime_SemacquireWaitGroup",
+		"sync.runtime_notifyListWait",
+		"internal/sync.runtime_SemacquireMutex",
+		"internal/poll.runtime_Semacquire",
+		"internal/poll.runtime_pollWait",
+		"internal/poll.runtime_pollWaitCanceled",
+		"os/signal.signal_recv",
+		"os/signal.signalWaitUntilIdle",
+		"runtime.signal_recv",
+		"runtime.signalWaitUntilIdle":
+		return true
+	}
+	switch pkgPath {
+	case "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
+		switch name {
+		case "Gosched", "Goexit", "coroV2Suspend",
+			"sync_runtime_Semacquire", "poll_runtime_Semacquire",
+			"sync_runtime_SemacquireRWMutexR", "sync_runtime_SemacquireRWMutex",
+			"sync_runtime_SemacquireWaitGroup", "runtime_SemacquireMutex",
+			"sync_runtime_SemacquireMutex", "internal_sync_runtime_SemacquireMutex",
+			"sync_runtime_notifyListWait",
+			"poll_runtime_pollWait", "poll_runtime_pollWaitCanceled",
+			"timeSleep":
+			return true
+		}
+	case "github.com/xgo-dev/llgo/runtime/internal/lib/time":
+		return name == "Sleep"
+	}
+	return false
+}
+
 func (a *Analyzer) analyzeLocked(root *ssa.Function) bool {
 	// Tarjan SCC on the static call subgraph reachable from root.
 	var (

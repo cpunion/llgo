@@ -1559,3 +1559,90 @@ lpad:
 		t.Fatalf("expected split continuation block cabi.invoke.ok:\n%s", got)
 	}
 }
+
+func TestCABIInvokeSplitsMultiPredNonPHINormalDest(t *testing.T) {
+	llvm.InitializeAllTargets()
+	llvm.InitializeAllTargetMCs()
+	llvm.InitializeAllTargetInfos()
+
+	const testIR = `
+%RGB = type { i8, i8, i8 }
+%Slice = type { ptr, i64, i64 }
+
+declare i32 @__gcc_personality_v0(...)
+declare %RGB @ycbcr_to_rgb(i8, i8, i8)
+declare %Slice @make_slice(i64)
+
+define i32 @caller_width(i1 %cond, i8 %y, i8 %cb, i8 %cr) personality ptr @__gcc_personality_v0 {
+entry:
+  br i1 %cond, label %callblk, label %retblk
+
+callblk:
+  %rgb = invoke %RGB @ycbcr_to_rgb(i8 %y, i8 %cb, i8 %cr)
+          to label %retblk unwind label %lpad
+
+retblk:
+  ret i32 0
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i32 -1
+}
+
+define i32 @caller_sret(i1 %cond, i64 %n) personality ptr @__gcc_personality_v0 {
+entry:
+  br i1 %cond, label %callblk, label %retblk
+
+callblk:
+  %sl = invoke %Slice @make_slice(i64 %n)
+          to label %retblk unwind label %lpad
+
+retblk:
+  ret i32 0
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i32 -1
+}
+`
+	for _, target := range []struct {
+		goos   string
+		goarch string
+		triple string
+	}{
+		{"darwin", "arm64", "aarch64-apple-darwin"},
+		{"linux", "amd64", "x86_64-unknown-linux-gnu"},
+	} {
+		t.Run(target.goos+"/"+target.goarch, func(t *testing.T) {
+			ctx := llvm.NewContext()
+			defer ctx.Dispose()
+			path := filepath.Join(t.TempDir(), "invoke_nophi_multipred.ll")
+			if err := os.WriteFile(path, []byte(testIR), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			buf, err := llvm.NewMemoryBufferFromFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod, err := ctx.ParseIR(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mod.Dispose()
+
+			prog := llssa.NewProgram(&llssa.Target{GOOS: target.goos, GOARCH: target.goarch})
+			defer prog.Dispose()
+			NewTransformer(prog, target.triple, "", true).TransformModule("test", mod)
+
+			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+				t.Fatalf("lowered multi-pred non-PHI invoke module is invalid: %v\n%s", err, mod.String())
+			}
+			for _, fnName := range []string{"caller_width", "caller_sret"} {
+				got := mod.NamedFunction(fnName).String()
+				if !strings.Contains(got, "cabi.invoke.ok:") {
+					t.Fatalf("%s missing cabi.invoke.ok split block:\n%s", fnName, got)
+				}
+			}
+		})
+	}
+}
