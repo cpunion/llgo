@@ -228,6 +228,7 @@ type context struct {
 
 	coroV2Analyzer      *corov2.Analyzer
 	coroV2              *coroV2FuncState
+	coroV2NonNilChecked map[ssa.Value][]*ssa.BasicBlock
 	coroV2LiveBlocks    []bool
 	coroV2ReadOnly      map[*ssa.Function]bool
 	coroV2UnsafeGlobals map[*ssa.Global]bool
@@ -745,6 +746,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			oldGCRoots, oldGCClosureRoot := p.gcRoots, p.gcClosureRoot
 			oldSafepointEntry, oldSafepoints := p.safepointEntry, p.safepoints
 			oldCoroV2, oldCoroV2Live := p.coroV2, p.coroV2LiveBlocks
+			oldCoroV2NonNilChecked := p.coroV2NonNilChecked
 			oldSpecParamIdx := p.coroV2SpecParamIdx
 			oldDebug, oldDebugSyms := p.options.Debug, p.options.DebugSymbols
 
@@ -796,6 +798,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosureRoot
 				p.safepointEntry, p.safepoints = oldSafepointEntry, oldSafepoints
 				p.coroV2, p.coroV2LiveBlocks = oldCoroV2, oldCoroV2Live
+				p.coroV2NonNilChecked = oldCoroV2NonNilChecked
 				p.coroV2SpecParamIdx = oldSpecParamIdx
 				p.options.Debug, p.options.DebugSymbols = oldDebug, oldDebugSyms
 			}()
@@ -806,6 +809,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.goFn = f
 				p.coroV2 = nil
 				p.coroV2LiveBlocks = nil
+				p.coroV2NonNilChecked = nil
 				p.coroV2SpecParamIdx = nil
 				switch mode {
 				case 1:

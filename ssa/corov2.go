@@ -13,6 +13,14 @@ import (
 // module before normal LLVM optimization passes run.
 const CoroV2LoweringPipeline = "coro-early,cgscc(coro-split,function(simplifycfg<no-simplify-cond-branch;no-speculate-blocks>)),coro-cleanup"
 
+// CoroV2PreSplitPipeline promotes non-escaping local allocas and removes
+// redundant GEPs/loads in presplit coroutines (excluding returns_twice
+// functions) before coro-split lays out coroutine frames.
+const CoroV2PreSplitPipeline = "function(sroa,early-cse)"
+
+// CoroV2SplitPipeline splits presplit coroutines and cleans up coro intrinsics.
+const CoroV2SplitPipeline = "cgscc(coro-split,function(simplifycfg<no-simplify-cond-branch;no-speculate-blocks>)),coro-cleanup"
+
 // CoroV2PostCleanupPipeline folds allocation branches exposed by coro-cleanup
 // before default<O2> runs.
 const CoroV2PostCleanupPipeline = "function<eager-inv>(early-cse,simplifycfg<no-simplify-cond-branch;no-speculate-blocks>),globaldce"
@@ -165,6 +173,15 @@ type CoroV2Builder struct {
 	faultJmpArmed llvm.Value // optional alloca i1: true when g.FaultJmp was pushed
 	savedFaultJmp llvm.Value // optional alloca ptr: previous g.FaultJmp
 	suspSavedCur  llvm.Value // optional ptr: saved g.SlabCur for lazy .susp continuation
+
+	// Shared per-coroutine scratch slots reused across mutually exclusive
+	// sequential async operations (EmitCallAsync, EmitChanSend/Recv value,
+	// EmitSleep timer) and channel waiters so large coroutines do not pay
+	// one permanent frame slot per callsite.
+	callResSlot     llvm.Value // placeholder alloca i8; upgraded to [maxSize x i8] in Finish()
+	callResMaxSize  uint64
+	callResMaxAlign int
+	waiterSlot      llvm.Value // shared alloca coroV2WaiterStorageType for ChanSend/ChanRecv
 
 	allocaBlk  llvm.BasicBlock // function entry block where static allocas live
 	entryBlk   llvm.BasicBlock // block containing llvm.coro.id / alloc / begin
@@ -1315,6 +1332,39 @@ func (c *CoroV2Builder) EntryAlloca(ty llvm.Type, name string) llvm.Value {
 	return v
 }
 
+// sharedCallResSlot returns a single per-coroutine scratch alloca reused across
+// mutually exclusive sequential async operations (EmitCallAsync result,
+// EmitChanSend/Recv element staging, EmitSleep timer storage). Finish() upgrades
+// the placeholder i8 alloca to [callResMaxSize x i8] aligned to callResMaxAlign.
+func (c *CoroV2Builder) sharedCallResSlot(ty llvm.Type) llvm.Value {
+	sz := c.b.Prog.td.TypeAllocSize(ty)
+	align := c.b.Prog.td.ABITypeAlignment(ty)
+	if align < 1 {
+		align = 1
+	}
+	if sz > c.callResMaxSize {
+		c.callResMaxSize = sz
+	}
+	if align > c.callResMaxAlign {
+		c.callResMaxAlign = align
+	}
+	if c.callResSlot.IsNil() {
+		c.callResSlot = c.EntryAlloca(c.b.Prog.Byte().ll, "corov2.call.res")
+	}
+	return c.callResSlot
+}
+
+// sharedWaiterSlot returns a single per-coroutine Waiter storage alloca reused
+// across sequential EmitChanSend and EmitChanRecv operations (separate from
+// callResSlot because value staging and waiter storage are simultaneously live
+// during a single channel operation).
+func (c *CoroV2Builder) sharedWaiterSlot() llvm.Value {
+	if c.waiterSlot.IsNil() {
+		c.waiterSlot = c.EntryAlloca(c.b.Prog.coroV2WaiterStorageType(), "corov2.waiter")
+	}
+	return c.waiterSlot
+}
+
 func (c *CoroV2Builder) updateCurBlock(blk llvm.BasicBlock) {
 	if c.b.blk != nil {
 		c.b.blk.last = blk
@@ -1559,7 +1609,7 @@ func (c *CoroV2Builder) EmitYield(line uint32) {
 func (c *CoroV2Builder) EmitSleep(durNs Expr, line uint32) {
 	b := c.b
 	ctx := b.Prog.ctx
-	timerSlot := c.EntryAlloca(b.Prog.coroV2TimerStorageType(), "corov2.timer")
+	timerSlot := c.sharedCallResSlot(b.Prog.coroV2TimerStorageType())
 	sleepFn, sleepFnTy := b.Pkg.coroV2SleepStartHook()
 	done := b.impl.CreateCall(sleepFnTy, sleepFn, []llvm.Value{c.gParam, durNs.impl, timerSlot}, "corov2.sleep_done")
 	suspBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.sleep.susp")
@@ -1604,7 +1654,7 @@ func (c *CoroV2Builder) EmitCallAsync(
 	resSlot := llvm.ConstNull(ptrTy)
 	hasNonZeroRet := retTy != prog.Void() && prog.SizeOf(retTy) > 0
 	if hasNonZeroRet {
-		resSlot = c.EntryAlloca(retTy.ll, "corov2.call.res")
+		resSlot = c.sharedCallResSlot(retTy.ll)
 	}
 
 	// Build physical parameter list: [env,] g, resSlot, goArgs...
@@ -1945,11 +1995,11 @@ func (c *CoroV2Builder) EmitChanSend(ch, x Expr, line uint32, unwindBlk llvm.Bas
 
 	valPtr := llvm.ConstNull(prog.VoidPtr().ll)
 	if prog.SizeOf(x.Type) > 0 {
-		slot := c.EntryAlloca(x.Type.ll, "corov2.send.val")
+		slot := c.sharedCallResSlot(x.Type.ll)
 		b.impl.CreateStore(x.impl, slot)
 		valPtr = slot
 	}
-	waiterSlot := c.EntryAlloca(prog.coroV2WaiterStorageType(), "corov2.send.waiter")
+	waiterSlot := c.sharedWaiterSlot()
 
 	startFn, startFnTy := b.Pkg.coroV2ChanSendStartHook()
 	status := b.impl.CreateCall(startFnTy, startFn, []llvm.Value{c.gParam, ch.impl, valPtr, waiterSlot}, "send.st")
@@ -1987,11 +2037,11 @@ func (c *CoroV2Builder) EmitChanRecv(ch Expr, commaOk bool, line uint32) Expr {
 	hasElem := prog.SizeOf(etyp) > 0
 	var dstPtr llvm.Value
 	if hasElem {
-		dstPtr = c.EntryAlloca(etyp.ll, "corov2.recv.val")
+		dstPtr = c.sharedCallResSlot(etyp.ll)
 	} else {
 		dstPtr = llvm.ConstNull(prog.VoidPtr().ll)
 	}
-	waiterSlot := c.EntryAlloca(prog.coroV2WaiterStorageType(), "corov2.recv.waiter")
+	waiterSlot := c.sharedWaiterSlot()
 
 	startFn, startFnTy := b.Pkg.coroV2ChanRecvStartHook()
 	status := b.impl.CreateCall(startFnTy, startFn, []llvm.Value{c.gParam, ch.impl, dstPtr, waiterSlot}, "recv.st")
@@ -2283,6 +2333,22 @@ func (c *CoroV2Builder) Finish() {
 	i1Ty := prog.Bool().ll
 	nullPtr := llvm.ConstNull(ptrTy)
 
+	// Upgrade the shared scratch alloca placeholder to the maximum size and ABI
+	// alignment observed across all sequential async ops in this coroutine.
+	if !c.callResSlot.IsNil() {
+		sz := c.callResMaxSize
+		if sz < 1 {
+			sz = 1
+		}
+		realSlot := c.EntryAlloca(llvm.ArrayType(i8Ty, int(sz)), "corov2.call.res.buf")
+		if c.callResMaxAlign > 1 {
+			realSlot.SetAlignment(c.callResMaxAlign)
+		}
+		c.callResSlot.ReplaceAllUsesWith(realSlot)
+		c.callResSlot.EraseFromParentAsInstruction()
+		c.callResSlot = realSlot
+	}
+
 	freeFn, freeFnTy := b.Pkg.coroV2FreeHook()
 
 	markBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.ret.mark")
@@ -2509,6 +2575,25 @@ func (p Package) EmitCoroV2MainTask(inits []string, mainInitName, mainMainName s
 	return fn
 }
 
+func fnCallsReturnsTwice(fn llvm.Value, retTwiceKind uint) bool {
+	if fn.IsDeclaration() {
+		return false
+	}
+	for _, bb := range fn.BasicBlocks() {
+		for ins := bb.FirstInstruction(); !ins.IsNil(); ins = llvm.NextInstruction(ins) {
+			op := ins.InstructionOpcode()
+			if op != llvm.Call && op != llvm.Invoke {
+				continue
+			}
+			callee := ins.CalledValue()
+			if !callee.IsNil() && !callee.IsAFunction().IsNil() && !callee.GetEnumFunctionAttribute(retTwiceKind).IsNil() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // LowerCoroV2Module runs LLVM 22's coroutine splitting pipeline on mod and
 // verifies that no presplit llvm.coro.* intrinsics remain live.
 func LowerCoroV2Module(prog Program, mod llvm.Module) error {
@@ -2524,8 +2609,88 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 	}
 	pbo := llvm.NewPassBuilderOptions()
 	defer pbo.Dispose()
-	if err := mod.RunPasses(CoroV2LoweringPipeline, prog.TargetMachine(), pbo); err != nil {
-		return fmt.Errorf("run corov2 lowering pipeline: %w", err)
+
+	if err := mod.RunPasses("coro-early", prog.TargetMachine(), pbo); err != nil {
+		return fmt.Errorf("run corov2 early pipeline: %w", err)
+	}
+
+	// Promote non-escaping allocas and eliminate duplicate GEPs/loads in
+	// presplit coroutines BEFORE coro-split builds coroutine frames, while
+	// leaving non-coroutines and returns_twice (sigsetjmp) coroutines untouched.
+	presplitKind := llvm.AttributeKindID("presplitcoroutine")
+	retTwiceKind := llvm.AttributeKindID("returns_twice")
+	optNoneKind := llvm.AttributeKindID("optnone")
+	noInlineKind := llvm.AttributeKindID("noinline")
+	alwaysInlineKind := llvm.AttributeKindID("alwaysinline")
+	optSizeKind := llvm.AttributeKindID("optsize")
+	minSizeKind := llvm.AttributeKindID("minsize")
+
+	type savedFnAttrs struct {
+		fn              llvm.Value
+		hadNoInline     bool
+		hadAlwaysInline bool
+		hadOptSize      bool
+		hadMinSize      bool
+	}
+	var masked []savedFnAttrs
+	hasEligibleCoro := false
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if fn.IsDeclaration() {
+			continue
+		}
+		isCoro := !fn.GetEnumFunctionAttribute(presplitKind).IsNil()
+		if isCoro && !fnCallsReturnsTwice(fn, retTwiceKind) {
+			hasEligibleCoro = true
+			continue
+		}
+		if !fn.GetEnumFunctionAttribute(optNoneKind).IsNil() {
+			continue
+		}
+		rec := savedFnAttrs{
+			fn:              fn,
+			hadNoInline:     !fn.GetEnumFunctionAttribute(noInlineKind).IsNil(),
+			hadAlwaysInline: !fn.GetEnumFunctionAttribute(alwaysInlineKind).IsNil(),
+			hadOptSize:      !fn.GetEnumFunctionAttribute(optSizeKind).IsNil(),
+			hadMinSize:      !fn.GetEnumFunctionAttribute(minSizeKind).IsNil(),
+		}
+		if rec.hadAlwaysInline {
+			fn.RemoveEnumFunctionAttribute(alwaysInlineKind)
+		}
+		if rec.hadOptSize {
+			fn.RemoveEnumFunctionAttribute(optSizeKind)
+		}
+		if rec.hadMinSize {
+			fn.RemoveEnumFunctionAttribute(minSizeKind)
+		}
+		if !rec.hadNoInline {
+			fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(noInlineKind, 0))
+		}
+		fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(optNoneKind, 0))
+		masked = append(masked, rec)
+	}
+	if hasEligibleCoro {
+		if err := mod.RunPasses(CoroV2PreSplitPipeline, prog.TargetMachine(), pbo); err != nil {
+			return fmt.Errorf("run corov2 pre-split pipeline: %w", err)
+		}
+	}
+	for _, rec := range masked {
+		rec.fn.RemoveEnumFunctionAttribute(optNoneKind)
+		if !rec.hadNoInline {
+			rec.fn.RemoveEnumFunctionAttribute(noInlineKind)
+		}
+		if rec.hadAlwaysInline {
+			rec.fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(alwaysInlineKind, 0))
+		}
+		if rec.hadOptSize {
+			rec.fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(optSizeKind, 0))
+		}
+		if rec.hadMinSize {
+			rec.fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(minSizeKind, 0))
+		}
+	}
+
+	if err := mod.RunPasses(CoroV2SplitPipeline, prog.TargetMachine(), pbo); err != nil {
+		return fmt.Errorf("run corov2 split pipeline: %w", err)
 	}
 	if err := mod.RunPasses(CoroV2PostCleanupPipeline, prog.TargetMachine(), pbo); err != nil {
 		return fmt.Errorf("run corov2 post-cleanup pipeline: %w", err)

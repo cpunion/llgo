@@ -347,3 +347,71 @@ func TestCoroV2WithClosureEnv(t *testing.T) {
 		t.Fatalf("expected clos$async.resume in IR:\n%s", ir)
 	}
 }
+
+func TestCoroV2SharedCallResSlotAndPreSplitSROA(t *testing.T) {
+	prog := NewProgram(nil)
+	defer prog.Dispose()
+	pkg := prog.NewPackage("corov2frame", "corov2frame")
+
+	// Callee 1 returns int64 (8B, align 8); Callee 2 returns [40]byte (40B, align 1).
+	sigI64 := types.NewSignatureType(nil, nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.Int64])), false)
+	arr40 := types.NewArray(types.Typ[types.Byte], 40)
+	sigArr40 := types.NewSignatureType(nil, nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", arr40)), false)
+
+	c1 := pkg.NewCoroV2Func("c1$async", sigI64, nil, false)
+	c2 := pkg.NewCoroV2Func("c2$async", sigArr40, nil, false)
+
+	fn := pkg.NewCoroV2Func("multi$async", sigI64, nil, false)
+	fn.MakeBlocks(1)
+	b := fn.NewBuilder()
+	b.SetBlock(fn.Block(0))
+	c := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), llvm.Value{}, false)
+	unwindBlk := prog.ctx.AddBasicBlock(fn.impl, "unwind")
+
+	// Non-escaping scalar local alloca used before/after calls: pre-split SROA
+	// should promote it rather than keeping an entry alloca in the coroutine frame.
+	acc := c.EntryAlloca(prog.Int64().ll, "local.acc")
+	b.impl.CreateStore(llvm.ConstInt(prog.Int64().ll, 0, false), acc)
+
+	for i := 0; i < 6; i++ {
+		r1 := c.EmitCallAsync(c1.impl, c1.Type.ll, llvm.Value{}, sigI64, nil, uint32(10+i), unwindBlk)
+		cur := b.impl.CreateLoad(prog.Int64().ll, acc, "cur")
+		b.impl.CreateStore(b.impl.CreateAdd(cur, r1.impl, "next"), acc)
+		_ = c.EmitCallAsync(c2.impl, c2.Type.ll, llvm.Value{}, sigArr40, nil, uint32(20+i), unwindBlk)
+	}
+	res := b.impl.CreateLoad(prog.Int64().ll, acc, "res")
+	c.EmitReturn(res)
+
+	b.impl.SetInsertPointAtEnd(unwindBlk)
+	c.EmitReturn(llvm.ConstInt(prog.Int64().ll, 0, false))
+	c.Finish()
+	b.EndBuild()
+
+	preIR := pkg.String()
+	if got := strings.Count(preIR, "corov2.call.res.buf = alloca [40 x i8]"); got != 1 {
+		t.Fatalf("expected exactly 1 shared 40B call.res.buf alloca, got %d:\n%s", got, preIR)
+	}
+	if !strings.Contains(preIR, "corov2.call.res.buf = alloca [40 x i8], align 8") {
+		t.Fatalf("expected shared call.res.buf to carry max alignment 8:\n%s", preIR)
+	}
+
+	if err := LowerCoroV2Module(prog, pkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+	postIR := pkg.String()
+	// Coroutine frame struct should contain exactly one [40 x i8] slot rather
+	// than 12 separate call result slots (6*8 + 6*40 = 288B).
+	frameIdx := strings.Index(postIR, `%"multi$async.Frame" = type`)
+	if frameIdx < 0 {
+		t.Fatalf("missing multi$async.Frame type in lowered IR:\n%s", postIR)
+	}
+	frameLine := postIR[frameIdx:]
+	if nl := strings.IndexByte(frameLine, '\n'); nl >= 0 {
+		frameLine = frameLine[:nl]
+	}
+	if got := strings.Count(frameLine, "[40 x i8]"); got != 1 {
+		t.Fatalf("expected exactly 1 [40 x i8] slot in Frame struct, got %d: %s", got, frameLine)
+	}
+}

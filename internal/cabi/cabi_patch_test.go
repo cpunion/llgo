@@ -1491,3 +1491,71 @@ entry:
 		t.Fatalf("lowered width-return module is invalid: %v\n%s", err, mod.String())
 	}
 }
+
+func TestCABIInvokeSplitsNormalDestWithPHIs(t *testing.T) {
+	llvm.InitializeAllTargets()
+	llvm.InitializeAllTargetMCs()
+	llvm.InitializeAllTargetInfos()
+
+	const testIR = `
+%Slice = type { ptr, i64, i64 }
+
+declare i32 @__gcc_personality_v0(...)
+declare %Slice @make_slice(i64)
+
+define i64 @caller(i1 %cond, i64 %n) personality ptr @__gcc_personality_v0 {
+entry:
+  br i1 %cond, label %callblk, label %altblk
+
+callblk:
+  %s = invoke %Slice @make_slice(i64 %n)
+          to label %merge unwind label %lpad
+
+altblk:
+  br label %merge
+
+merge:
+  %flag = phi i1 [ %flag, %loopback ], [ false, %callblk ], [ true, %altblk ]
+  %sv = phi %Slice [ %sv, %loopback ], [ %s, %callblk ], [ zeroinitializer, %altblk ]
+  br i1 %flag, label %done, label %loopback
+
+loopback:
+  br label %merge
+
+done:
+  %len = extractvalue %Slice %sv, 1
+  ret i64 %len
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i64 -1
+}
+`
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	path := filepath.Join(t.TempDir(), "invoke_phi.ll")
+	if err := os.WriteFile(path, []byte(testIR), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := llvm.NewMemoryBufferFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := ctx.ParseIR(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Dispose()
+
+	prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
+	defer prog.Dispose()
+	NewTransformer(prog, "aarch64-apple-darwin", "", true).TransformModule("test", mod)
+
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatalf("lowered invoke-phi module is invalid: %v\n%s", err, mod.String())
+	}
+	got := mod.NamedFunction("caller").String()
+	if !strings.Contains(got, "cabi.invoke.ok:") {
+		t.Fatalf("expected split continuation block cabi.invoke.ok:\n%s", got)
+	}
+}

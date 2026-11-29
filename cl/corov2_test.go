@@ -1588,3 +1588,123 @@ func main() {
 		}
 	}
 }
+
+func TestCoroV2DominatedNilDerefDedupAndLazyTailExit(t *testing.T) {
+	const src = `package main
+
+type State struct {
+	A, B, C, D int
+	Flag       bool
+}
+
+type Flusher interface {
+	Flush() error
+}
+
+func readManyFields(s *State, cond bool) int {
+	sum := s.A + s.B
+	if cond {
+		sum += s.C + s.D
+	}
+	return sum + s.A
+}
+
+func readWithRecover(s *State, crashFirst bool) (out int) {
+	defer func() {
+		if recover() != nil {
+			out = s.B
+		}
+	}()
+	if crashFirst {
+		panic("boom")
+	}
+	return s.A
+}
+
+func lazyWithTailAndRarePanic(s *State, f Flusher, fast, doFlush, rare bool) error {
+	s.A++
+	if fast {
+		if doFlush {
+			return f.Flush()
+		}
+		return nil
+	}
+	if rare {
+		err := f.Flush()
+		if err != nil {
+			panic("rare: " + err.Error())
+		}
+		return nil
+	}
+	return f.Flush()
+}
+
+func main() {
+	st := &State{}
+	_ = readManyFields(st, true)
+	_ = readWithRecover(st, false)
+	_ = lazyWithTailAndRarePanic(st, nil, true, false, false)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preIR := lpkg.String()
+	extractBody := func(ir, sig string) string {
+		idx := strings.Index(ir, sig)
+		if idx < 0 {
+			t.Fatalf("missing function %s", sig)
+		}
+		rest := ir[idx:]
+		end := strings.Index(rest, "\n}\n")
+		if end < 0 {
+			return rest
+		}
+		return rest[:end+3]
+	}
+
+	// readManyFields dereferences s 5 times across entry and dominated branch,
+	// so dominated nil-check dedup must reduce AssertNilDeref to exactly 1.
+	rmBody := extractBody(preIR, `define i64 @main.readManyFields(`)
+	if got := strings.Count(rmBody, `AssertNilDeref`); got != 1 {
+		t.Fatalf("readManyFields AssertNilDeref count = %d, want 1:\n%s", got, rmBody)
+	}
+
+	// lazyWithTailAndRarePanic must use lazy coroutine entry (corov2.enter) and
+	// tail-call f.Flush() on the fast tail-exit path without entering coro.begin.
+	lazyBody := extractBody(preIR, `define ptr @"main.lazyWithTailAndRarePanic$async"(`)
+	if !strings.Contains(lazyBody, `corov2.enter:`) {
+		t.Fatalf("expected lazy coroutine entry in lazyWithTailAndRarePanic:\n%s", lazyBody)
+	}
+	if !strings.Contains(lazyBody, `%corov2.tail =`) {
+		t.Fatalf("expected tail-async call in fast prefix of lazyWithTailAndRarePanic:\n%s", lazyBody)
+	}
+
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+}

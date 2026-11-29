@@ -2199,6 +2199,11 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	ctx.pclnExternal = nil
 	ctx.stripDarwinLTOLocals = false
 	entryPkg := genMainModule(ctx, llssa.PkgRuntime, pkg, &preparation.gen)
+	if ctx.buildConf.CoroV2 {
+		if err := llssa.LowerCoroV2Module(ctx.prog, entryPkg.LPkg.Module()); err != nil {
+			return nil, fmt.Errorf("lower corov2 main module failed: %w", err)
+		}
+	}
 	cExports := preparation.gen.cExports
 	if len(cExports) != 0 {
 		llabi.LowerLargeAggregates(ctx.prog.TargetData(), entryPkg.LPkg.Module())
@@ -2207,11 +2212,6 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	if ctx.buildConf.deadcodeDropEnabled() {
 		if err := applyDeadcodeDropOverrides(preparation.linkedOrder, entryPkg, preparation.gen.rtInit, verbose); err != nil {
 			return nil, err
-		}
-	}
-	if ctx.buildConf.CoroV2 {
-		if err := llssa.LowerCoroV2Module(ctx.prog, entryPkg.LPkg.Module()); err != nil {
-			return nil, fmt.Errorf("lower corov2 main module failed: %w", err)
 		}
 	}
 	entryObjFile, err := exportObject(ctx, "entry_main", entryPkg.ExportFile, entryPkg.LPkg)
@@ -2866,6 +2866,16 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	pkgPath := pkg.PkgPath
 	ret := aPkg.LPkg
 
+	// Lower Route B presplit coroutines BEFORE C-ABI / large-aggregate lowering
+	// so transient call-staging allocas created by cabi/llabi live on the native
+	// stack of the split ramp/resume functions instead of inflating coroutine
+	// frames across suspend points.
+	if ctx.buildConf.CoroV2 {
+		if err := llssa.LowerCoroV2Module(ctx.prog, ret.Module()); err != nil {
+			return fmt.Errorf("lower corov2 package %v failed: %w", pkgPath, err)
+		}
+	}
+
 	ctx.cTransformer.SetSkipFuncs(cabiSkipFuncsForPlan9Asm(ctx, pkgPath, ret.Module()))
 	llabi.LowerLargeAggregates(ctx.prog.TargetData(), ret.Module())
 	ctx.cTransformer.TransformModule(ret.Path(), ret.Module())
@@ -2895,13 +2905,6 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 				return err
 			}
 			aPkg.ObjFiles = append(aPkg.ObjFiles, asmObjFiles...)
-		}
-	}
-
-	// Lower Route B presplit coroutines before LLVM optimization passes.
-	if ctx.buildConf.CoroV2 {
-		if err := llssa.LowerCoroV2Module(ctx.prog, ret.Module()); err != nil {
-			return fmt.Errorf("lower corov2 package %v failed: %w", pkgPath, err)
 		}
 	}
 

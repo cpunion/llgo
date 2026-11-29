@@ -411,7 +411,7 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 	desc := p.pkg.EmitCoroV2FrameDesc(goName, pos.Filename)
 
 	if allowLazy {
-		if fastBlks, slowEntry := p.coroV2LazyEntryPlan(f); slowEntry != nil {
+		if fastBlks, slowEntry, lazyTailCalls, lazyTailBlocks := p.coroV2LazyEntryPlan(f); slowEntry != nil {
 			if !isCoroV2RecoverTransparent(f) {
 				b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
 			}
@@ -428,6 +428,8 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 				origSig:       sig,
 				lpadBlk:       lpadBlk,
 				unwindBlk:     unwindBlk,
+				tailCalls:     lazyTailCalls,
+				tailBlocks:    lazyTailBlocks,
 				fastBlks:      fastBlks,
 				lazySlowEntry: slowEntry,
 				lazyEnterRaw:  enterRaw,
@@ -837,9 +839,10 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, map[
 }
 
 // coroV2TryTailCall lowers a verified suspending tail call inside a tailOnly
-// Async function, forwarding (g, res) directly with zero coroutine frame.
+// Async function or a lazy-entry fast-prefix block, forwarding (g, res)
+// directly with zero coroutine frame.
 func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool {
-	if p.coroV2 == nil || !p.coroV2.tailOnly {
+	if p.coroV2 == nil || (!p.coroV2.tailOnly && p.coroV2.fastBlks == nil) {
 		return false
 	}
 	callInstr, ok := instr.(*ssa.Call)
@@ -886,18 +889,62 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 // f.Blocks[0] containing >=1 Return and a unique slow-path entry block
 // dominating all suspending/defer/loop blocks. When present, llvm.coro.begin
 // is placed in a pre-header before slowEntry so fast paths allocate zero frame.
-func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock) {
+// Direct matching-result tail-async exit blocks (no outgoing edges, no local
+// stack allocas escaping) are also included in fastBlks so functions with only
+// a rare non-tail slow branch (e.g. encoding/json/v2.makeStringArshaler$1)
+// never allocate a coroutine frame on their normal or tail-call paths.
+func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock, map[*ssa.Call]bool, map[*ssa.BasicBlock]bool) {
 	if f == nil || len(f.Blocks) < 2 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	if f.Name() == "init" || strings.HasPrefix(f.Name(), "init$") {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	if p.pkg != nil && p.pkg.Path() == "main" && f.Name() == "main" {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	if p.functionUsesRecover(f) {
-		return nil, nil
+		return nil, nil, nil, nil
+	}
+	allowTailExits := !p.needsPCLineNoInline(f) && !hasNoInlineDirective(f)
+	if allowTailExits {
+		if pkgTypes, _, _ := p.funcName(f); needsRuntimeStackNoInline(pkgTypes, f) {
+			allowTailExits = false
+		}
+	}
+	fRes := p.patchType(f.Signature).(*types.Signature).Results()
+	argUsesLocalAlloca := func(val ssa.Value) bool {
+		seen := map[ssa.Value]bool{}
+		work := []ssa.Value{val}
+		for len(work) > 0 {
+			cur := work[len(work)-1]
+			work = work[:len(work)-1]
+			if cur == nil || seen[cur] {
+				continue
+			}
+			seen[cur] = true
+			switch x := cur.(type) {
+			case *ssa.Alloc:
+				if !x.Heap {
+					return true
+				}
+			case *ssa.FieldAddr:
+				work = append(work, x.X)
+			case *ssa.IndexAddr:
+				work = append(work, x.X)
+			case *ssa.Slice:
+				work = append(work, x.X)
+			case *ssa.Convert:
+				work = append(work, x.X)
+			case *ssa.ChangeType:
+				work = append(work, x.X)
+			case *ssa.Phi:
+				work = append(work, x.Edges...)
+			case *ssa.MakeInterface:
+				work = append(work, x.X)
+			}
+		}
+		return false
 	}
 	// Walk the exact CFG emitted by compileBlock (all blocks reachable from
 	// Blocks[0] via Succs, without pruning constant branches since Async
@@ -935,11 +982,13 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 		}
 		return false
 	}
+	candTailCalls := make([]*ssa.Call, n)
 	blockIsPure := func(blk *ssa.BasicBlock) bool {
 		if blk == f.Recover || isBlockInLoop(blk) {
 			return false
 		}
-		for _, ins := range blk.Instrs {
+		var blkTail *ssa.Call
+		for idx, ins := range blk.Instrs {
 			switch iv := ins.(type) {
 			case *ssa.Defer, *ssa.RunDefers, *ssa.Send, *ssa.Select, *ssa.Panic, *ssa.Range:
 				// Exclude *ssa.Range because InitMapIter/InitStringIter captures the
@@ -951,44 +1000,148 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 					return false
 				}
 			case *ssa.Call:
-				if iv.Call.Method != nil {
-					return false
+				var (
+					isSusp    bool
+					calleeSig *types.Signature
+				)
+				if mthd := iv.Call.Method; mthd != nil {
+					if p.reflectTypeMethodCheck(&iv.Call, mthd).Kind != 0 {
+						return false
+					}
+					isSusp = true
+					calleeSig = p.patchType(mthd.Type()).(*types.Signature)
+				} else {
+					if p.funcKind(iv.Call.Value) == fnIgnore {
+						continue
+					}
+					switch cv := iv.Call.Value.(type) {
+					case *ssa.Builtin:
+						if cv.Name() == "recover" || cv.Name() == "ssa:deferstack" {
+							return false
+						}
+					case *ssa.Function:
+						if isSpecialRuntime(cv) {
+							return false
+						}
+						_, _, ftype := p.funcName(cv)
+						switch ftype {
+						case llgoAlloca, llgoAllocaCStr, llgoAllocaCStrs, llgoSigsetjmp:
+							return false
+						case goFunc:
+							if p.coroV2FuncIsAsync(cv) && !p.coroV2CanSpecializePlainCall(cv, &iv.Call) {
+								if cv.Pkg != nil && cv.Pkg.Pkg != nil && cv.Pkg.Pkg.Path() == "reflect" {
+									return false
+								}
+								isSusp = true
+								calleeSig = p.patchType(cv.Signature).(*types.Signature)
+							}
+						}
+					default:
+						if _, ok := iv.Call.Value.Type().Underlying().(*types.Signature); ok {
+							if !p.type_(iv.Call.Value.Type(), llssa.InGo).IsFuncPtr() {
+								isSusp = true
+								calleeSig = p.patchType(iv.Call.Signature()).(*types.Signature)
+							}
+						}
+					}
 				}
-				if p.funcKind(iv.Call.Value) == fnIgnore {
+				if !isSusp {
 					continue
 				}
-				switch cv := iv.Call.Value.(type) {
-				case *ssa.Builtin:
-					if cv.Name() == "recover" || cv.Name() == "ssa:deferstack" {
+				// Allow a direct tail-async exit block (no outgoing edges,
+				// matching results, no escaping stack alloca) as a pure fast exit.
+				if !allowTailExits || blk == f.Blocks[0] || len(blk.Succs) != 0 || blkTail != nil {
+					return false
+				}
+				if iv.Call.IsInvoke() && argUsesLocalAlloca(iv.Call.Value) {
+					return false
+				}
+				for _, arg := range iv.Call.Args {
+					if argUsesLocalAlloca(arg) {
 						return false
 					}
-				case *ssa.Function:
-					if isSpecialRuntime(cv) {
+				}
+				var ret *ssa.Return
+				extracts := map[*ssa.Extract]bool{}
+				for _, tail := range blk.Instrs[idx+1:] {
+					switch t := tail.(type) {
+					case *ssa.DebugRef:
+					case *ssa.Extract:
+						if t.Tuple != iv {
+							return false
+						}
+						extracts[t] = true
+					case *ssa.Return:
+						if ret != nil {
+							return false
+						}
+						ret = t
+					default:
 						return false
 					}
-					_, _, ftype := p.funcName(cv)
-					switch ftype {
-					case llgoAlloca, llgoAllocaCStr, llgoAllocaCStrs, llgoSigsetjmp:
+				}
+				if ret == nil || len(ret.Results) != fRes.Len() {
+					return false
+				}
+				cRes := calleeSig.Results()
+				if fRes.Len() == 0 {
+					refs, ok := nonDebugReferrers(iv)
+					if !ok {
 						return false
-					case goFunc:
-						if p.coroV2FuncIsAsync(cv) && !p.coroV2CanSpecializePlainCall(cv, &iv.Call) {
+					}
+					for _, r := range refs {
+						ex, isEx := r.(*ssa.Extract)
+						if !isEx || !extracts[ex] {
+							return false
+						}
+						exRefs, exOK := nonDebugReferrers(ex)
+						if !exOK || len(exRefs) != 0 {
 							return false
 						}
 					}
-				default:
-					if _, ok := iv.Call.Value.Type().Underlying().(*types.Signature); ok {
-						if !p.type_(iv.Call.Value.Type(), llssa.InGo).IsFuncPtr() {
+				} else {
+					if cRes.Len() != fRes.Len() {
+						return false
+					}
+					for k := 0; k < fRes.Len(); k++ {
+						if !types.Identical(cRes.At(k).Type(), fRes.At(k).Type()) {
+							return false
+						}
+					}
+					if len(ret.Results) == 1 {
+						if ret.Results[0] != iv {
+							return false
+						}
+						refs, ok := nonDebugReferrers(iv)
+						if !ok || len(refs) != 1 || refs[0] != ret {
+							return false
+						}
+					} else {
+						for k, rv := range ret.Results {
+							ex, ok := rv.(*ssa.Extract)
+							if !ok || !extracts[ex] || ex.Index != k {
+								return false
+							}
+							exRefs, exOK := nonDebugReferrers(ex)
+							if !exOK || len(exRefs) != 1 || exRefs[0] != ret {
+								return false
+							}
+						}
+						refs, ok := nonDebugReferrers(iv)
+						if !ok || len(refs) != len(extracts) {
 							return false
 						}
 					}
 				}
+				blkTail = iv
 			}
 		}
+		candTailCalls[blk.Index] = blkTail
 		return true
 	}
 
 	if !blockIsPure(f.Blocks[0]) {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	pure := make([]bool, n)
 	livePreds := make([]int, n)
@@ -1004,7 +1157,7 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 		}
 	}
 	if livePreds[0] != 0 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 
 	fastBlks := make([]bool, n)
@@ -1015,7 +1168,7 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if len(cur.Instrs) > 0 {
+		if candTailCalls[cur.Index] == nil && len(cur.Instrs) > 0 {
 			if _, ok := cur.Instrs[len(cur.Instrs)-1].(*ssa.Return); ok {
 				hasFastRet = true
 			}
@@ -1032,7 +1185,7 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 		}
 	}
 	if !hasFastRet {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 
 	var slowEntry *ssa.BasicBlock
@@ -1047,12 +1200,12 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 			if slowEntry == nil {
 				slowEntry = succ
 			} else if slowEntry != succ {
-				return nil, nil
+				return nil, nil, nil, nil
 			}
 		}
 	}
 	if slowEntry == nil || slowEntry == f.Blocks[0] || slowEntry == f.Recover {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	// Soundness invariant for LLVM CoroSplit with lazy coro.begin:
 	// Any stack alloca (!v.Heap) defined in fastBlks whose address is taken
@@ -1069,11 +1222,23 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock)
 				continue
 			}
 			if !p.coroV2FastAllocSafeAcrossCoroBegin(alloc, fastBlks) {
-				return nil, nil
+				return nil, nil, nil, nil
 			}
 		}
 	}
-	return fastBlks, slowEntry
+	var tailCalls map[*ssa.Call]bool
+	var tailBlocks map[*ssa.BasicBlock]bool
+	for _, blk := range f.Blocks {
+		if fastBlks[blk.Index] && candTailCalls[blk.Index] != nil {
+			if tailCalls == nil {
+				tailCalls = make(map[*ssa.Call]bool, 4)
+				tailBlocks = make(map[*ssa.BasicBlock]bool, 4)
+			}
+			tailCalls[candTailCalls[blk.Index]] = true
+			tailBlocks[blk] = true
+		}
+	}
+	return fastBlks, slowEntry, tailCalls, tailBlocks
 }
 
 // coroV2FastAllocSafeAcrossCoroBegin reports whether a stack-local *ssa.Alloc
@@ -4056,7 +4221,22 @@ func (p *context) emitCoroV2NilDerefCheck(b llssa.Builder, addr ssa.Value, ptr l
 		}
 		return
 	}
+	curBlk := p.locality.function.block
+	if curBlk != nil {
+		hasRecover := p.goFn != nil && p.goFn.Recover != nil
+		for _, checkedBlk := range p.coroV2NonNilChecked[addr] {
+			if checkedBlk == curBlk || (!hasRecover && checkedBlk.Dominates(curBlk)) {
+				return
+			}
+		}
+	}
 	p.assertNilDerefAt(b, ptr, pos)
+	if curBlk != nil {
+		if p.coroV2NonNilChecked == nil {
+			p.coroV2NonNilChecked = make(map[ssa.Value][]*ssa.BasicBlock, 8)
+		}
+		p.coroV2NonNilChecked[addr] = append(p.coroV2NonNilChecked[addr], curBlk)
+	}
 }
 
 // assertNilDerefAt emits a cold nil check and anchors a PC-line label inside

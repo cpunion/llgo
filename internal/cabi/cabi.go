@@ -821,18 +821,57 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
 	}
 
 	isInvoke := !call.IsAInvokeInst().IsNil()
-	var normalDest, unwindDest llvm.BasicBlock
+	var normalDest, unwindDest, splitCont llvm.BasicBlock
 	if isInvoke {
 		normalDest = call.Successor(0)
 		unwindDest = call.Successor(1)
+		needPostCall := info.Return.Kind == AttrPointer || info.Return.Kind == AttrWidthType || info.Return.Kind == AttrWidthType2
+		if needPostCall {
+			if firstNormal := normalDest.FirstInstruction(); !firstNormal.IsNil() && !firstNormal.IsAPHINode().IsNil() {
+				origPred := call.InstructionParent()
+				splitCont = ctx.AddBasicBlock(fn, "cabi.invoke.ok")
+				pb := ctx.NewBuilder()
+				defer pb.Dispose()
+				var oldPhis []llvm.Value
+				for cur := firstNormal; !cur.IsNil() && !cur.IsAPHINode().IsNil(); cur = llvm.NextInstruction(cur) {
+					oldPhis = append(oldPhis, cur)
+				}
+				for _, oldPhi := range oldPhis {
+					pb.SetInsertPointBefore(oldPhi)
+					newPhi := pb.CreatePHI(oldPhi.Type(), oldPhi.Name())
+					cnt := oldPhi.IncomingCount()
+					vals := make([]llvm.Value, cnt)
+					blks := make([]llvm.BasicBlock, cnt)
+					for i := 0; i < cnt; i++ {
+						vals[i] = oldPhi.IncomingValue(i)
+						blk := oldPhi.IncomingBlock(i)
+						if blk == origPred {
+							blk = splitCont
+						}
+						blks[i] = blk
+					}
+					newPhi.AddIncoming(vals, blks)
+					oldPhi.ReplaceAllUsesWith(newPhi)
+					oldPhi.EraseFromParentAsInstruction()
+				}
+			}
+		}
 	}
 	emitCall := func(args []llvm.Value) llvm.Value {
 		if isInvoke {
-			return b.CreateInvoke(nft, nfn, args, normalDest, unwindDest, "")
+			dest := normalDest
+			if !splitCont.IsNil() {
+				dest = splitCont
+			}
+			return b.CreateInvoke(nft, nfn, args, dest, unwindDest, "")
 		}
 		return llvm.CreateCall(b, nft, nfn, args)
 	}
 	setPostCallInsertPoint := func() {
+		if !splitCont.IsNil() {
+			b.SetInsertPointAtEnd(splitCont)
+			return
+		}
 		if isInvoke {
 			if firstNormal := normalDest.FirstInstruction(); !firstNormal.IsNil() {
 				b.SetInsertPointBefore(firstNormal)
@@ -871,6 +910,9 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
 	default:
 		instr = emitCall(nparams)
 		updateCallAttr(instr)
+	}
+	if !splitCont.IsNil() {
+		b.CreateBr(normalDest)
 	}
 	call.ReplaceAllUsesWith(instr)
 	call.EraseFromParentAsInstruction()
