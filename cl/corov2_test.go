@@ -1447,3 +1447,144 @@ func TestCoroV2IgnoringEINTRIOStdlibTargets(t *testing.T) {
 		}
 	})
 }
+
+func TestCoroV2SyncFastCallWrappers(t *testing.T) {
+	const src = `package main
+
+type W interface {
+	Write([]byte) (int, error)
+}
+
+type conn struct {
+	rwc       W
+	werr      error
+	cancelCtx func()
+	nwrite    int64
+}
+
+type persistConnWriter struct {
+	pc *conn
+}
+
+func (w persistConnWriter) Write(p []byte) (n int, err error) {
+	n, err = w.pc.rwc.Write(p)
+	w.pc.nwrite += int64(n)
+	return
+}
+
+type checkConnErrorWriter struct {
+	c *conn
+}
+
+func (w checkConnErrorWriter) Write(p []byte) (n int, err error) {
+	n, err = w.c.rwc.Write(p)
+	if err != nil && w.c.werr == nil {
+		w.c.werr = err
+		w.c.cancelCtx()
+	}
+	return
+}
+
+type flushWriter struct {
+	wr  W
+	buf []byte
+	n   int
+	err error
+}
+
+func (b *flushWriter) Flush() error {
+	if b.err != nil {
+		return b.err
+	}
+	if b.n == 0 {
+		return nil
+	}
+	n, err := b.wr.Write(b.buf[:b.n])
+	if err != nil {
+		b.n -= n
+		b.err = err
+		return err
+	}
+	b.n = 0
+	return nil
+}
+
+func main() {
+	var a persistConnWriter
+	var b checkConnErrorWriter
+	var fw flushWriter
+	_, _ = a.Write(nil)
+	_, _ = b.Write(nil)
+	_ = fw.Flush()
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+	ir := lpkg.String()
+	extractBody := func(sig string) string {
+		idx := strings.Index(ir, sig)
+		if idx < 0 {
+			t.Fatalf("missing function %s", sig)
+		}
+		rest := ir[idx:]
+		end := strings.Index(rest, "\n}\n")
+		if end < 0 {
+			return rest
+		}
+		return rest[:end+3]
+	}
+	for _, tc := range []struct {
+		fast string
+		susp string
+	}{
+		{`define ptr @"main.persistConnWriter.Write$async"(`, `define internal ptr @"main.persistConnWriter.Write$async.susp"(`},
+		{`define ptr @"main.checkConnErrorWriter.Write$async"(`, `define internal ptr @"main.checkConnErrorWriter.Write$async.susp"(`},
+		{`define ptr @"main.(*flushWriter).Flush$async"(`, `define internal ptr @"main.(*flushWriter).Flush$async.susp"(`},
+	} {
+		body := extractBody(tc.fast)
+		if !strings.Contains(ir, tc.susp) {
+			t.Fatalf("missing cold continuation %s", tc.susp)
+		}
+		if strings.Contains(body, `corov2.hdl`) || strings.Contains(body, `__llgo_coro_push_frame`) {
+			t.Fatalf("fast entry %s must not allocate a coroutine frame:\n%s", tc.fast, body)
+		}
+		if !strings.Contains(body, `$async.susp"(`) {
+			t.Fatalf("fast entry %s must tail-call .susp on suspension", tc.fast)
+		}
+		suspBody := extractBody(tc.susp)
+		if strings.Contains(suspBody, `__llgo_coro_yield`) {
+			t.Fatalf("cold continuation %s must not emit slowYield", tc.susp)
+		}
+		if !strings.Contains(ir, `__llgo_coro_free_susp`) {
+			t.Fatalf("missing __llgo_coro_free_susp in IR")
+		}
+	}
+}

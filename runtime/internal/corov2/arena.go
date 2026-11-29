@@ -497,6 +497,90 @@ func (g *G) FreeFrameSlow(ptr unsafe.Pointer, size uintptr, freeFn func(unsafe.P
 	}
 }
 
+// FreeSuspFrame releases a cold .susp continuation frame allocated lazily
+// after a suspending child call returned non-nil. When this frame sits at the
+// top of g's slab stack (i.e. it is the outermost .susp wrapper for the
+// suspended subtree), all inner child and .susp frames allocated after
+// savedCur have already completed and zeroed themselves, so g.SlabCur rewinds
+// cleanly all the way back to savedCur with zero slab leak.
+func (g *G) FreeSuspFrame(ptr unsafe.Pointer, size uintptr, savedCur unsafe.Pointer, freeFn func(unsafe.Pointer)) {
+	if ptr == nil {
+		return
+	}
+	size = (size + 15) &^ 15
+	memZero(ptr, size)
+	if g.SlabCur == nil {
+		return
+	}
+	// Pop any empty overflow slabs left above ptr by inner LIFO fast-frees.
+	for g.ovfCur != nil && uintptr(g.SlabCur) == uintptr(g.ovfCur.start) {
+		g.popOvfSlab(freeFn)
+	}
+	addr := uintptr(ptr)
+	if addr+size != uintptr(g.SlabCur) {
+		// An outer .susp wrapper sits above us on the slab; it will rewind the
+		// entire subtree back to savedCur when it finishes.
+		return
+	}
+	if savedCur == nil {
+		g.FreeFrameSlow(ptr, size, freeFn)
+		return
+	}
+	savedAddr := uintptr(savedCur)
+	for g.ovfCur != nil {
+		s := g.ovfCur
+		startAddr := uintptr(s.start)
+		if savedAddr >= startAddr && savedAddr <= s.end {
+			g.SlabCur = savedCur
+			s.top = savedAddr - uintptr(s.base)
+			return
+		}
+		g.popOvfSlab(freeFn)
+	}
+	base, start, _, endAddr := g.inlineBounds()
+	if savedAddr >= uintptr(start) && savedAddr <= endAddr {
+		g.SlabCur = savedCur
+		g.SlabEnd = endAddr
+		g.inlineTop = uint16(savedAddr - uintptr(base))
+	}
+}
+
+func (g *G) popOvfSlab(freeFn func(unsafe.Pointer)) {
+	s := g.ovfCur
+	startAddr := uintptr(s.start)
+	g.ovfCur = s.prev
+	if g.ovfDepth > 0 {
+		g.ovfDepth--
+	}
+	s.prev = nil
+	s.top = startAddr - uintptr(s.base)
+	if s.cap <= DefaultMaxSlab && (g.ovfSpare == nil || s.cap > g.ovfSpare.cap) {
+		old := g.ovfSpare
+		g.ovfSpare = s
+		if old != nil {
+			if freeFn != nil && old.backing == nil {
+				freeFn(old.base)
+			}
+			old.base = nil
+			old.backing = nil
+		}
+	} else {
+		if freeFn != nil && s.backing == nil {
+			freeFn(s.base)
+		}
+		s.base = nil
+		s.backing = nil
+	}
+	if prev := g.ovfCur; prev != nil {
+		g.SlabCur = unsafe.Add(prev.base, prev.top)
+		g.SlabEnd = prev.end
+	} else {
+		base, _, _, endAddr := g.inlineBounds()
+		g.SlabCur = unsafe.Add(base, uintptr(g.inlineTop))
+		g.SlabEnd = endAddr
+	}
+}
+
 // ResetArena releases overflow slabs and resets g's embedded inline slab for
 // reuse in the free-G pool (keepInline=true) or final teardown. Pooled Gs keep
 // at most one small zeroed overflow slab (<= 4096B) in ovfSpare so recycled

@@ -164,7 +164,7 @@ func (a *Analyzer) MaySuspendWithStaticParams(fn *ssa.Function, bound map[*ssa.P
 		}
 	}
 
-	if hasReachableCFGBackEdge(fn, reachable) && !isLeafLoopPlainPkg(funcPkgPath(fn)) {
+	if hasReachableCFGBackEdge(fn, reachable) && !IsLeafLoopPlainPkg(funcPkgPath(fn)) {
 		return true
 	}
 	return false
@@ -402,13 +402,15 @@ func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 	// wrappers) stay Plain so LLVM can inline them without frame overhead;
 	// any function in those packages that actually suspends, uses defer, or
 	// invokes interfaces/closures/Async callees was already marked Async above.
-	if hasReachableCFGBackEdge(fn, reachable) && !isLeafLoopPlainPkg(funcPkgPath(fn)) {
+	if hasReachableCFGBackEdge(fn, reachable) && !IsLeafLoopPlainPkg(funcPkgPath(fn)) {
 		return true, nil
 	}
 	return false, callees
 }
 
-func isLeafLoopPlainPkg(pkgPath string) bool {
+// IsLeafLoopPlainPkg reports whether bounded non-suspending leaf loops in
+// pkgPath may stay Plain without cooperative preemption checks.
+func IsLeafLoopPlainPkg(pkgPath string) bool {
 	switch pkgPath {
 	case "sync", "internal/sync", "sync/atomic", "internal/synctest",
 		"internal/poll", "syscall", "os",

@@ -755,3 +755,45 @@ func TestChanLockBoundedBackoffUnderContention(t *testing.T) {
 		t.Fatalf("counter = %d, want %d", counter, workers*iters)
 	}
 }
+
+func TestFreeSuspFrameRewindAndNoLeak(t *testing.T) {
+	var g G
+	g.InitInlineArena()
+	allocFast := func(sz uintptr) unsafe.Pointer {
+		sz = (sz + 15) &^ 15
+		if uintptr(g.SlabCur)+sz <= g.SlabEnd {
+			p := g.SlabCur
+			g.SlabCur = unsafe.Add(p, sz)
+			return p
+		}
+		return g.AllocFrameSlow(sz, 16, nil)
+	}
+	// Outer caller frame A stays live across 10,000 simulated EAGAIN suspensions
+	// with 3 nested .susp wrappers + overflow slab spills.
+	frameA := allocFast(96)
+	savedCur0 := g.SlabCur
+	for i := 0; i < 10000; i++ {
+		// Simulate W1 -> W2 -> W3 -> C (320B overflow) suspending, then
+		// W3.susp (128B), W2.susp (128B), W1.susp (128B) allocating lazily.
+		cFrame := allocFast(320)
+		w3 := allocFast(128)
+		w2 := allocFast(128)
+		w1 := allocFast(128)
+		*(*uint64)(cFrame) = 0xdeadbeef
+		*(*uint64)(w1) = 0xcafebabe
+
+		// Resume order: C finishes, then W3.susp, then W2.susp, then W1.susp.
+		g.FreeFrameSlow(cFrame, 320, nil)
+		g.FreeSuspFrame(w3, 128, savedCur0, nil)
+		g.FreeSuspFrame(w2, 128, savedCur0, nil)
+		if g.SlabCur == savedCur0 {
+			t.Fatalf("iter %d: inner .susp rewound slab prematurely while W1 still live", i)
+		}
+		g.FreeSuspFrame(w1, 128, savedCur0, nil)
+		if g.SlabCur != savedCur0 || g.ovfCur != nil {
+			t.Fatalf("iter %d: slab leaked: cur=%p want %p ovf=%v", i, g.SlabCur, savedCur0, g.ovfCur)
+		}
+	}
+	g.FreeFrameSlow(frameA, 96, nil)
+	g.ResetArena(false, nil)
+}

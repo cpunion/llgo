@@ -16,6 +16,14 @@ func coroV2FreeHook(gp, ptr unsafe.Pointer, size uintptr) {
 	(*G)(gp).FreeFrameSlow(ptr, size, nil)
 }
 
+//go:linkname coroV2FreeSuspHook __llgo_coro_free_susp
+func coroV2FreeSuspHook(gp, ptr unsafe.Pointer, size uintptr, savedCur unsafe.Pointer) {
+	if gp == nil {
+		return
+	}
+	(*G)(gp).FreeSuspFrame(ptr, size, savedCur, nil)
+}
+
 //go:linkname coroV2PushFrameHook __llgo_coro_push_frame
 func coroV2PushFrameHook(gp, framePtr, hdl, desc unsafe.Pointer, line uint32) {
 	g := (*G)(gp)
