@@ -2,6 +2,33 @@ package corov2
 
 import "testing"
 
+func TestFireDueSleepBurstBeforeCallback(t *testing.T) {
+	s := NewScheduler(2, Hooks{NowNs: func() int64 { return 100 }})
+	p := &s.ps[0]
+	for i := 0; i < 40; i++ {
+		g := &G{curP: p}
+		s.StartSleep(g, int64(i+1), new(Timer))
+		if !s.commitPark(g) {
+			t.Fatal("sleep should park before its deadline")
+		}
+	}
+	arming := &G{curP: p}
+	s.StartSleep(arming, 41, new(Timer))
+	later := &G{curP: p}
+	s.StartSleep(later, 43, new(Timer))
+	s.commitPark(later)
+	callbackRan := false
+	s.addTimer(later, &Timer{deadline: 142, heapIdx: -1, fn: func() {
+		callbackRan = true
+		if p.ringCount != 40 || arming.parkState != parkWoken || later.parkState != parked {
+			t.Fatal("the callback observed a missed or out-of-order sleep wake")
+		}
+	}})
+	if got := s.fireDueTimersOnP(p, p, 144); got != 43 || !callbackRan || later.parkState != parkWoken {
+		t.Fatal("the timer batch lost a sleep wake or callback")
+	}
+}
+
 func TestYieldServicesDueLocalTimerBeforeResume(t *testing.T) {
 	s := newTestScheduler(t, 1)
 	now := int64(100)

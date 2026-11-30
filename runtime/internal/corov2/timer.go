@@ -399,6 +399,9 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 	var firedBuf [16]firedTimer
 	firedN := 0
 	var firedOverflow []firedTimer
+	var sleepers wakeBatch
+	sleepCount := 0
+	batchSleepers := len(s.ps) > 1
 
 	owner.timerMu.lock()
 	for len(owner.timers.items) > 0 && owner.timers.items[0].deadline <= now {
@@ -420,6 +423,14 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 		} else {
 			atomicStorePtr(&t.ownerP, nil)
 		}
+		// Sleepers ahead of the first callback can enter the runnable list
+		// directly. Once a callback is encountered, keep later notifications
+		// in order for delivery after the timer lock is released.
+		if batchSleepers && firedN == 0 && ft.waitG != nil && ft.fn == nil && ft.fnArg == nil {
+			sleepCount++
+			sleepers.add(ft.waitG)
+			continue
+		}
 		if firedN < len(firedBuf) {
 			firedBuf[firedN] = ft
 			firedN++
@@ -430,11 +441,12 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 	owner.syncNextTimerLocked()
 	owner.timerMu.unlock()
 
+	s.enqueueWakeBatch(runner, sleepers.head, sleepers.tail, sleepers.count)
 	s.deliverTimers(runner, firedBuf[:firedN])
 	if len(firedOverflow) != 0 {
 		s.deliverTimers(runner, firedOverflow)
 	}
-	return firedN + len(firedOverflow)
+	return sleepCount + firedN + len(firedOverflow)
 }
 
 func (s *Scheduler) deliverTimers(runner *P, fired []firedTimer) {
