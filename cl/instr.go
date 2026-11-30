@@ -23,11 +23,11 @@ import (
 	"go/token"
 	"go/types"
 	"log"
-	"sync"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -483,6 +483,40 @@ func (p *context) syscallIntrinsic(b llssa.Builder, args []ssa.Value, results *t
 	err := p.syscallErrno(b, r1)
 	tuple := p.type_(results, llssa.InGo)
 	return b.Aggregate(tuple, r1, r2, err)
+}
+
+// tryDarwinSyscall3 bypasses the variadic ABI bridge for the private
+// three-argument Darwin syscall wrapper. Other callers retain the generic
+// bridge, including callers passing a preexisting slice.
+func (p *context) tryDarwinSyscall3(b llssa.Builder, fn *ssa.Function, call *ssa.CallCommon) (llssa.Expr, bool) {
+	if fn.Name() != "syscalln" || fn.Pkg == nil || fn.Pkg.Pkg == nil || fn.Pkg.Pkg.Path() != "syscall" ||
+		len(fn.Blocks) != 0 || p.prog.Target().GOOS != "darwin" || p.prog.Target().Target != "" || len(call.Args) != 2 {
+		return llssa.Nil, false
+	}
+	slice, ok := call.Args[1].(*ssa.Slice)
+	if !ok || slice.Low != nil || slice.High != nil || slice.Max != nil {
+		return llssa.Nil, false
+	}
+	alloc, ok := slice.X.(*ssa.Alloc)
+	if !ok || alloc.Comment != "varargs" {
+		return llssa.Nil, false
+	}
+	array, ok := alloc.Type().(*types.Pointer).Elem().(*types.Array)
+	if !ok || array.Len() != 3 || array.Elem() != types.Typ[types.Uintptr] {
+		return llssa.Nil, false
+	}
+
+	args := make([]llssa.Expr, 4)
+	args[0] = p.compileValue(b, call.Args[0])
+	address := p.compileValue(b, alloc)
+	for i := range 3 {
+		args[i+1] = b.Load(b.IndexAddr(address, p.prog.IntVal(uint64(i), p.prog.Int())))
+	}
+	helper := b.Pkg.RuntimeFunc("CoroV2DarwinSyscall3")
+	result := p.emitDo(b, llssa.Call, nil, p.callMayRecover(fn), helper, llssa.Builder.Call, args...)
+	// The stdlib names its third result syscall.Errno. Its LLVM representation
+	// is the same as the runtime helper's uintptr result.
+	return llssa.MakeRawExpr(result.LLVMValue(), p.type_(call.Signature().Results(), llssa.InGo)), true
 }
 
 // Darwin syscall trampoline remap rationale:
@@ -2599,6 +2633,9 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 		ret = p.emitDo(b, act, ds, false, llssa.Builtin(fn), llssa.Builder.Call, args...)
 	case *ssa.Function:
 		if p.coroV2Enabled() && act == llssa.Call {
+			if fixed, handled := p.tryDarwinSyscall3(b, cv, call); handled {
+				return fixed
+			}
 			if specFn, keepIdx, ok := p.coroV2TrySpecializePlainCall(cv, call); ok {
 				filtered := make([]ssa.Value, len(keepIdx))
 				for i, idx := range keepIdx {
