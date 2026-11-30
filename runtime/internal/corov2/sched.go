@@ -32,6 +32,9 @@ type Hooks struct {
 	AllocSlab func(size uintptr) unsafe.Pointer
 	// FreeSlab releases an arena slab. Nil leaves reclamation to GC.
 	FreeSlab func(ptr unsafe.Pointer)
+	// AllocGList returns zeroed, independently allocated objects linked by
+	// their first pointer-sized word. Nil uses Go allocation for fresh Gs.
+	AllocGList func(size uintptr) unsafe.Pointer
 	// NowNs returns monotonic nanoseconds. Nil uses time.Now().UnixNano().
 	NowNs func() int64
 	// StartThread spawns an OS worker thread (M). Nil uses Go goroutine.
@@ -70,6 +73,7 @@ type P struct {
 	curG          unsafe.Pointer // atomic *G currently running on this P
 	freeG         *G             // single-M owned free G list (reuses base slab)
 	freeGCount    int
+	freshG        unsafe.Pointer // single-M owned list of fresh allocator objects
 	goidCache     uint64
 	goidCacheEnd  uint64
 	liveDelta     int64 // atomic: per-P spawn/exit delta (avoids cross-core liveGs ping-pong)
@@ -146,7 +150,19 @@ func (p *P) allocG(s *Scheduler) *G {
 			return g
 		}
 	}
-	g := &G{Sched: s}
+	if p.freshG == nil && s.hooks.AllocGList != nil {
+		p.freshG = s.hooks.AllocGList(unsafe.Sizeof(G{}))
+	}
+	var g *G
+	if head := p.freshG; head != nil {
+		link := (*unsafe.Pointer)(head)
+		p.freshG = *link
+		*link = nil
+		g = (*G)(head)
+	} else {
+		g = new(G)
+	}
+	g.Sched = s
 	g.InitInlineArena()
 	return g
 }

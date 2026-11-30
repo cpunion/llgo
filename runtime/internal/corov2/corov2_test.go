@@ -9,6 +9,37 @@ import (
 	"unsafe"
 )
 
+func TestAllocGUsesAndClearsFreshBatchLinks(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	p := &s.ps[0]
+	objects := new([2]G)
+	*(*unsafe.Pointer)(unsafe.Pointer(&objects[0])) = unsafe.Pointer(&objects[1])
+	refills := 0
+	s.hooks.AllocGList = func(size uintptr) unsafe.Pointer {
+		if size != unsafe.Sizeof(G{}) {
+			t.Fatalf("fresh allocation size = %d", size)
+		}
+		refills++
+		if refills == 1 {
+			return unsafe.Pointer(&objects[0])
+		}
+		return nil
+	}
+	for i := range objects {
+		g := p.allocG(s)
+		if g != &objects[i] || g.Sched != s || g.SlabCur == nil ||
+			*(*unsafe.Pointer)(unsafe.Pointer(g)) != nil {
+			t.Fatal("fresh object was not detached and initialized")
+		}
+	}
+	if refills != 1 || p.freshG != nil {
+		t.Fatal("a two-object batch did not serve two fresh allocations")
+	}
+	if g := p.allocG(s); refills != 2 || g.Sched != s || g.SlabCur == nil {
+		t.Fatal("an empty allocator batch did not fall back to a normal allocation")
+	}
+}
+
 // mockFrame simulates a stackless LLVM coroutine activation whose handle points
 // to a step-function state machine.
 type mockFrame struct {

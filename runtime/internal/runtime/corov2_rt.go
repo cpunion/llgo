@@ -542,7 +542,8 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 			entry := *(*coroV2EntryFunc)(unsafe.Pointer(&entryPtr))
 			return entry(unsafe.Pointer(g), nil, argPtr)
 		},
-		AllocSlab: AllocU,
+		AllocSlab:  AllocU,
+		AllocGList: coroV2GListAllocator(),
 		StartThread: func(fn func()) {
 			box := (*func())(AllocRoot(unsafe.Sizeof(fn)))
 			*box = fn

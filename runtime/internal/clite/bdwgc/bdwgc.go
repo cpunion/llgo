@@ -69,6 +69,11 @@ func UnregisterMyThread() c.Int
 //go:linkname Malloc C.GC_malloc
 func Malloc(size uintptr) c.Pointer
 
+// MallocMany returns zeroed scanned objects linked through their first word.
+//
+//go:linkname MallocMany C.GC_malloc_many
+func MallocMany(size uintptr) c.Pointer
+
 // MallocAtomic allocates uninitialized pointer-free memory (not scanned by GC).
 //
 //go:linkname MallocAtomic C.GC_malloc_atomic
