@@ -79,17 +79,18 @@ func (c *osCond) broadcast() {
 	c.chMu.Unlock()
 }
 
-func atomicLoadU32(p *uint32) uint32              { return atomic.LoadUint32(p) }
-func atomicStoreU32(p *uint32, v uint32)          { atomic.StoreUint32(p, v) }
+func atomicLoadU32(p *uint32) uint32               { return atomic.LoadUint32(p) }
+func atomicStoreU32(p *uint32, v uint32)           { atomic.StoreUint32(p, v) }
 func atomicCasU32(p *uint32, old, new uint32) bool { return atomic.CompareAndSwapUint32(p, old, new) }
-func atomicSwapU32(p *uint32, new uint32) uint32  { return atomic.SwapUint32(p, new) }
-func atomicAddU32(p *uint32, d uint32) uint32     { return atomic.AddUint32(p, d) }
+func atomicSwapU32(p *uint32, new uint32) uint32   { return atomic.SwapUint32(p, new) }
+func atomicAddU32(p *uint32, d uint32) uint32      { return atomic.AddUint32(p, d) }
+func atomicOrU32(p *uint32, v uint32)              { atomic.OrUint32(p, v) }
 
-func atomicLoadI64(p *int64) int64          { return atomic.LoadInt64(p) }
-func atomicStoreI64(p *int64, v int64)      { atomic.StoreInt64(p, v) }
-func atomicAddI64(p *int64, d int64) int64  { return atomic.AddInt64(p, d) }
+func atomicLoadI64(p *int64) int64            { return atomic.LoadInt64(p) }
+func atomicStoreI64(p *int64, v int64)        { atomic.StoreInt64(p, v) }
+func atomicAddI64(p *int64, d int64) int64    { return atomic.AddInt64(p, d) }
 func atomicAddU64(p *uint64, d uint64) uint64 { return atomic.AddUint64(p, d) }
-func atomicLoadU64(p *uint64) uint64        { return atomic.LoadUint64(p) }
+func atomicLoadU64(p *uint64) uint64          { return atomic.LoadUint64(p) }
 
 func atomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer     { return atomic.LoadPointer(p) }
 func atomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { atomic.StorePointer(p, v) }
@@ -97,10 +98,12 @@ func atomicCasPtr(p *unsafe.Pointer, old, new unsafe.Pointer) bool {
 	return atomic.CompareAndSwapPointer(p, old, new)
 }
 
-func atomicLoadUptr(p *uintptr) uintptr                 { return atomic.LoadUintptr(p) }
-func atomicStoreUptr(p *uintptr, v uintptr)             { atomic.StoreUintptr(p, v) }
-func atomicCasUptr(p *uintptr, old, new uintptr) bool   { return atomic.CompareAndSwapUintptr(p, old, new) }
-func atomicSwapUptr(p *uintptr, new uintptr) uintptr    { return atomic.SwapUintptr(p, new) }
+func atomicLoadUptr(p *uintptr) uintptr     { return atomic.LoadUintptr(p) }
+func atomicStoreUptr(p *uintptr, v uintptr) { atomic.StoreUintptr(p, v) }
+func atomicCasUptr(p *uintptr, old, new uintptr) bool {
+	return atomic.CompareAndSwapUintptr(p, old, new)
+}
+func atomicSwapUptr(p *uintptr, new uintptr) uintptr { return atomic.SwapUintptr(p, new) }
 
 func defaultNowNs() int64 {
 	return time.Now().UnixNano()

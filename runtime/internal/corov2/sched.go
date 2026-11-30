@@ -14,6 +14,11 @@ const (
 	goidBatchSize            = 16
 )
 
+const (
+	shutdownRequested uint32 = 1 << iota
+	shutdownMainExited
+)
+
 // Hooks connects the pure-Go scheduler core to host OS / LLVM runtime services.
 type Hooks struct {
 	// Resume invokes llvm.coro.resume(handle). Required for real coroutines.
@@ -370,9 +375,8 @@ type Scheduler struct {
 	netpollBusy uint32 // atomic: 1 while an idle M is inside Hooks.Netpoll
 	pendingWake uint32 // atomic: prevents missed wakeups for Spawn/hadExtra
 	waking      uint32 // atomic: serializes wakeWorker to avoid thundering herd
-	stopped     uint32 // atomic: 1 once RunMain/WaitAll should wind down
+	shutdown    uint32 // atomic: shutdownRequested and shutdownMainExited
 	exitOnMain  bool   // if true, main returning stops all workers (Go semantics)
-	mainDone    uint32 // atomic
 }
 
 // NewScheduler creates a scheduler with maxProcs processors (minimum 1).
@@ -941,7 +945,7 @@ func (s *Scheduler) compWorkerLoop() {
 
 // Stop signals all worker loops to terminate cleanly.
 func (s *Scheduler) Stop() {
-	atomicStoreU32(&s.stopped, 1)
+	atomicOrU32(&s.shutdown, shutdownRequested)
 	s.PreemptAll()
 	s.mu.lock()
 	s.cond.broadcast()
@@ -991,23 +995,15 @@ func (s *Scheduler) IsDone() bool {
 }
 
 func (s *Scheduler) isDone() bool {
-	if atomicLoadU32(&s.stopped) != 0 {
-		return true
+	flags := atomicLoadU32(&s.shutdown)
+	if s.exitOnMain {
+		return flags != 0
 	}
-	if s.exitOnMain && atomicLoadU32(&s.mainDone) != 0 {
-		return true
-	}
-	if !s.exitOnMain && s.LiveGoroutines() == 0 {
-		return true
-	}
-	return false
+	return flags&shutdownRequested != 0 || s.LiveGoroutines() == 0
 }
 
 func (s *Scheduler) workerLoop(p *P, isComp bool) {
 	for {
-		if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
-			return
-		}
 		g := s.findRunnable(p, isComp)
 		if g == nil {
 			return
@@ -1210,7 +1206,7 @@ func (s *Scheduler) execG(p *P, g *G) {
 	}
 	atomicStorePtr(&p.curG, unsafe.Pointer(g))
 	if s.isDone() {
-		// Dekker barrier with mainDone/Stop + PreemptAll: if shutdown started
+		// Dekker barrier with shutdown + PreemptAll: if shutdown started
 		// before p.curG was visible to PreemptAll (or while Preempt was being
 		// cleared above), abort before starting/resuming g.
 		atomicStorePtr(&p.curG, nil)
@@ -1296,7 +1292,7 @@ func (s *Scheduler) execG(p *P, g *G) {
 		atomicAddI64(&p.liveDelta, -1)
 		if isMain {
 			g.ResetArena(false, s.hooks.FreeSlab)
-			atomicStoreU32(&s.mainDone, 1)
+			atomicOrU32(&s.shutdown, shutdownMainExited)
 			s.PreemptAll()
 			s.mu.lock()
 			s.cond.broadcast()

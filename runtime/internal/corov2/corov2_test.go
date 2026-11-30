@@ -733,6 +733,27 @@ func TestRunMainPreemptsTightLoopDaemonAcrossManyPs(t *testing.T) {
 	}
 }
 
+func TestSchedulerShutdownModes(t *testing.T) {
+	sched := newTestScheduler(t, 1)
+	atomicStoreI64(&sched.liveGs, 1)
+	sched.exitOnMain = true
+	if sched.IsDone() {
+		t.Fatal("scheduler stopped before main exited")
+	}
+	atomicOrU32(&sched.shutdown, shutdownMainExited)
+	if !sched.IsDone() {
+		t.Fatal("main exit did not stop the workers")
+	}
+	sched.exitOnMain = false
+	if sched.IsDone() {
+		t.Fatal("draining stopped with a live goroutine")
+	}
+	sched.Stop()
+	if !sched.IsDone() || atomicLoadU32(&sched.shutdown) != shutdownRequested|shutdownMainExited {
+		t.Fatal("Stop did not preserve both shutdown flags")
+	}
+}
+
 func TestChanLockBoundedBackoffUnderContention(t *testing.T) {
 	var mu spinLock
 	var counter int64

@@ -48,12 +48,13 @@ func atomicCasU32(p *uint32, old, new uint32) bool {
 }
 func atomicSwapU32(p *uint32, new uint32) uint32 { return atomic.Exchange(p, new) }
 func atomicAddU32(p *uint32, d uint32) uint32    { return atomic.Add(p, d) + d }
+func atomicOrU32(p *uint32, v uint32)            { atomic.Or(p, v) }
 
-func atomicLoadI64(p *int64) int64          { return atomic.Load(p) }
-func atomicStoreI64(p *int64, v int64)      { atomic.Store(p, v) }
-func atomicAddI64(p *int64, d int64) int64  { return atomic.Add(p, d) + d }
+func atomicLoadI64(p *int64) int64            { return atomic.Load(p) }
+func atomicStoreI64(p *int64, v int64)        { atomic.Store(p, v) }
+func atomicAddI64(p *int64, d int64) int64    { return atomic.Add(p, d) + d }
 func atomicAddU64(p *uint64, d uint64) uint64 { return atomic.Add(p, d) + d }
-func atomicLoadU64(p *uint64) uint64        { return atomic.Load(p) }
+func atomicLoadU64(p *uint64) uint64          { return atomic.Load(p) }
 
 func atomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer     { return atomic.Load(p) }
 func atomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { atomic.Store(p, v) }
@@ -62,8 +63,8 @@ func atomicCasPtr(p *unsafe.Pointer, old, new unsafe.Pointer) bool {
 	return ok
 }
 
-func atomicLoadUptr(p *uintptr) uintptr      { return atomic.Load(p) }
-func atomicStoreUptr(p *uintptr, v uintptr)  { atomic.Store(p, v) }
+func atomicLoadUptr(p *uintptr) uintptr              { return atomic.Load(p) }
+func atomicStoreUptr(p *uintptr, v uintptr)          { atomic.Store(p, v) }
 func atomicSwapUptr(p *uintptr, new uintptr) uintptr { return atomic.Exchange(p, new) }
 func atomicCasUptr(p *uintptr, old, new uintptr) bool {
 	_, ok := atomic.CompareAndExchange(p, old, new)
