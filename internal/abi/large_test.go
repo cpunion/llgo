@@ -274,6 +274,14 @@ entry:
   store %Small %value, ptr %dst, align 1
   ret void
 }
+
+define void @deferred_copy(ptr %src, ptr %dst) {
+entry:
+  %value = load [8192 x i8], ptr %src, align 1
+  store i8 9, ptr %src, align 1
+  store [8192 x i8] %value, ptr %dst, align 1
+  ret void
+}
 `
 
 	ctx := llvm.NewContext()
@@ -294,7 +302,20 @@ entry:
 	td := llvm.NewTargetData("e-m:o-i64:64-i128:128-n32:64-S128")
 	defer td.Dispose()
 
+	deferred := mod.NamedFunction("deferred_copy")
+	MarkDeferredArgumentCopy(ctx, deferred.FirstBasicBlock().FirstInstruction())
 	LowerLargeAggregates(td, mod)
+	if !strings.Contains(deferred.String(), "load [8192 x i8]") {
+		t.Fatal("deferred copy was lowered before the C ABI pass")
+	}
+	LowerLargeAggregateCopies(td, mod)
+	deferredIR := deferred.String()
+	firstCopy := strings.Index(deferredIR, "call void @llvm.memcpy")
+	mutationIndex := strings.Index(deferredIR, "store i8 9")
+	if strings.Count(deferredIR, "call void @llvm.memcpy") != 2 || firstCopy < 0 ||
+		mutationIndex < 0 || firstCopy >= mutationIndex || strings.Contains(deferredIR, "load [8192 x i8]") {
+		t.Fatalf("deferred byte array was not snapshotted before mutation:\n%s", deferredIR)
+	}
 
 	copyTwice := mod.NamedFunction("copy_twice").String()
 	if got := strings.Count(copyTwice, "call void @llvm.memcpy"); got != 3 {

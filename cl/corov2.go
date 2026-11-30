@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/cl/blocks"
+	llabi "github.com/xgo-dev/llgo/internal/abi"
 	"github.com/xgo-dev/llgo/internal/corov2"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
@@ -29,10 +30,10 @@ type coroV2FuncState struct {
 
 	// Frame-local defer stack (lazily created when the function contains Defer
 	// or RunDefers).
-	deferHead    llvm.Value // alloca ptr (*deferNode)
-	deferInUnw   llvm.Value // alloca i1
-	deferRetIdx  llvm.Value // alloca i32
-	runDefersBlk llvm.BasicBlock
+	deferHead       llvm.Value // alloca ptr (*deferNode)
+	deferInUnw      llvm.Value // alloca i1
+	deferRetIdx     llvm.Value // alloca i32
+	runDefersBlk    llvm.BasicBlock
 	deferSites      []coroV2DeferSite
 	deferConts      []llvm.BasicBlock
 	faultJmpEmitted bool
@@ -3047,8 +3048,8 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 	b.SetCoroV2ScratchBlock(extCaseBlk)
 	extClosTy := prog.Type(llssa.NoArgsNoRet, llssa.InGo)
 	extNodeTy := prog.Struct(prog.VoidPtr(), prog.Uint32(), extClosTy)
-	extNodeVal := b.Load(llssa.MakeRawExpr(nodePtr, prog.Pointer(extNodeTy)))
-	extFn := b.Field(extNodeVal, 2)
+	extNode := llssa.MakeRawExpr(nodePtr, prog.Pointer(extNodeTy))
+	extFn := b.Load(b.FieldAddr(extNode, 2))
 	deferPos := p.deferRunPos(token.NoPos)
 	p.lastPCLineFile = ""
 	p.lastPCLineLine = 0
@@ -3062,16 +3063,19 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 		b.SetCoroV2ScratchBlock(caseBlk)
 
 		nodeExpr := llssa.MakeRawExpr(nodePtr, prog.Pointer(site.nodeTy))
-		nodeVal := b.Load(nodeExpr)
+		// Load the captured values separately. Extracting one field from a
+		// whole-node load can leave a large aggregate live across the nil
+		// check of the deferred function and expand it into many registers.
 		argOff := 2
 		var dynFn llssa.Expr
 		if site.hasDynFn {
-			dynFn = b.Field(nodeVal, 2)
+			dynFn = b.Load(b.FieldAddr(nodeExpr, 2))
 			argOff = 3
 		}
 		args := make([]llssa.Expr, len(site.argTypes))
 		for i := range site.argTypes {
-			args[i] = b.Field(nodeVal, argOff+i)
+			args[i] = b.Load(b.FieldAddr(nodeExpr, argOff+i))
+			llabi.MarkDeferredArgumentCopy(ctx, args[i].LLVMValue())
 		}
 
 		p.lastPCLineFile = ""

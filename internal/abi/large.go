@@ -12,7 +12,8 @@ const (
 	// compiler-generated temporaries.
 	MaxImplicitStackVarSize uint64 = 64 * 1024
 
-	runtimeAllocU = "github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"
+	deferredCopyMetadata = "llgo.defer.arg.copy"
+	runtimeAllocU        = "github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"
 )
 
 // LowerLargeAggregates converts oversized direct aggregate returns and copies
@@ -22,12 +23,23 @@ func LowerLargeAggregates(td llvm.TargetData, m llvm.Module) {
 	l.transformModule(m)
 }
 
-// LowerLargeAggregateCopies converts any remaining oversized (>64 KiB) direct
-// load/store pairs (for example, those materialized by C-ABI AttrPointer
-// parameter lowering) to llvm.memmove/llvm.memcpy before LLVM -O2 runs.
+// MarkDeferredArgumentCopy identifies a byte-array capture whose C ABI copies
+// can otherwise be expanded into thousands of registers during instruction
+// selection. Marking the load leaves it available for targets that pass it
+// directly instead of materializing a store.
+func MarkDeferredArgumentCopy(ctx llvm.Context, load llvm.Value) {
+	typ := load.Type()
+	if typ.TypeKind() == llvm.ArrayTypeKind && typ.ElementType() == ctx.Int8Type() && typ.ArrayLength() >= 8192 {
+		load.SetMetadata(ctx.MDKindID(deferredCopyMetadata), ctx.MDNode(nil))
+	}
+}
+
+// LowerLargeAggregateCopies converts remaining oversized (>64 KiB) copies and
+// marked deferred-argument copies materialized by C ABI lowering into memory
+// intrinsics before LLVM -O2 runs.
 func LowerLargeAggregateCopies(td llvm.TargetData, m llvm.Module) {
 	l := largeAggregateLowerer{td: td}
-	l.transformStoredLoads(m)
+	l.transformStoredLoads(m, true)
 }
 
 type largeAggregateLowerer struct {
@@ -72,7 +84,7 @@ func (l largeAggregateLowerer) transformModule(m llvm.Module) {
 	for _, fn := range funcs {
 		l.transformFunc(m, fn)
 	}
-	l.transformStoredLoads(m)
+	l.transformStoredLoads(m, false)
 }
 
 // transformStoredLoads prevents a large aggregate load from reaching
@@ -80,13 +92,15 @@ func (l largeAggregateLowerer) transformModule(m llvm.Module) {
 // directly to memmove. When the value is stored later or more than once,
 // preserve Go assignment semantics by taking one snapshot at the original
 // load and copying that snapshot to every destination at the original sites.
-func (l largeAggregateLowerer) transformStoredLoads(m llvm.Module) {
+func (l largeAggregateLowerer) transformStoredLoads(m llvm.Module, lowerDeferred bool) {
+	deferredKind := m.Context().MDKindID(deferredCopyMetadata)
 	var loads []llvm.Value
 	for fn := m.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 			for instr := bb.FirstInstruction(); !instr.IsNil(); instr = llvm.NextInstruction(instr) {
 				load := instr.IsALoadInst()
-				if !load.IsNil() && !load.IsVolatile() && l.isLargeAggregate(load.Type()) {
+				if !load.IsNil() && !load.IsVolatile() &&
+					(l.isLargeAggregate(load.Type()) || (lowerDeferred && !load.Metadata(deferredKind).IsNil())) {
 					if _, ok := storedLoadUsers(load); ok {
 						loads = append(loads, load)
 					}
