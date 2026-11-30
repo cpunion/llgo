@@ -2516,8 +2516,12 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		}
 		x := p.compileValue(b, vx)
 		idx := p.compileValue(b, v.Index)
-		p.recordPanicSite(b, v.Pos())
-		ret = b.IndexAddr(x, idx)
+		if p.prog.CoroV2Enabled() && sliceIndexInRange(v) {
+			ret = b.IndexAddrInRange(x, idx)
+		} else {
+			p.recordPanicSite(b, v.Pos())
+			ret = b.IndexAddr(x, idx)
+		}
 	case *ssa.Index:
 		x := p.compileValue(b, v.X)
 		idx := p.compileValue(b, v.Index)

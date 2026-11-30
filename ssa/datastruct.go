@@ -153,11 +153,7 @@ func (b Builder) IndexAddr(x, idx Expr) Expr {
 	pt := prog.Pointer(telem)
 	switch t := x.raw.Type.Underlying().(type) {
 	case *types.Slice:
-		ptr := b.SliceData(x)
-		max := b.SliceLen(x)
-		idx = b.checkIndex(idx, max)
-		indices := []llvm.Value{idx.impl}
-		return Expr{llvm.CreateInBoundsGEP(b.impl, telem.ll, ptr.impl, indices), pt}
+		return b.sliceElementAddr(x, idx, false)
 	case *types.Pointer:
 		ar := t.Elem().Underlying().(*types.Array)
 		max := prog.IntVal(uint64(ar.Len()), prog.Int())
@@ -168,6 +164,21 @@ func (b Builder) IndexAddr(x, idx Expr) Expr {
 	}
 	indices := []llvm.Value{idx.impl}
 	return Expr{llvm.CreateInBoundsGEP(b.impl, telem.ll, x.impl, indices), pt}
+}
+
+// IndexAddrInRange addresses a slice element whose native-width index has
+// already been proved in range by the caller.
+func (b Builder) IndexAddrInRange(x, idx Expr) Expr {
+	return b.sliceElementAddr(x, idx, true)
+}
+
+func (b Builder) sliceElementAddr(x, idx Expr, inRange bool) Expr {
+	elem := b.Prog.Index(x.Type)
+	ptr := b.SliceData(x)
+	if !inRange {
+		idx = b.checkIndex(idx, b.SliceLen(x))
+	}
+	return Expr{llvm.CreateInBoundsGEP(b.impl, elem.ll, ptr.impl, []llvm.Value{idx.impl}), b.Prog.Pointer(elem)}
 }
 
 func isKnownNonNilArrayBase(v llvm.Value) bool {
