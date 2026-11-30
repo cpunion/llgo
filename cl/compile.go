@@ -2686,8 +2686,8 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	return ret
 }
 
-// Keep one bounded array per conversion in a full coroutine. Its slice cannot
-// escape to a borrower that may suspend or to a subsequent loop iteration.
+// Pass a local copy to a single synchronous consumer in the same block.
+// Keep the conversion and use on one side of any suspension or loop edge.
 func (p *context) canUseLocalStringToBytesCopy(v *ssa.Convert) bool {
 	st := p.coroV2
 	if st == nil || st.coro == nil || st.tailOnly || st.fastBlks != nil ||
@@ -2703,8 +2703,15 @@ func (p *context) canUseLocalStringToBytesCopy(v *ssa.Convert) bool {
 		return false
 	}
 	elem, ok := t.Elem().Underlying().(*types.Basic)
-	return ok && elem.Kind() == types.Byte && !isBlockInLoop(v.Block()) &&
-		p.coroV2ValueDoesNotEscape(v, 0, false)
+	if !ok || elem.Kind() != types.Byte {
+		return false
+	}
+	refs, ok := nonDebugReferrers(v)
+	if !ok || len(refs) != 1 {
+		return false
+	}
+	call, ok := refs[0].(*ssa.Call)
+	return ok && noMutatingInstrBetween(v, call) && p.coroV2ValueDoesNotEscape(v, 0, false)
 }
 
 // isEffectfulArrayPointerDeref reports whether v is an array dereference that

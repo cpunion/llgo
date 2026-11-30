@@ -121,7 +121,7 @@ func StringToBytes(s String) Slice {
 
 // StringToBytesWithLocal uses caller-owned storage for short nonempty strings.
 func StringToBytesWithLocal(s String, scratch *[16]byte) Slice {
-	if s.len == 0 || s.len > len(scratch) {
+	if s.len <= 0 || s.len > len(scratch) {
 		return StringToBytes(s)
 	}
 	data := unsafe.Pointer(scratch)
