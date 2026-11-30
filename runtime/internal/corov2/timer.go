@@ -430,26 +430,44 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 	owner.syncNextTimerLocked()
 	owner.timerMu.unlock()
 
-	for i := 0; i < firedN; i++ {
-		ft := firedBuf[i]
-		if ft.waitG != nil {
-			s.readyOnP(ft.waitG, runner)
-		}
-		if ft.fnArg != nil {
-			ft.fnArg(ft.arg, ft.seq)
-		} else if ft.fn != nil {
-			ft.fn()
-		}
-	}
-	for _, ft := range firedOverflow {
-		if ft.waitG != nil {
-			s.readyOnP(ft.waitG, runner)
-		}
-		if ft.fnArg != nil {
-			ft.fnArg(ft.arg, ft.seq)
-		} else if ft.fn != nil {
-			ft.fn()
-		}
+	s.deliverTimers(runner, firedBuf[:firedN])
+	if len(firedOverflow) != 0 {
+		s.deliverTimers(runner, firedOverflow)
 	}
 	return firedN + len(firedOverflow)
+}
+
+func (s *Scheduler) deliverTimers(runner *P, fired []firedTimer) {
+	batch := len(fired) > 1 && len(s.ps) > 1
+	var head, tail *G
+	count := 0
+	for _, ft := range fired {
+		if g := ft.waitG; g != nil {
+			if !batch {
+				s.readyOnP(g, runner)
+			} else if atomicSwapU32(&g.parkState, parkWoken) == parked {
+				g.Status = GRunnable
+				g.next = nil
+				if tail == nil {
+					head = g
+				} else {
+					tail.next = g
+				}
+				tail = g
+				count++
+			}
+		}
+		if ft.fnArg == nil && ft.fn == nil {
+			continue
+		}
+		// Publish preceding wakes before running the next callback.
+		s.enqueueTimerBatch(runner, head, tail, count)
+		head, tail, count = nil, nil, 0
+		if ft.fnArg != nil {
+			ft.fnArg(ft.arg, ft.seq)
+		} else {
+			ft.fn()
+		}
+	}
+	s.enqueueTimerBatch(runner, head, tail, count)
 }

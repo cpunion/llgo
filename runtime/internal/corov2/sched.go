@@ -541,6 +541,36 @@ func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wakeAlways bool) {
 	s.wakeWorker(true)
 }
 
+// enqueueTimerBatch publishes a burst of already-woken sleepers. The runner
+// keeps its runnext handoff; the sleepers enter its FIFO and any excess is
+// available to the other Ps through one global queue insertion.
+func (s *Scheduler) enqueueTimerBatch(p *P, head, tail *G, count int) {
+	if count == 0 {
+		return
+	}
+	if count == 1 {
+		s.enqueue(head, p, true, false)
+		return
+	}
+
+	p.mu.lock()
+	for head != nil && p.tail-p.head < localRunqCap {
+		g := head
+		head = g.next
+		g.next = nil
+		p.ring[p.tail%localRunqCap] = g
+		p.tail++
+		count--
+	}
+	atomicStoreU32(&p.ringCount, p.tail-p.head)
+	p.mu.unlock()
+	if head != nil {
+		s.pushGlobalBatch(head, tail, count)
+	}
+	atomicStoreU32(&s.pendingWake, 1)
+	s.wakeWorker(false)
+}
+
 func (s *Scheduler) pushGlobal(g *G) {
 	g.next = nil
 	s.mu.lock()
