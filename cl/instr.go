@@ -2559,6 +2559,20 @@ func collectMethodNilDerefChecks(fn *ssa.Function, receiverChecks *ReceiverNilCh
 }
 
 func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallCommon, ds *explicitDeferStack) (ret llssa.Expr) {
+	if p.coroV2Enabled() && p.prog.Target().Target == "" && p.prog.Target().GOARCH != "wasm" &&
+		act == llssa.Call && ds == nil && !isRecoverTransparentWrapper(p.goFn) {
+		if builtin, ok := call.Value.(*ssa.Builtin); ok && builtin.Name() == "append" && len(call.Args) == 2 {
+			args := p.compileValues(b, call.Args, fnNormal)
+			ret = b.AppendSlice(args[0], args[1], func(b llssa.Builder) {
+				p.lastPCLineFile = ""
+				p.recordCallerLocationForCall(b, call)
+				p.emitPCLineLabel(b, call.Pos())
+			})
+			// The growth edge's PC anchor does not cover the merged block.
+			p.lastPCLineFile = ""
+			return ret
+		}
+	}
 	p.recordCallerLocationForCall(b, call)
 	p.emitPCLineLabel(b, call.Pos())
 	if r, handled := p.coroV2TryCall(b, act, call); handled {

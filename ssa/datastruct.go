@@ -18,6 +18,7 @@ package ssa
 
 import (
 	"fmt"
+	"go/token"
 	"go/types"
 
 	"github.com/xgo-dev/llgo/ssa/abi"
@@ -618,6 +619,89 @@ func (b Builder) MakeSlice(t Type, len, cap Expr) (ret Expr) {
 	ret = b.InlineCall(b.Pkg.rtFunc(fn), len, cap, prog.IntVal(prog.SizeOf(telem), prog.Int()))
 	ret.Type = t
 	return
+}
+
+// AppendSlice emits the spare-capacity path inline and uses the existing
+// runtime append operation on growth. The caller anchors the potential panic
+// on the growth edge. llvm.memmove also covers overlapping source slices.
+func (b Builder) AppendSlice(dst, src Expr, onGrow func(Builder)) Expr {
+	prog := b.Prog
+	elem := prog.Elem(dst.Type)
+	size := prog.SizeOf(elem)
+	var data, count Expr
+	switch src.kind {
+	case vkSlice:
+		data, count = b.SliceData(src), b.SliceLen(src)
+	case vkString:
+		data, count = b.StringData(src), b.StringLen(src)
+	default:
+		panic("append source must be a slice or string")
+	}
+	if !count.impl.IsAConstantInt().IsNil() && count.impl.ZExtValue() == 0 {
+		return dst
+	}
+	fn := "SliceAppend"
+	if isCoroV2PointerFree(elem.RawType()) {
+		fn = "SliceAppendAtomic"
+	}
+	grow := func(b Builder) Expr {
+		onGrow(b)
+		result := b.Call(b.Pkg.rtFunc(fn), dst, data, count, prog.IntVal(size, prog.Int()))
+		result.Type = dst.Type
+		return result
+	}
+	capacity := b.SliceCap(dst)
+	if !capacity.impl.IsAConstantInt().IsNil() && capacity.impl.ZExtValue() == 0 {
+		return grow(b)
+	}
+	length := b.SliceLen(dst)
+	room := b.BinOp(token.SUB, capacity, length)
+	// Compare against the remaining capacity before adding count to length.
+	// This also avoids signed overflow when a large append must go slow.
+	fits := llvm.CreateICmp(b.impl, llvm.IntULE, count.impl, room.impl)
+	fits = b.impl.CreateIntrinsic(prog.Bool().ll, llvm.LookupIntrinsicID("llvm.expect"), []llvm.Value{
+		fits, prog.BoolVal(true).impl,
+	}, "")
+	originalBlock := b.blk
+	cur := b.impl.GetInsertBlock()
+	blocks := b.Func.MakeBlocks(3)
+	blocks[0].first.MoveAfter(cur)
+	blocks[1].first.MoveAfter(blocks[0].first)
+	blocks[2].first.MoveAfter(blocks[1].first)
+	b.If(Expr{fits, prog.Bool()}, blocks[0], blocks[1])
+
+	b.SetBlockEx(blocks[2], AtEnd, false)
+	phi := b.Phi(dst.Type)
+	phi.AddIncoming(b, blocks[:2], func(i int, block BasicBlock) Expr {
+		b.SetBlockEx(block, AtEnd, false)
+		if i == 1 {
+			// Give a possible invoke its own continuation without changing
+			// the original SSA block's tail before the edges are complete.
+			result := grow(b.SetBlock(block))
+			b.Jump(blocks[2])
+			return result
+		}
+		if size != 0 {
+			byteCount := count
+			if size != 1 {
+				byteCount = b.BinOp(token.MUL, count, prog.IntVal(size, prog.Int()))
+			}
+			// A zero-length llvm.memmove permits null pointers. A nonzero
+			// extent is wholly inside the source and destination slices.
+			addr := b.Advance(b.SliceData(dst), length)
+			b.impl.CreateIntrinsic(prog.Void().ll, llvm.LookupIntrinsicID("llvm.memmove"), []llvm.Value{
+				addr.impl, data.impl, byteCount.impl, prog.BoolVal(false).impl,
+			}, "")
+		}
+		next := b.BinOp(token.ADD, length, count)
+		result := Expr{b.impl.CreateInsertValue(dst.impl, next.impl, 1, ""), dst.Type}
+		b.Jump(blocks[2])
+		return result
+	})
+	b.SetBlockEx(blocks[2], AtEnd, false)
+	b.blk = originalBlock
+	b.blk.last = blocks[2].last
+	return phi.Expr
 }
 
 // fit size to int
