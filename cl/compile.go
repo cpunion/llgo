@@ -1668,13 +1668,22 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 	return p.coroV2ValueDoesNotEscape(v, 0, frameLocal)
 }
 
-// deferCoroV2CaptureCopy keeps the local copy of a parameter in the
-// coroutine. Only generated closures that capture it by reference need a
-// heap box, and a read-only parameter can be copied when they are created.
-func (p *context) deferCoroV2CaptureCopy(v *ssa.Alloc, elem llssa.Type) bool {
+// planCoroV2ReadonlyCapture defers heap boxing of a read-only parameter
+// until a closure is formed. Split coroutines keep the local copy in the
+// frame. Tail wrappers can use the incoming value directly without taking
+// a native stack address that might outlive a tail call.
+func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool {
 	st := p.coroV2
-	if st == nil || st.coro == nil || st.fastBlks != nil || v.Block() == nil ||
-		v.Block() != v.Parent().Blocks[0] || p.prog.SizeOf(elem) > 128 {
+	if st == nil || v.Block() == nil || v.Block() != v.Parent().Blocks[0] ||
+		p.prog.SizeOf(elem) > 128 {
+		return false
+	}
+	if st.tailOnly {
+		// Debug locations and split continuations can still need the address.
+		if p.options.DebugSymbols || st.syncFastPlan != nil {
+			return false
+		}
+	} else if st.coro == nil || st.fastBlks != nil {
 		return false
 	}
 	refs, ok := nonDebugReferrers(v)
@@ -1737,22 +1746,39 @@ func (p *context) deferCoroV2CaptureCopy(v *ssa.Alloc, elem llssa.Type) bool {
 		}
 	}
 	if st.readonlyCaptured == nil {
-		st.readonlyCaptured = make(map[*ssa.Alloc]bool)
+		st.readonlyCaptured = make(map[*ssa.Alloc]*ssa.Parameter)
 	}
-	st.readonlyCaptured[v] = true
+	st.readonlyCaptured[v] = init.Val.(*ssa.Parameter)
 	return true
 }
 
-func (p *context) coroV2CopyReadonlyCapture(b llssa.Builder, binding ssa.Value, value llssa.Expr) llssa.Expr {
-	st := p.coroV2
-	if st != nil && st.readonlyCaptured != nil {
-		if alloc, ok := binding.(*ssa.Alloc); ok && st.readonlyCaptured[alloc] {
-			box := b.AllocU(p.prog.Elem(value.Type))
-			b.Store(box, b.Load(value))
-			return box
+func (p *context) coroV2CapturedParam(addr ssa.Value) *ssa.Parameter {
+	if st := p.coroV2; st != nil && st.tailOnly && st.readonlyCaptured != nil {
+		if alloc, ok := addr.(*ssa.Alloc); ok {
+			return st.readonlyCaptured[alloc]
 		}
 	}
-	return value
+	return nil
+}
+
+func (p *context) compileCoroV2ClosureBinding(b llssa.Builder, binding ssa.Value) llssa.Expr {
+	st := p.coroV2
+	if st != nil && st.readonlyCaptured != nil {
+		if alloc, ok := binding.(*ssa.Alloc); ok {
+			if param := st.readonlyCaptured[alloc]; param != nil {
+				var value llssa.Expr
+				if st.tailOnly {
+					value = p.compileValue(b, param)
+				} else {
+					value = b.Load(p.compileValue(b, binding))
+				}
+				box := b.AllocU(value.Type)
+				b.Store(box, value)
+				return box
+			}
+		}
+	}
+	return p.compileValue(b, binding)
 }
 
 // isNonEscapingAppendVarargsAlloc reports whether v is a small heap-marked
@@ -2300,6 +2326,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			break
 		}
 		if v.Op == token.MUL {
+			if param := p.coroV2CapturedParam(v.X); param != nil {
+				ret = p.compileValue(b, param)
+				break
+			}
 			if pos, ok := p.recvNilDerefChecks[v]; ok {
 				p.recordPanicSite(b, pos)
 				return p.compileCheckedDeref(b, v)
@@ -2461,7 +2491,12 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			ret = b.AllocEntry(elem)
 		} else {
 			heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
-			heap = heap && !p.deferCoroV2CaptureCopy(v, elem)
+			if heap && p.planCoroV2ReadonlyCapture(v, elem) {
+				if p.coroV2.tailOnly {
+					return
+				}
+				heap = false
+			}
 			ret = b.Alloc(elem, heap)
 		}
 		p.debugAlloc(b, v, ret)
@@ -2575,9 +2610,9 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		var bindings []llssa.Expr
 		goFn, _ := v.Fn.(*ssa.Function)
 		if !p.canElideZeroSizedClosureEnv(goFn) {
-			bindings = p.compileValues(b, v.Bindings, 0)
+			bindings = make([]llssa.Expr, len(v.Bindings))
 			for i, binding := range v.Bindings {
-				bindings[i] = p.coroV2CopyReadonlyCapture(b, binding, bindings[i])
+				bindings[i] = p.compileCoroV2ClosureBinding(b, binding)
 			}
 		}
 		ret = b.MakeClosure(fn, bindings)
@@ -3103,6 +3138,9 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 	}
 	switch v := instr.(type) {
 	case *ssa.Store:
+		if p.coroV2CapturedParam(v.Addr) != nil {
+			return
+		}
 		if _, ok := p.staticInitStores[v]; ok {
 			return
 		}

@@ -45,7 +45,7 @@ type coroV2FuncState struct {
 	tailCalls  map[*ssa.Call]bool
 	tailBlocks map[*ssa.BasicBlock]bool
 
-	readonlyCaptured map[*ssa.Alloc]bool
+	readonlyCaptured map[*ssa.Alloc]*ssa.Parameter
 
 	// Lazy coroutine entry: when fastBlks != nil, fast-prefix blocks execute
 	// before llvm.coro.begin and return via EmitCoroV2TailReturn (zero frame!).
