@@ -25,6 +25,7 @@ import (
 	"log"
 	"strings"
 
+	rtabi "github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -758,9 +759,17 @@ func (b Builder) BinOp(op token.Token, x, y Expr) Expr {
 		case vkString:
 			switch op {
 			case token.EQL:
+				if prog.CoroV2Enabled() && b.Func != nil {
+					return b.coroV2StringEqual(x, y)
+				}
 				return b.InlineCall(b.Pkg.rtFunc("StringEqual"), x, y)
 			case token.NEQ:
-				ret := b.InlineCall(b.Pkg.rtFunc("StringEqual"), x, y)
+				var ret Expr
+				if prog.CoroV2Enabled() && b.Func != nil {
+					ret = b.coroV2StringEqual(x, y)
+				} else {
+					ret = b.InlineCall(b.Pkg.rtFunc("StringEqual"), x, y)
+				}
 				ret.impl = llvm.CreateNot(b.impl, ret.impl)
 				return ret
 			case token.LSS:
@@ -817,6 +826,13 @@ func (b Builder) BinOp(op token.Token, x, y Expr) Expr {
 				}
 				return Expr{b.impl.CreateICmp(pred, tab, llvm.ConstNull(tab.Type()), ""), tret}
 			}
+			if prog.CoroV2Enabled() && b.Func != nil {
+				eq := b.coroV2FaceEqual(x, y)
+				if op == token.NEQ {
+					eq.impl = llvm.CreateNot(b.impl, eq.impl)
+				}
+				return eq
+			}
 			toEface := func(x Expr, emtpy bool) Expr {
 				if emtpy {
 					return x
@@ -834,6 +850,165 @@ func (b Builder) BinOp(op token.Token, x, y Expr) Expr {
 		}
 	}
 	panic("todo")
+}
+
+// coroV2StringEqual lowers Go string equality inline:
+//   - comparisons against constant empty string "" fold to `len == 0`
+//   - general comparisons check `len`, then `len == 0 || ptr == ptr`, then C `memcmp`
+//     (which LLVM's SimplifyLibCalls folds into direct loads for string literals).
+func (b Builder) coroV2StringEqual(x, y Expr) Expr {
+	prog := b.Prog
+	tret := prog.Bool()
+	xLen := b.impl.CreateExtractValue(x.impl, 1, "")
+	yLen := b.impl.CreateExtractValue(y.impl, 1, "")
+	if !yLen.IsAConstantInt().IsNil() && yLen.ZExtValue() == 0 {
+		return Expr{b.impl.CreateICmp(llvm.IntEQ, xLen, yLen, ""), tret}
+	}
+	if !xLen.IsAConstantInt().IsNil() && xLen.ZExtValue() == 0 {
+		return Expr{b.impl.CreateICmp(llvm.IntEQ, yLen, xLen, ""), tret}
+	}
+
+	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
+
+	lenEq := b.impl.CreateICmp(llvm.IntEQ, xLen, yLen, "")
+	blks := b.Func.MakeBlocks(3) // 0: ptr/zero check, 1: memcmp, 2: done
+	b.If(Expr{lenEq, tret}, blks[0], blks[2])
+
+	b.SetBlockEx(blks[0], AtEnd, false)
+	xPtr := b.impl.CreateExtractValue(x.impl, 0, "")
+	yPtr := b.impl.CreateExtractValue(y.impl, 0, "")
+	zeroLen := b.impl.CreateICmp(llvm.IntEQ, xLen, llvm.ConstInt(xLen.Type(), 0, false), "")
+	samePtr := b.impl.CreateICmp(llvm.IntEQ, xPtr, yPtr, "")
+	trivialEq := b.impl.CreateOr(zeroLen, samePtr, "")
+	checkBlk := b.impl.GetInsertBlock()
+	b.If(Expr{trivialEq, tret}, blks[2], blks[1])
+
+	b.SetBlockEx(blks[1], AtEnd, false)
+	memcmpSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(
+			types.NewParam(token.NoPos, nil, "", types.Typ[types.UnsafePointer]),
+			types.NewParam(token.NoPos, nil, "", types.Typ[types.UnsafePointer]),
+			types.NewParam(token.NoPos, nil, "", types.Typ[types.Uintptr]),
+		),
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.Int32])),
+		false,
+	)
+	memcmpExpr := b.Pkg.cFunc("memcmp", memcmpSig)
+	memcmpFn := memcmpExpr.impl
+	memcmpTy := memcmpFn.GlobalValueType()
+	lenArg := xLen
+	if paramLenTy := memcmpTy.ParamTypes()[2]; paramLenTy != lenArg.Type() {
+		lenArg = b.impl.CreateIntCast(lenArg, paramLenTy, "")
+	}
+	cmpRes := b.impl.CreateCall(memcmpTy, memcmpFn, []llvm.Value{xPtr, yPtr, lenArg}, "")
+	memEq := b.impl.CreateICmp(llvm.IntEQ, cmpRes, llvm.ConstInt(cmpRes.Type(), 0, false), "")
+	cmpBlk := b.impl.GetInsertBlock()
+	b.Jump(blks[2])
+
+	b.SetBlockEx(blks[2], AtEnd, false)
+	phi := b.impl.CreatePHI(tret.ll, "")
+	phi.AddIncoming(
+		[]llvm.Value{llvm.ConstInt(tret.ll, 0, false), llvm.ConstInt(tret.ll, 1, false), memEq},
+		[]llvm.BasicBlock{orig, checkBlk, cmpBlk},
+	)
+	if updateTail {
+		b.blk.last = blks[2].last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
+	return Expr{phi, tret}
+}
+
+// coroV2FaceEqual fast-paths interface equality inline for nil operands,
+// concrete type mismatches, and pointer concrete types (which are always
+// comparable and direct-iface), falling back to runtime.EfaceEqual only for
+// non-pointer equal-type comparisons (including uncomparable-type panics).
+func (b Builder) coroV2FaceEqual(x, y Expr) Expr {
+	prog := b.Prog
+	tret := prog.Bool()
+	abiTypePtr := prog.AbiTypePtr()
+
+	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
+
+	xHead := b.faceItab(x.impl)
+	yHead := b.faceItab(y.impl)
+	nullPtr := llvm.ConstNull(xHead.Type())
+	xNil := b.impl.CreateICmp(llvm.IntEQ, xHead, nullPtr, "")
+	yNil := b.impl.CreateICmp(llvm.IntEQ, yHead, nullPtr, "")
+	eitherNil := b.impl.CreateOr(xNil, yNil, "")
+	bothNil := b.impl.CreateAnd(xNil, yNil, "")
+
+	blks := b.Func.MakeBlocks(4) // 0: type check, 1: kind check, 2: slow EfaceEqual, 3: done
+	b.If(Expr{eitherNil, tret}, blks[3], blks[0])
+
+	b.SetBlockEx(blks[0], AtEnd, false)
+	xTyp := xHead
+	if x.kind == vkIface {
+		p := b.impl.CreateInBoundsGEP(
+			prog.rtType("Itab").ll, xHead,
+			[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(1, prog.Int32()).impl}, "",
+		)
+		xTyp = b.impl.CreateLoad(abiTypePtr.ll, p, "")
+	}
+	yTyp := yHead
+	if y.kind == vkIface {
+		p := b.impl.CreateInBoundsGEP(
+			prog.rtType("Itab").ll, yHead,
+			[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(1, prog.Int32()).impl}, "",
+		)
+		yTyp = b.impl.CreateLoad(abiTypePtr.ll, p, "")
+	}
+	sameTyp := b.impl.CreateICmp(llvm.IntEQ, xTyp, yTyp, "")
+	typChkBlk := b.impl.GetInsertBlock()
+	b.If(Expr{sameTyp, tret}, blks[1], blks[3])
+
+	b.SetBlockEx(blks[1], AtEnd, false)
+	kindPtr := b.impl.CreateInBoundsGEP(
+		prog.AbiType().ll, xTyp,
+		[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(6, prog.Int32()).impl}, "",
+	)
+	i8Ty := prog.tyInt8()
+	kind := b.impl.CreateLoad(i8Ty, kindPtr, "")
+	isPtr := b.impl.CreateICmp(
+		llvm.IntEQ,
+		b.impl.CreateAnd(kind, llvm.ConstInt(i8Ty, uint64(rtabi.KindDirectIface|rtabi.KindMask), false), ""),
+		llvm.ConstInt(i8Ty, uint64(rtabi.KindDirectIface|rtabi.Pointer), false), "",
+	)
+	xData := b.faceData(x.impl)
+	yData := b.faceData(y.impl)
+	ptrEq := b.impl.CreateICmp(llvm.IntEQ, xData, yData, "")
+	kindChkBlk := b.impl.GetInsertBlock()
+	b.If(Expr{isPtr, tret}, blks[3], blks[2])
+
+	b.SetBlockEx(blks[2], AtEnd, false)
+	ex := Expr{b.unsafeEface(xTyp, xData), prog.rtType("Eface")}
+	ey := Expr{b.unsafeEface(yTyp, yData), prog.rtType("Eface")}
+	slowEq := b.InlineCall(b.Pkg.rtFunc("EfaceEqual"), ex, ey)
+	slowBlk := b.impl.GetInsertBlock()
+	b.Jump(blks[3])
+
+	b.SetBlockEx(blks[3], AtEnd, false)
+	phi := b.impl.CreatePHI(tret.ll, "")
+	phi.AddIncoming(
+		[]llvm.Value{bothNil, llvm.ConstInt(tret.ll, 0, false), ptrEq, slowEq.impl},
+		[]llvm.BasicBlock{orig, typChkBlk, kindChkBlk, slowBlk},
+	)
+	if updateTail {
+		b.blk.last = blks[3].last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
+	return Expr{phi, tret}
 }
 
 // CanInlineStructEqual reports whether direct field comparisons keep the

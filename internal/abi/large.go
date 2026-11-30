@@ -34,12 +34,273 @@ func MarkDeferredArgumentCopy(ctx llvm.Context, load llvm.Value) {
 	}
 }
 
-// LowerLargeAggregateCopies converts remaining oversized (>64 KiB) copies and
-// marked deferred-argument copies materialized by C ABI lowering into memory
-// intrinsics before LLVM -O2 runs.
+// LowerLargeAggregateCopies converts remaining oversized (>64 KiB) copies,
+// medium/large byte/scalar array aggregate copies (which SelectionDAG would
+// otherwise expand into hundreds of scalar loads/stores), and marked
+// deferred-argument copies materialized by C ABI lowering into memory
+// intrinsics before LLVM optimization passes run.
 func LowerLargeAggregateCopies(td llvm.TargetData, m llvm.Module) {
 	l := largeAggregateLowerer{td: td}
+	l.transformStructArrayCopies(m)
 	l.transformStoredLoads(m, true)
+}
+
+const minMemCopyArraySize uint64 = 64
+
+func (l largeAggregateLowerer) isLargeScalarArray(typ llvm.Type) bool {
+	if typ.TypeKind() != llvm.ArrayTypeKind {
+		return false
+	}
+	if typ.ArrayLength() < 16 {
+		return false
+	}
+	elem := typ.ElementType()
+	switch elem.TypeKind() {
+	case llvm.IntegerTypeKind, llvm.FloatTypeKind, llvm.DoubleTypeKind, llvm.PointerTypeKind:
+	default:
+		return false
+	}
+	return l.td.TypeAllocSize(typ) >= minMemCopyArraySize
+}
+
+func (l largeAggregateLowerer) hasLargeScalarArrayField(typ llvm.Type) bool {
+	if typ.TypeKind() != llvm.StructTypeKind {
+		return false
+	}
+	n := typ.StructElementTypesCount()
+	if n == 0 || n > 8 {
+		return false
+	}
+	for _, et := range typ.StructElementTypes() {
+		if l.isLargeScalarArray(et) {
+			return true
+		}
+	}
+	return false
+}
+
+// transformStructArrayCopies decomposes struct sret stores (insertvalue chains)
+// and struct sret loads (extractvalue fans) containing large scalar arrays
+// (e.g. Go 1.27 bytes.asciiSet = [256]bool returned as { [256 x i8], i1 }) into
+// per-field operations + llvm.memmove so LLVM optimizes and inlines them instead
+// of expanding 256 byte-by-byte scalar loads/stores.
+func (l largeAggregateLowerer) transformStructArrayCopies(m llvm.Module) {
+	var insertStores []llvm.Value
+	var extractLoads []llvm.Value
+	for fn := m.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+			for instr := bb.FirstInstruction(); !instr.IsNil(); instr = llvm.NextInstruction(instr) {
+				if st := instr.IsAStoreInst(); !st.IsNil() && !st.IsVolatile() {
+					if l.hasLargeScalarArrayField(st.Operand(0).Type()) && !st.Operand(0).IsAInsertValueInst().IsNil() {
+						insertStores = append(insertStores, st)
+					}
+				} else if ld := instr.IsALoadInst(); !ld.IsNil() && !ld.IsVolatile() {
+					if l.hasLargeScalarArrayField(ld.Type()) {
+						extractLoads = append(extractLoads, ld)
+					}
+				}
+			}
+		}
+	}
+	for _, st := range insertStores {
+		l.tryDecomposeInsertValueStore(m, st)
+	}
+	for _, ld := range extractLoads {
+		l.tryDecomposeExtractValueLoad(m, ld)
+	}
+}
+
+func (l largeAggregateLowerer) tryDecomposeInsertValueStore(m llvm.Module, store llvm.Value) {
+	agg := store.Operand(0)
+	dst := store.Operand(1)
+	structTy := agg.Type()
+	nFields := structTy.StructElementTypesCount()
+	fieldVals := make([]llvm.Value, nFields)
+	var chain []llvm.Value
+	cur := agg
+	parentBB := store.InstructionParent()
+	for {
+		iv := cur.IsAInsertValueInst()
+		if iv.IsNil() {
+			break
+		}
+		if iv.InstructionParent() != parentBB {
+			return
+		}
+		if len(chain) == 0 {
+			if !hasSingleUse(iv, store) {
+				return
+			}
+		} else if !hasSingleUse(iv, chain[len(chain)-1]) {
+			return
+		}
+		indices := iv.Indices()
+		if len(indices) != 1 || int(indices[0]) >= nFields {
+			return
+		}
+		chain = append(chain, iv)
+		idx := int(indices[0])
+		if fieldVals[idx].IsNil() {
+			fieldVals[idx] = iv.Operand(1)
+		}
+		cur = iv.Operand(0)
+	}
+	if len(chain) == 0 {
+		return
+	}
+	baseIsUndef := cur.IsUndef()
+	baseIsNull := cur.IsNull()
+	if !baseIsUndef && !baseIsNull {
+		return
+	}
+	// Check if any field comes from a single-use load of a large scalar array
+	// separated from the store only by insertvalue instructions in the chain.
+	inChain := make(map[llvm.Value]bool, len(chain))
+	for _, iv := range chain {
+		inChain[iv] = true
+	}
+	directLoads := make([]llvm.Value, nFields)
+	for i, fv := range fieldVals {
+		if fv.IsNil() {
+			continue
+		}
+		ld := fv.IsALoadInst()
+		if ld.IsNil() || ld.IsVolatile() || !l.isLargeScalarArray(ld.Type()) || ld.InstructionParent() != parentBB {
+			continue
+		}
+		if ld.FirstUse().IsNil() || !ld.FirstUse().NextUse().IsNil() {
+			continue
+		}
+		// Verify no instruction between ld and store can clobber ld's source.
+		safe := true
+		for ins := llvm.NextInstruction(ld); !ins.IsNil() && ins != store; ins = llvm.NextInstruction(ins) {
+			if !inChain[ins] {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			directLoads[i] = ld
+		}
+	}
+
+	ctx := m.Context()
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+	b.SetInsertPointBefore(store)
+	dbg := store.InstructionDebugLoc()
+	elemTypes := structTy.StructElementTypes()
+	for i := 0; i < nFields; i++ {
+		fv := fieldVals[i]
+		if fv.IsNil() {
+			if baseIsUndef {
+				continue
+			}
+			fv = llvm.ConstNull(elemTypes[i])
+		}
+		fieldPtr := llvm.CreateStructGEP(b, structTy, dst, i)
+		if !directLoads[i].IsNil() {
+			cp := l.callMemmove(ctx, b, fieldPtr, directLoads[i].Operand(0), elemTypes[i])
+			cp.InstructionSetDebugLoc(dbg)
+		} else if baseIsNull && fieldVals[i].IsNil() && l.isLargeScalarArray(elemTypes[i]) {
+			size := llvm.ConstInt(ctx.IntType(l.td.PointerSize()*8), l.td.TypeAllocSize(elemTypes[i]), false)
+			ms := b.CreateIntrinsic(ctx.VoidType(), llvm.LookupIntrinsicID("llvm.memset"), []llvm.Value{
+				fieldPtr, llvm.ConstInt(ctx.Int8Type(), 0, false), size, llvm.ConstInt(ctx.Int1Type(), 0, false),
+			}, "")
+			ms.InstructionSetDebugLoc(dbg)
+		} else {
+			st := b.CreateStore(fv, fieldPtr)
+			st.InstructionSetDebugLoc(dbg)
+		}
+	}
+	store.EraseFromParentAsInstruction()
+	for _, iv := range chain {
+		iv.EraseFromParentAsInstruction()
+	}
+	for _, ld := range directLoads {
+		if !ld.IsNil() {
+			ld.EraseFromParentAsInstruction()
+		}
+	}
+}
+
+func (l largeAggregateLowerer) tryDecomposeExtractValueLoad(m llvm.Module, load llvm.Value) {
+	structTy := load.Type()
+	src := load.Operand(0)
+	parentBB := load.InstructionParent()
+	var extracts []llvm.Value
+	for use := load.FirstUse(); !use.IsNil(); use = use.NextUse() {
+		ev := use.User().IsAExtractValueInst()
+		if ev.IsNil() || ev.InstructionParent() != parentBB || len(ev.Indices()) != 1 {
+			return
+		}
+		extracts = append(extracts, ev)
+	}
+	if len(extracts) == 0 {
+		return
+	}
+	// Check whether every large-scalar-array extract is immediately stored with
+	// no intervening memory-modifying instructions between load and store.
+	type evStore struct {
+		ev    llvm.Value
+		idx   int
+		store llvm.Value
+	}
+	var arrayStores []evStore
+	var scalarExtracts []evStore
+	isExtract := make(map[llvm.Value]bool, len(extracts))
+	for _, ev := range extracts {
+		isExtract[ev] = true
+	}
+	for _, ev := range extracts {
+		idx := int(ev.Indices()[0])
+		if l.isLargeScalarArray(ev.Type()) {
+			u := ev.FirstUse()
+			if u.IsNil() || !u.NextUse().IsNil() {
+				return
+			}
+			st := u.User().IsAStoreInst()
+			if st.IsNil() || st.IsVolatile() || st.Operand(0) != ev || st.InstructionParent() != parentBB {
+				return
+			}
+			// Only allow pure extractvalue instructions between load and st.
+			for ins := llvm.NextInstruction(load); !ins.IsNil() && ins != st; ins = llvm.NextInstruction(ins) {
+				if !isExtract[ins] {
+					return
+				}
+			}
+			arrayStores = append(arrayStores, evStore{ev: ev, idx: idx, store: st})
+		} else {
+			scalarExtracts = append(scalarExtracts, evStore{ev: ev, idx: idx})
+		}
+	}
+	if len(arrayStores) == 0 {
+		return
+	}
+
+	ctx := m.Context()
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+	b.SetInsertPointBefore(load)
+	dbg := load.InstructionDebugLoc()
+	elemTypes := structTy.StructElementTypes()
+	for _, se := range scalarExtracts {
+		fp := llvm.CreateStructGEP(b, structTy, src, se.idx)
+		fl := b.CreateLoad(elemTypes[se.idx], fp, "")
+		fl.InstructionSetDebugLoc(dbg)
+		se.ev.ReplaceAllUsesWith(fl)
+	}
+	for _, as := range arrayStores {
+		b.SetInsertPointBefore(as.store)
+		fp := llvm.CreateStructGEP(b, structTy, src, as.idx)
+		cp := l.callMemmove(ctx, b, as.store.Operand(1), fp, elemTypes[as.idx])
+		cp.InstructionSetDebugLoc(as.store.InstructionDebugLoc())
+		as.store.EraseFromParentAsInstruction()
+	}
+	for _, ev := range extracts {
+		ev.EraseFromParentAsInstruction()
+	}
+	load.EraseFromParentAsInstruction()
 }
 
 type largeAggregateLowerer struct {
@@ -143,7 +404,20 @@ func (l largeAggregateLowerer) transformStoredLoad(m llvm.Module, load llvm.Valu
 		load.EraseFromParentAsInstruction()
 		return
 	}
-	snapshot := l.allocResult(m, ctx, b, typ)
+	var snapshot llvm.Value
+	if l.isLargeAggregate(typ) {
+		snapshot = l.allocResult(m, ctx, b, typ)
+	} else {
+		entry := load.InstructionParent().Parent().EntryBasicBlock()
+		first := entry.FirstInstruction()
+		if !first.IsNil() {
+			b.SetInsertPointBefore(first)
+		} else {
+			b.SetInsertPointAtEnd(entry)
+		}
+		snapshot = b.CreateAlloca(typ, "llgo.copy.snap")
+		b.SetInsertPointBefore(load)
+	}
 	copy := l.callMemcpy(ctx, b, snapshot, load.Operand(0), typ)
 	copy.InstructionSetDebugLoc(load.InstructionDebugLoc())
 	for _, store := range stores {

@@ -23,6 +23,7 @@ import (
 	"go/token"
 	"go/types"
 
+	rtabi "github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llgo/ssa/abi"
 	"github.com/xgo-dev/llvm"
 )
@@ -325,8 +326,36 @@ func (b Builder) imethod(intf Expr, method *types.Func, recoverToken bool, local
 		itab = Expr{b.faceItab(impl), prog.VoidPtrPtr()}
 		b.AssertNilDeref(itab)
 		if localSlot && b.Func != nil && b.Func.coroV2 != nil {
-			slot := Expr{b.Func.coroV2.IfaceDataSlot(), prog.VoidPtrPtr()}
-			data = b.InlineCall(b.Pkg.rtFunc("IfacePtrDataLocal"), intf, slot)
+			// Branchless inline IfacePtrDataLocal:
+			// Direct non-pointer values live directly in iface.data; value-method
+			// wrappers expect a pointer to that word, so store iface.data into the
+			// caller-owned 8-byte slot and select between slot and iface.data.
+			slot := b.Func.coroV2.IfaceDataSlot()
+			rawData := b.faceData(impl)
+			typeFieldPtr := b.impl.CreateInBoundsGEP(
+				prog.rtType("Itab").ll, itab.impl,
+				[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(1, prog.Int32()).impl}, "",
+			)
+			abiTyp := b.impl.CreateLoad(prog.AbiTypePtr().ll, typeFieldPtr, "")
+			kindPtr := b.impl.CreateInBoundsGEP(
+				prog.AbiType().ll, abiTyp,
+				[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(6, prog.Int32()).impl}, "",
+			)
+			i8Ty := prog.tyInt8()
+			kind := b.impl.CreateLoad(i8Ty, kindPtr, "")
+			isDirect := b.impl.CreateICmp(
+				llvm.IntNE,
+				b.impl.CreateAnd(kind, llvm.ConstInt(i8Ty, uint64(rtabi.KindDirectIface), false), ""),
+				llvm.ConstInt(i8Ty, 0, false), "",
+			)
+			notPtr := b.impl.CreateICmp(
+				llvm.IntNE,
+				b.impl.CreateAnd(kind, llvm.ConstInt(i8Ty, uint64(rtabi.KindMask), false), ""),
+				llvm.ConstInt(i8Ty, uint64(rtabi.Pointer), false), "",
+			)
+			needSlot := b.impl.CreateAnd(isDirect, notPtr, "")
+			b.impl.CreateStore(rawData, slot)
+			data = Expr{b.impl.CreateSelect(needSlot, slot, rawData, ""), prog.VoidPtr()}
 		} else {
 			data = b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
 		}
