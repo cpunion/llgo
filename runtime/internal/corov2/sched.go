@@ -389,7 +389,7 @@ type Scheduler struct {
 	spinningMs  int64  // atomic: workers actively spinning in work-steal loop
 	idleMs      int64  // atomic: workers parked on cond/netpoll
 	netpollBusy uint32 // atomic: 1 while an idle M is inside Hooks.Netpoll
-	pendingWake uint32 // atomic: prevents missed wakeups for Spawn/hadExtra
+	pendingWake uint32 // atomic: remembers wake requests across idle checks
 	waking      uint32 // atomic: serializes wakeWorker to avoid thundering herd
 	shutdown    uint32 // atomic: shutdownRequested and shutdownMainExited
 	exitOnMain  bool   // if true, main returning stops all workers (Go semantics)
@@ -502,7 +502,7 @@ func (s *Scheduler) Spawn(parent *G, fn func(*G) unsafe.Pointer) *G {
 	g.StartEntry = nil
 	g.StartArg = nil
 	g.IsMain = false
-	s.enqueue(g, curP, true, false)
+	s.enqueue(g, curP, true, wakeForSpawn)
 	return g
 }
 
@@ -535,19 +535,31 @@ func (s *Scheduler) SpawnEntry(parent *G, entry, arg unsafe.Pointer) *G {
 	g.StartEntry = entry
 	g.StartArg = arg
 	g.IsMain = false
-	s.enqueue(g, curP, true, false)
+	s.enqueue(g, curP, true, wakeForSpawn)
 	return g
 }
 
-func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wakeAlways bool) {
+type enqueueWake uint8
+
+const (
+	wakeOnBacklog enqueueWake = iota
+	wakeForSpawn
+	wakeAlways
+)
+
+func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wake enqueueWake) {
 	g.Status = GRunnable
 	if p != nil {
 		oh, ot, on, hadExtra := p.pushLocal(g, preferNext)
 		if on > 0 {
 			s.pushGlobalBatch(oh, ot, on)
 		}
-		if len(s.ps) > 1 && (hadExtra || wakeAlways) {
-			atomicStoreU32(&s.pendingWake, 1)
+		if len(s.ps) > 1 && (hadExtra || wake == wakeAlways) {
+			// The idle loop publishes idleMs before rechecking all rings.
+			// Newly spawned work is already visible through ringCount.
+			if wake != wakeForSpawn {
+				atomicStoreU32(&s.pendingWake, 1)
+			}
 			s.wakeWorker(false)
 		}
 		return
@@ -585,7 +597,7 @@ func (s *Scheduler) enqueueWakeBatch(p *P, head, tail *G, count int) {
 		return
 	}
 	if count == 1 {
-		s.enqueue(head, p, true, false)
+		s.enqueue(head, p, true, wakeOnBacklog)
 		return
 	}
 
@@ -784,7 +796,7 @@ func (s *Scheduler) Ready(g *G, caller *G) {
 	if caller != nil {
 		curP = caller.curP
 	}
-	s.enqueue(g, curP, true, false)
+	s.enqueue(g, curP, true, wakeOnBacklog)
 }
 
 func (s *Scheduler) readyOnP(g *G, p *P) {
@@ -795,7 +807,7 @@ func (s *Scheduler) readyOnP(g *G, p *P) {
 	if old != parked {
 		return
 	}
-	s.enqueue(g, p, true, false)
+	s.enqueue(g, p, true, wakeOnBacklog)
 }
 
 // commitPark transitions g from parkArmed -> parked after unwinding completes.
@@ -834,7 +846,7 @@ func (s *Scheduler) RunMain(mainFn func(*G) unsafe.Pointer) {
 	}
 	g.InitInlineArena()
 	atomicAddI64(&s.liveGs, 1)
-	s.enqueue(g, nil, true, true)
+	s.enqueue(g, nil, true, wakeAlways)
 	s.runWorkers()
 }
 
@@ -1219,7 +1231,7 @@ func (s *Scheduler) injectReadyList(p *P, head *G) *G {
 		if first == nil {
 			first = g
 		} else {
-			s.enqueue(g, p, false, true)
+			s.enqueue(g, p, false, wakeAlways)
 		}
 		g = next
 	}
@@ -1382,7 +1394,7 @@ func (s *Scheduler) execG(p *P, g *G) {
 			// The suspension completed a local handoff. Put this G behind
 			// the queued work on the same P.
 			g.fairYield = false
-			s.enqueue(g, p, false, false)
+			s.enqueue(g, p, false, wakeOnBacklog)
 			return
 		}
 		// A preempted CPU-bound G can otherwise keep getting picked from
@@ -1399,6 +1411,6 @@ func (s *Scheduler) execG(p *P, g *G) {
 		return
 	}
 	if !s.commitPark(g) {
-		s.enqueue(g, p, true, false)
+		s.enqueue(g, p, true, wakeOnBacklog)
 	}
 }

@@ -1,6 +1,40 @@
 package corov2
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func TestLocalFIFOEnqueueWakesIdleWorker(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	s.RunMain(func(parent *G) unsafe.Pointer {
+		deadline := time.Now().Add(3 * time.Second)
+		for atomicLoadI64(&s.idleMs) == 0 {
+			if time.Now().After(deadline) {
+				t.Error("peer worker did not enter the idle path")
+				return nil
+			}
+			runtime.Gosched()
+		}
+		ran := make(chan struct{}, 2)
+		fn := func(*G) unsafe.Pointer {
+			ran <- struct{}{}
+			return nil
+		}
+		s.Spawn(parent, fn)
+		// The second spawn displaces the first into the FIFO. Hold the
+		// current P until the idle peer takes that published work.
+		s.Spawn(parent, fn)
+		select {
+		case <-ran:
+		case <-time.After(3 * time.Second):
+			t.Error("local FIFO work did not wake the idle peer")
+		}
+		return nil
+	})
+}
 
 func TestGlobalRunqBatchFitsLocalRing(t *testing.T) {
 	s := newTestScheduler(t, 2)
