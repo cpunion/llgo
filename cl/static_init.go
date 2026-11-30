@@ -925,3 +925,97 @@ func (p *context) staticConstExpr(c *ssa.Const, typ llssa.Type) (llssa.Expr, boo
 		return llssa.Expr{}, false
 	}
 }
+
+// collectInitStructValues keeps temporary struct literals in SSA form in
+// CoroV2 package initializers. Materializing each literal as an alloca gives
+// SROA thousands of separate stack objects to promote in generated tables.
+func (p *context) collectInitStructValues(pkg *ssa.Package) {
+	if !p.coroV2Enabled() {
+		return
+	}
+	initFn := pkg.Func("init")
+	if initFn == nil || initFn.Synthetic != "package initializer" {
+		return
+	}
+	for _, block := range initFn.Blocks {
+		var order map[ssa.Instruction]int
+		for _, instr := range block.Instrs {
+			alloc, ok := instr.(*ssa.Alloc)
+			if !ok || alloc.Heap {
+				continue
+			}
+			if _, removed := p.staticInitInstrs[alloc]; removed {
+				continue
+			}
+			typ, ok := alloc.Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Struct)
+			if !ok || typ.NumFields() == 0 || !isStrictlyPointerFreeGlobalType(typ) {
+				continue
+			}
+			if order == nil {
+				order = make(map[ssa.Instruction]int, len(block.Instrs))
+				for i, instr := range block.Instrs {
+					order[instr] = i
+				}
+			}
+			load, fields, elided := initStructValue(alloc, typ, order)
+			if load == nil {
+				continue
+			}
+			if p.initStructLoads == nil {
+				p.initStructLoads = make(map[*ssa.UnOp][]ssa.Value)
+			}
+			if p.staticInitInstrs == nil {
+				p.staticInitInstrs = make(map[ssa.Instruction]none)
+			}
+			p.initStructLoads[load] = fields
+			for _, instr := range elided {
+				p.staticInitInstrs[instr] = none{}
+			}
+		}
+	}
+}
+
+// initStructValue accepts a block-local, non-addressable struct temporary
+// with one whole-value read after its direct field stores. The original
+// SSA computations of the stored values remain in place.
+func initStructValue(alloc *ssa.Alloc, typ *types.Struct, order map[ssa.Instruction]int) (*ssa.UnOp, []ssa.Value, []ssa.Instruction) {
+	refs := alloc.Referrers()
+	if refs == nil {
+		return nil, nil, nil
+	}
+	var load *ssa.UnOp
+	fields := make([]ssa.Value, typ.NumFields())
+	elided := []ssa.Instruction{alloc}
+	lastStore := order[alloc]
+	for _, ref := range *refs {
+		if ref.Block() != alloc.Block() {
+			return nil, nil, nil
+		}
+		switch ref := ref.(type) {
+		case *ssa.UnOp:
+			if load != nil || ref.Op != token.MUL || ref.X != alloc {
+				return nil, nil, nil
+			}
+			load = ref
+		case *ssa.FieldAddr:
+			i := ref.Field
+			uses := ref.Referrers()
+			if ref.X != alloc || fields[i] != nil || uses == nil || len(*uses) != 1 {
+				return nil, nil, nil
+			}
+			store, ok := (*uses)[0].(*ssa.Store)
+			if !ok || store.Block() != alloc.Block() || store.Addr != ref {
+				return nil, nil, nil
+			}
+			fields[i] = store.Val
+			elided = append(elided, ref, store)
+			lastStore = max(lastStore, order[store])
+		default:
+			return nil, nil, nil
+		}
+	}
+	if load == nil || order[load] <= lastStore {
+		return nil, nil, nil
+	}
+	return load, fields, elided
+}

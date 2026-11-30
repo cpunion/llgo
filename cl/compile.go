@@ -224,6 +224,7 @@ type context struct {
 	staticGlobalInits map[*ssa.Global]llssa.Expr
 	staticInitStores  map[*ssa.Store]none
 	staticInitInstrs  map[ssa.Instruction]none
+	initStructLoads   map[*ssa.UnOp][]ssa.Value
 	locality          localityLowering
 
 	coroV2Analyzer      *corov2.Analyzer
@@ -2285,6 +2286,19 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			ret = b.BinOp(v.Op, x, y)
 		}
 	case *ssa.UnOp:
+		if fields, ok := p.initStructLoads[v]; ok {
+			t := p.type_(v.Type(), llssa.InGo)
+			values := make([]llssa.Expr, len(fields))
+			for i, field := range fields {
+				if field == nil {
+					values[i] = p.prog.Zero(p.prog.Field(t, i))
+				} else {
+					values[i] = p.compileValue(b, field)
+				}
+			}
+			ret = b.Aggregate(t, values...)
+			break
+		}
 		if v.Op == token.MUL {
 			if pos, ok := p.recvNilDerefChecks[v]; ok {
 				p.recordPanicSite(b, pos)
@@ -3799,6 +3813,7 @@ func processPkg(ctx *context, ret llssa.Package, pkg *ssa.Package) {
 	}
 
 	ctx.collectStaticGlobalInits(pkg)
+	ctx.collectInitStructValues(pkg)
 	ctx.collectCoroV2UnsafeGlobalAddrs(pkg)
 
 	members := make([]*namedMember, 0, len(pkg.Members))
