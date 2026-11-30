@@ -356,6 +356,15 @@ func (b Builder) BytesToStringView(t Type, x Expr) Expr {
 	return b.aggregateValue(b.Prog.rawType(t.raw.Type), data.impl, size.impl)
 }
 
+// Mul64 returns the high and low halves of the unsigned 128-bit product.
+func (b Builder) Mul64(t Type, x, y Expr) Expr {
+	wide := b.Prog.ctx.IntType(128)
+	word := b.Prog.Uint64().ll
+	product := b.impl.CreateMul(b.impl.CreateZExt(x.impl, wide, ""), b.impl.CreateZExt(y.impl, wide, ""), "")
+	high := b.impl.CreateLShr(product, llvm.ConstInt(wide, 64, false), "")
+	return b.aggregateValue(t, b.impl.CreateTrunc(high, word, ""), b.impl.CreateTrunc(product, word, ""))
+}
+
 // unsafeSlice(data *T, size, cap int) []T
 func (b Builder) unsafeSlice(data Expr, size, cap llvm.Value) Expr {
 	prog := b.Prog

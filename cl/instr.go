@@ -519,6 +519,28 @@ func (p *context) tryDarwinSyscall3(b llssa.Builder, fn *ssa.Function, call *ssa
 	return llssa.MakeRawExpr(result.LLVMValue(), p.type_(call.Signature().Results(), llssa.InGo)), true
 }
 
+func (p *context) tryMul64(b llssa.Builder, fn *ssa.Function, call *ssa.CallCommon) (llssa.Expr, bool) {
+	arch := p.prog.Target().GOARCH
+	if (arch != "arm64" && arch != "amd64") || fn.Name() != "Mul64" || fn.Pkg == nil ||
+		fn.Pkg.Pkg == nil || fn.Synthetic != "" || len(call.Args) != 2 {
+		return llssa.Nil, false
+	}
+	switch fn.Pkg.Pkg.Path() {
+	case "math/bits", llssa.PkgRuntime + "/math":
+	default:
+		return llssa.Nil, false
+	}
+	results := fn.Signature.Results()
+	word := types.Typ[types.Uint64]
+	if call.Args[0].Type() != word || call.Args[1].Type() != word || results.Len() != 2 ||
+		results.At(0).Type() != word || results.At(1).Type() != word {
+		return llssa.Nil, false
+	}
+	x := p.compileValue(b, call.Args[0])
+	y := p.compileValue(b, call.Args[1])
+	return b.Mul64(p.type_(results, llssa.InGo), x, y), true
+}
+
 // Darwin syscall trampoline remap rationale:
 // - open/openat/fcntl/ioctl: avoid varargs/ABI width mismatches when calling through llgo.syscall.
 // - fdopendir/readdir_r (plus closedir for call-chain consistency): avoid darwin/amd64 INODE64 symbol-name mismatches.
@@ -2646,6 +2668,11 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 		args := p.compileValues(b, args, kind)
 		ret = p.emitDo(b, act, ds, false, llssa.Builtin(fn), llssa.Builder.Call, args...)
 	case *ssa.Function:
+		if act == llssa.Call {
+			if product, handled := p.tryMul64(b, cv, call); handled {
+				return product
+			}
+		}
 		if p.coroV2Enabled() && act == llssa.Call {
 			if fixed, handled := p.tryDarwinSyscall3(b, cv, call); handled {
 				return fixed

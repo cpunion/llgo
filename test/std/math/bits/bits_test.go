@@ -311,8 +311,17 @@ func TestMulProducesHiLo(t *testing.T) {
 	if hi, lo := bits.Mul32(0xFFFFFFFF, 0x10); uint64(hi)<<32|uint64(lo) != uint64(0xFFFFFFFF)*0x10 {
 		t.Fatalf("Mul32 incorrect hi=%d lo=%d", hi, lo)
 	}
-	if hi, lo := bits.Mul64(0xFFFFFFFFFFFFFFFF, 2); hi != 1 || lo != 0xFFFFFFFFFFFFFFFE {
-		t.Fatalf("Mul64 hi=%d lo=%d", hi, lo)
+	const max = ^uint64(0)
+	for _, tt := range []struct{ x, y, hi, lo uint64 }{
+		{0, max, 0, 0},
+		{max, 2, 1, max - 1},
+		{max, max, max - 1, 1},
+		{1 << 63, 1 << 63, 1 << 62, 0},
+		{1<<32 + 1, 1<<32 + 1, 1, 1<<33 + 1},
+	} {
+		if hi, lo := bits.Mul64(tt.x, tt.y); hi != tt.hi || lo != tt.lo {
+			t.Fatalf("Mul64(%x, %x) = (%x, %x), want (%x, %x)", tt.x, tt.y, hi, lo, tt.hi, tt.lo)
+		}
 	}
 }
 
