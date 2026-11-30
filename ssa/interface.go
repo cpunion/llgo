@@ -44,6 +44,49 @@ func (b Builder) newItab(tintf, typ Expr) Expr {
 	return b.Call(b.Pkg.rtFunc("NewItab"), tintf, typ)
 }
 
+type itabCacheKey struct {
+	inter, concrete llvm.Value
+}
+
+// cachedConcreteItab caches the runtime's canonical itab for a statically
+// known conversion. Concurrent misses can all publish the same pointer.
+func (b Builder) cachedConcreteItab(tintf, typ Expr) Expr {
+	prog := b.Prog
+	tabTy := prog.Pointer(prog.rtType("Itab"))
+	key := itabCacheKey{tintf.impl, typ.impl}
+	cache := b.Pkg.concreteItabCaches[key]
+	if cache.IsNil() {
+		if b.Pkg.concreteItabCaches == nil {
+			b.Pkg.concreteItabCaches = make(map[itabCacheKey]llvm.Value)
+		}
+		cache = llvm.AddGlobal(b.Pkg.mod, tabTy.ll, "llgo.itab.cache")
+		cache.SetInitializer(llvm.ConstNull(tabTy.ll))
+		cache.SetLinkage(llvm.PrivateLinkage)
+		cache.SetAlignment(prog.PointerSize())
+		b.Pkg.concreteItabCaches[key] = cache
+	}
+
+	loaded := b.impl.CreateLoad(tabTy.ll, cache, "")
+	loaded.SetOrdering(llvm.AtomicOrderingAcquire)
+	loaded.SetAlignment(prog.PointerSize())
+	orig := b.impl.GetInsertBlock()
+	missing := b.impl.CreateICmp(llvm.IntEQ, loaded, llvm.ConstNull(tabTy.ll), "")
+	blks := b.Func.MakeBlocks(2)
+	b.If(Expr{missing, prog.Bool()}, blks[0], blks[1])
+	b.SetBlockEx(blks[0], AtEnd, false)
+	tab := b.newItab(tintf, typ)
+	publish := b.impl.CreateStore(tab.impl, cache)
+	publish.SetOrdering(llvm.AtomicOrderingRelease)
+	publish.SetAlignment(prog.PointerSize())
+	filled := b.impl.GetInsertBlock()
+	b.Jump(blks[1])
+	b.SetBlockEx(blks[1], AtEnd, false)
+	result := b.impl.CreatePHI(tabTy.ll, "")
+	result.AddIncoming([]llvm.Value{loaded, tab.impl}, []llvm.BasicBlock{orig, filled})
+	b.blk.last = blks[1].last
+	return Expr{result, tabTy}
+}
+
 func (b Builder) staticItab(rawIntf *types.Interface, concrete types.Type, tintf, typ Expr) (Expr, bool) {
 	prog := b.Prog
 	if !prog.enableGoGlobalDCE || !prog.enableLTOPluginMarker ||
@@ -129,6 +172,12 @@ func (b Builder) unsafeInterface(rawIntf *types.Interface, concrete types.Type, 
 	// share the runtime's canonical itab pointer. Every template disappears
 	// before GlobalDCE.
 	b.staticItab(rawIntf, concrete, tintf, t)
+	if b.Prog.CoroV2Enabled() && b.Prog.target.Target == "" &&
+		b.Prog.PointerSize() == 8 && concrete != nil && b.blk != nil &&
+		!tintf.impl.IsAConstant().IsNil() && !t.impl.IsAConstant().IsNil() {
+		tab := b.cachedConcreteItab(tintf, t)
+		return b.unsafeIface(tab.impl, data)
+	}
 	itab := b.newItab(tintf, t)
 	return b.unsafeIface(itab.impl, data)
 }

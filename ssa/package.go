@@ -953,10 +953,10 @@ type aPackage struct {
 	cu         CompilationUnit
 	glbDbgVars map[Expr]bool
 
-	vars   map[string]Global
-	fns    map[string]Function
-	pyobjs map[string]PyObjRef
-	pymods map[string]Global
+	vars       map[string]Global
+	fns        map[string]Function
+	pyobjs     map[string]PyObjRef
+	pymods     map[string]Global
 	strs       map[string]llvm.Value
 	goStrs     map[string]llvm.Value
 	coroV2Strs map[string]llvm.Value
@@ -978,6 +978,7 @@ type aPackage struct {
 	llvmUsedValues []llvm.Value
 
 	abiTypeFakeUseCache map[llvm.Value][]llvm.Value
+	concreteItabCaches  map[itabCacheKey]llvm.Value
 }
 
 type none struct{}
