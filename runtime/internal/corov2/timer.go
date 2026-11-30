@@ -61,8 +61,11 @@ func (h *timerHeap) remove(t *Timer) bool {
 	t.heapIdx = -1
 	t.active = false
 	if idx < len(h.items) {
-		h.siftUp(idx)
-		h.siftDown(idx)
+		if idx > 0 && h.items[idx].deadline < h.items[(idx-1)/2].deadline {
+			h.siftUp(idx)
+		} else {
+			h.siftDown(idx)
+		}
 	}
 	return true
 }
@@ -77,39 +80,55 @@ func (h *timerHeap) pop() *Timer {
 }
 
 func (h *timerHeap) siftUp(i int) {
+	items := h.items
+	t := items[i]
+	deadline := t.deadline
+	start := i
 	for i > 0 {
 		p := (i - 1) / 2
-		if h.items[i].deadline >= h.items[p].deadline {
+		parent := items[p]
+		if deadline >= parent.deadline {
 			break
 		}
-		h.swap(i, p)
+		items[i] = parent
+		parent.heapIdx = i
 		i = p
+	}
+	if i != start {
+		items[i] = t
+		t.heapIdx = i
 	}
 }
 
 func (h *timerHeap) siftDown(i int) {
-	n := len(h.items)
+	items := h.items
+	t := items[i]
+	deadline := t.deadline
+	start := i
 	for {
 		l := 2*i + 1
-		if l >= n {
+		if l >= len(items) {
 			break
 		}
+		child := items[l]
 		smallest := l
-		if r := l + 1; r < n && h.items[r].deadline < h.items[l].deadline {
-			smallest = r
+		if r := l + 1; r < len(items) {
+			right := items[r]
+			if right.deadline < child.deadline {
+				child, smallest = right, r
+			}
 		}
-		if h.items[i].deadline <= h.items[smallest].deadline {
+		if deadline <= child.deadline {
 			break
 		}
-		h.swap(i, smallest)
+		items[i] = child
+		child.heapIdx = i
 		i = smallest
 	}
-}
-
-func (h *timerHeap) swap(i, j int) {
-	h.items[i], h.items[j] = h.items[j], h.items[i]
-	h.items[i].heapIdx = i
-	h.items[j].heapIdx = j
+	if i != start {
+		items[i] = t
+		t.heapIdx = i
+	}
 }
 
 // StartSleep arms g to park until durationNs elapses. Returns true if durationNs <= 0
