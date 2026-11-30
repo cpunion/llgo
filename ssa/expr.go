@@ -356,6 +356,17 @@ func (b Builder) BytesToStringView(t Type, x Expr) Expr {
 	return b.aggregateValue(b.Prog.rawType(t.raw.Type), data.impl, size.impl)
 }
 
+// StringToBytesWithLocalCopy supplies local storage for a short string copy.
+// The caller must prove the byte slice cannot outlive the buffer.
+func (b Builder) StringToBytesWithLocalCopy(t Type, x Expr) Expr {
+	prog := b.Prog
+	typ := prog.rawType(types.NewArray(types.Typ[types.Byte], 16))
+	slot := b.Func.coroV2.EntryAlloca(typ.ll, "")
+	arg := Expr{slot, prog.Pointer(typ)}
+	ret := b.InlineCall(b.Pkg.rtFunc("StringToBytesWithLocal"), x, arg)
+	return Expr{ret.impl, t}
+}
+
 // Mul64 returns the high and low halves of the unsigned 128-bit product.
 func (b Builder) Mul64(t Type, x, y Expr) Expr {
 	wide := b.Prog.ctx.IntType(128)

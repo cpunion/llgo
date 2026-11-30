@@ -2475,6 +2475,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			ret = b.BytesToStringView(lltyp, x)
 			break
 		}
+		if p.canUseLocalStringToBytesCopy(v) {
+			ret = b.StringToBytesWithLocalCopy(lltyp, x)
+			break
+		}
 		ret = b.Convert(lltyp, x)
 	case *ssa.FieldAddr:
 		x := p.compileValue(b, v.X)
@@ -2680,6 +2684,27 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	}
 	p.bvals[iv] = ret
 	return ret
+}
+
+// Keep one bounded array per conversion in a full coroutine. Its slice cannot
+// escape to a borrower that may suspend or to a subsequent loop iteration.
+func (p *context) canUseLocalStringToBytesCopy(v *ssa.Convert) bool {
+	st := p.coroV2
+	if st == nil || st.coro == nil || st.tailOnly || st.fastBlks != nil ||
+		p.prog.Target().Target != "" || p.prog.Target().GOARCH == "wasm" {
+		return false
+	}
+	src, ok := v.X.Type().Underlying().(*types.Basic)
+	if !ok || src.Kind() != types.String {
+		return false
+	}
+	t, ok := v.Type().Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	elem, ok := t.Elem().Underlying().(*types.Basic)
+	return ok && elem.Kind() == types.Byte && !isBlockInLoop(v.Block()) &&
+		p.coroV2ValueDoesNotEscape(v, 0, false)
 }
 
 // isEffectfulArrayPointerDeref reports whether v is an array dereference that
