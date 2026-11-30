@@ -158,7 +158,7 @@ retry:
 		return nil
 	}
 
-	var head, tail *G
+	var ready netpollReadyBatch
 	for i := 0; i < int(n); i++ {
 		ev := &o.events[i]
 		if ev.Filter == kqEvfiltUser {
@@ -182,8 +182,8 @@ retry:
 			}
 		}
 		if wakeR || wakeW {
-			head, tail = np.ready(pd, wakeR, wakeW, head, tail)
+			ready.ready(pd, wakeR, wakeW)
 		}
 	}
-	return head
+	return ready.finish(np)
 }

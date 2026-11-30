@@ -117,7 +117,7 @@ retry:
 		return nil
 	}
 
-	var head, tail *G
+	var ready netpollReadyBatch
 	for i := 0; i < int(n); i++ {
 		ev := &o.events[i]
 		data := ev.getData()
@@ -131,8 +131,8 @@ retry:
 		wakeR := ev.events&(epIn|epRdHup|epHup|epErr) != 0
 		wakeW := ev.events&(epOut|epHup|epErr) != 0
 		if wakeR || wakeW {
-			head, tail = np.ready(pd, wakeR, wakeW, head, tail)
+			ready.ready(pd, wakeR, wakeW)
 		}
 	}
-	return head
+	return ready.finish(np)
 }

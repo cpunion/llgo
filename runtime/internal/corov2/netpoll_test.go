@@ -2,6 +2,23 @@ package corov2
 
 import "testing"
 
+func TestNetpollBatchCountsWakesBeforeParkCommit(t *testing.T) {
+	np := &Netpoller{waiters: 4}
+	beforePark := &G{parkState: parkArmed}
+	first, second := &G{parkState: parked}, &G{parkState: parked}
+	var batch netpollReadyBatch
+	batch.add(beforePark)
+	batch.add(first)
+	batch.add(nil)
+	batch.add(second)
+	if got := batch.finish(np); got != first || first.next != second || second.next != nil {
+		t.Fatal("the poll batch lost FIFO order or returned an unparked goroutine")
+	}
+	if atomicLoadU32(&beforePark.parkState) != parkWoken || atomicLoadI64(&np.waiters) != 1 {
+		t.Fatal("the batch missed a wake before park commit or miscounted its waiters")
+	}
+}
+
 func TestNetpollExtendsDeadlineWithoutMovingTimer(t *testing.T) {
 	now := int64(100)
 	sched := NewScheduler(1, Hooks{NowNs: func() int64 { return now }})

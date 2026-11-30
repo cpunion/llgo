@@ -196,8 +196,8 @@ func (np *Netpoller) Unblock(pd *PollDesc) {
 }
 
 func (np *Netpoller) unblockWaiters(pd *PollDesc) {
-	rg := np.unblockSlot(&pd.rg, false)
-	wg := np.unblockSlot(&pd.wg, false)
+	rg := np.unblockWaiter(&pd.rg)
+	wg := np.unblockWaiter(&pd.wg)
 	if rg != nil {
 		np.sched.Ready(rg, nil)
 	}
@@ -406,7 +406,7 @@ func (np *Netpoller) setDeadlineLocked(pd *PollDesc, mode int, abs int64) *G {
 	} else {
 		np.sched.StopTimer(timer)
 		if abs < 0 {
-			return np.unblockSlot(waiter, false)
+			return np.unblockWaiter(waiter)
 		}
 	}
 	return nil
@@ -425,7 +425,7 @@ func (np *Netpoller) deadlineFired(pd *PollDesc, seq uintptr, isRead bool) {
 			np.sched.ScheduleInlineTimerArg(timer, deadline, 0, callback, unsafe.Pointer(pd), seq)
 		} else {
 			atomicStoreI64(d, -1)
-			woken = np.unblockSlot(waiter, false)
+			woken = np.unblockWaiter(waiter)
 		}
 	}
 	pd.mu.unlock()
@@ -434,7 +434,7 @@ func (np *Netpoller) deadlineFired(pd *PollDesc, seq uintptr, isRead bool) {
 	}
 }
 
-func (np *Netpoller) unblockSlot(gpp *uintptr, ioready bool) *G {
+func unblockPollSlot(gpp *uintptr, ioready bool) *G {
 	for {
 		old := atomicLoadUptr(gpp)
 		if old == pdReady {
@@ -452,42 +452,59 @@ func (np *Netpoller) unblockSlot(gpp *uintptr, ioready bool) *G {
 			if old == pdWait || old == pdNil {
 				return nil
 			}
-			atomicAddI64(&np.waiters, -1)
 			return (*G)(unsafe.Pointer(old))
 		}
 	}
 }
 
-func (np *Netpoller) ready(pd *PollDesc, wakeR, wakeW bool, head, tail *G) (*G, *G) {
-	if pd == nil {
-		return head, tail
+func (np *Netpoller) unblockWaiter(slot *uintptr) *G {
+	g := unblockPollSlot(slot, false)
+	if g != nil {
+		atomicAddI64(&np.waiters, -1)
 	}
-	if wakeR {
-		if g := np.unblockSlot(&pd.rg, true); g != nil {
-			// Coordinate with the 2-phase park FSM so we never run g before its
-			// caller chain finishes unwinding into commitPark.
-			if atomicSwapU32(&g.parkState, parkWoken) == parked {
-				head, tail = appendReadyG(g, head, tail)
-			}
-		}
-	}
-	if wakeW {
-		if g := np.unblockSlot(&pd.wg, true); g != nil {
-			if atomicSwapU32(&g.parkState, parkWoken) == parked {
-				head, tail = appendReadyG(g, head, tail)
-			}
-		}
-	}
-	return head, tail
+	return g
 }
 
-func appendReadyG(g, head, tail *G) (*G, *G) {
-	g.next = nil
-	if tail == nil {
-		return g, g
+type netpollReadyBatch struct {
+	head, tail *G
+	removed    int64
+}
+
+func (b *netpollReadyBatch) add(g *G) {
+	if g == nil {
+		return
 	}
-	tail.next = g
-	return head, g
+	b.removed++
+	// A G still unwinding observes parkWoken at commitPark and reschedules
+	// itself. The batch owns only the Gs that have finished parking.
+	if atomicSwapU32(&g.parkState, parkWoken) != parked {
+		return
+	}
+	g.next = nil
+	if b.tail == nil {
+		b.head = g
+	} else {
+		b.tail.next = g
+	}
+	b.tail = g
+}
+
+func (b *netpollReadyBatch) ready(pd *PollDesc, wakeR, wakeW bool) {
+	if wakeR {
+		b.add(unblockPollSlot(&pd.rg, true))
+	}
+	if wakeW {
+		b.add(unblockPollSlot(&pd.wg, true))
+	}
+}
+
+func (b *netpollReadyBatch) finish(np *Netpoller) *G {
+	// Until Poll returns, the sole poller owns the removed waiters. An
+	// overlapping WaitStart can rely on it to check again for I/O.
+	if b.removed != 0 {
+		atomicAddI64(&np.waiters, -b.removed)
+	}
+	return b.head
 }
 
 // Poll polls OS I/O events. delayNs == 0 is non-blocking; > 0 waits up to
