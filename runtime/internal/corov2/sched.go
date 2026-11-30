@@ -589,14 +589,14 @@ func (s *Scheduler) popGlobalLocked(p *P) *G {
 	}
 	first := s.globalHead
 	s.globalHead = first.next
-	if s.globalHead == nil {
-		s.globalTail = nil
-	}
 	first.next = nil
 	s.globalLen--
 
-	// Batch-transfer a few additional global Gs to p's local ring to amortize lock.
-	if p != nil && s.globalLen > 0 {
+	// Transfer only the global Gs that fit locally. Keep the remaining
+	// entries linked in place so the next worker can take them in order.
+	if p != nil && s.globalLen > 0 && atomicLoadU32(&p.ringCount) < localRunqCap {
+		p.mu.lock()
+		space := int(localRunqCap - (p.tail - p.head))
 		n := s.globalLen/len(s.ps) + 1
 		if n > localRunqCap/2 {
 			n = localRunqCap / 2
@@ -604,34 +604,22 @@ func (s *Scheduler) popGlobalLocked(p *P) *G {
 		if n > s.globalLen {
 			n = s.globalLen
 		}
-		var batch [localRunqCap / 2]*G
+		if n > space {
+			n = space
+		}
 		for i := 0; i < n; i++ {
 			item := s.globalHead
 			s.globalHead = item.next
 			item.next = nil
-			batch[i] = item
-			s.globalLen--
+			p.ring[p.tail%localRunqCap] = item
+			p.tail++
 		}
-		if s.globalHead == nil {
-			s.globalTail = nil
-		}
-		p.mu.lock()
-		for i := 0; i < n; i++ {
-			if p.tail-p.head < localRunqCap {
-				p.ring[p.tail%localRunqCap] = batch[i]
-				p.tail++
-			} else {
-				// Put remainder back if ring filled concurrently.
-				batch[i].next = s.globalHead
-				s.globalHead = batch[i]
-				if s.globalTail == nil {
-					s.globalTail = batch[i]
-				}
-				s.globalLen++
-			}
-		}
+		s.globalLen -= n
 		atomicStoreU32(&p.ringCount, p.tail-p.head)
 		p.mu.unlock()
+	}
+	if s.globalHead == nil {
+		s.globalTail = nil
 	}
 	atomicStoreI64(&s.globalCount, int64(s.globalLen))
 	return first
