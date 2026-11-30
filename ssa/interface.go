@@ -96,6 +96,79 @@ func (b Builder) cachedConcreteItab(tintf, typ Expr) Expr {
 	return Expr{result, tabTy}
 }
 
+// cachedDynamicItab emits a lock-free 1-entry per-callsite *Itab inline cache
+// for dynamic interface conversions/assertions targeting a statically known
+// non-empty interface tintf. Because each canonical *Itab embeds its immutable
+// concrete _type at field 1, publishing a single *Itab pointer with release
+// and reading with acquire is race-free with zero torn reads.
+func (b Builder) cachedDynamicItab(tintf, tx Expr, tryOnly bool) Expr {
+	prog := b.Prog
+	tabStructTy := prog.rtType("Itab")
+	tabTy := prog.Pointer(tabStructTy)
+	abiTypePtr := prog.AbiTypePtr()
+
+	cache := llvm.AddGlobal(b.Pkg.mod, tabTy.ll, "llgo.dynitab.cache")
+	cache.SetInitializer(llvm.ConstNull(tabTy.ll))
+	cache.SetLinkage(llvm.PrivateLinkage)
+	cache.SetAlignment(prog.PointerSize())
+
+	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
+
+	cached := b.impl.CreateLoad(tabTy.ll, cache, "")
+	cached.SetOrdering(llvm.AtomicOrderingAcquire)
+	cached.SetAlignment(prog.PointerSize())
+	hasCached := b.impl.CreateICmp(llvm.IntNE, cached, llvm.ConstNull(tabTy.ll), "")
+
+	blks := b.Func.MakeBlocks(4) // 0: check, 1: miss, 2: store, 3: done
+	b.If(Expr{hasCached, prog.Bool()}, blks[0], blks[1])
+
+	b.SetBlockEx(blks[0], AtEnd, false)
+	typeFieldPtr := b.impl.CreateInBoundsGEP(
+		tabStructTy.ll, cached,
+		[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(1, prog.Int32()).impl}, "",
+	)
+	cachedTyp := b.impl.CreateLoad(abiTypePtr.ll, typeFieldPtr, "")
+	hit := b.impl.CreateICmp(llvm.IntEQ, cachedTyp, tx.impl, "")
+	checkBlk := b.impl.GetInsertBlock()
+	b.If(Expr{hit, prog.Bool()}, blks[3], blks[1])
+
+	b.SetBlockEx(blks[1], AtEnd, false)
+	var tab Expr
+	if tryOnly {
+		tab = b.Call(b.Pkg.rtFunc("TryItab"), tintf, tx)
+	} else {
+		tab = b.newItab(tintf, tx)
+	}
+	nonNull := b.impl.CreateICmp(llvm.IntNE, tab.impl, llvm.ConstNull(tabTy.ll), "")
+	missBlk := b.impl.GetInsertBlock()
+	b.If(Expr{nonNull, prog.Bool()}, blks[2], blks[3])
+
+	b.SetBlockEx(blks[2], AtEnd, false)
+	publish := b.impl.CreateStore(tab.impl, cache)
+	publish.SetOrdering(llvm.AtomicOrderingRelease)
+	publish.SetAlignment(prog.PointerSize())
+	storeBlk := b.impl.GetInsertBlock()
+	b.Jump(blks[3])
+
+	b.SetBlockEx(blks[3], AtEnd, false)
+	result := b.impl.CreatePHI(tabTy.ll, "")
+	result.AddIncoming(
+		[]llvm.Value{cached, llvm.ConstNull(tabTy.ll), tab.impl},
+		[]llvm.BasicBlock{checkBlk, missBlk, storeBlk},
+	)
+	if updateTail {
+		b.blk.last = blks[3].last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
+	return Expr{result, tabTy}
+}
+
 func (b Builder) staticItab(rawIntf *types.Interface, concrete types.Type, tintf, typ Expr) (Expr, bool) {
 	prog := b.Prog
 	if !prog.enableGoGlobalDCE || !prog.enableLTOPluginMarker ||
@@ -182,10 +255,15 @@ func (b Builder) unsafeInterface(rawIntf *types.Interface, concrete types.Type, 
 	// before GlobalDCE.
 	b.staticItab(rawIntf, concrete, tintf, t)
 	if b.Prog.CoroV2Enabled() && b.Prog.target.Target == "" &&
-		b.Prog.PointerSize() == 8 && concrete != nil && b.blk != nil &&
-		!tintf.impl.IsAConstant().IsNil() && !t.impl.IsAConstant().IsNil() {
-		tab := b.cachedConcreteItab(tintf, t)
-		return b.unsafeIface(tab.impl, data)
+		b.Prog.PointerSize() == 8 && b.blk != nil && !tintf.impl.IsAConstant().IsNil() {
+		if concrete != nil && !t.impl.IsAConstant().IsNil() {
+			tab := b.cachedConcreteItab(tintf, t)
+			return b.unsafeIface(tab.impl, data)
+		}
+		if concrete == nil {
+			tab := b.cachedDynamicItab(tintf, t, false)
+			return b.unsafeIface(tab.impl, data)
+		}
 	}
 	itab := b.newItab(tintf, t)
 	return b.unsafeIface(itab.impl, data)
@@ -205,16 +283,23 @@ func iMethodOf(rawIntf *types.Interface, method *types.Func) int {
 
 // Imethod returns closure of an interface method.
 func (b Builder) Imethod(intf Expr, method *types.Func) Expr {
-	return b.imethod(intf, method, false)
+	return b.imethod(intf, method, false, false)
+}
+
+// ImethodLocal returns a transient interface method invocation pair for a
+// direct non-escaping coroutine call, boxing single-word direct values in a
+// shared coroutine-frame slot instead of allocating on the heap.
+func (b Builder) ImethodLocal(intf Expr, method *types.Func) Expr {
+	return b.imethod(intf, method, false, true)
 }
 
 // ImethodWithRecoverToken returns an interface method invocation whose code
 // pointer may also be used as recover-frame bookkeeping data.
 func (b Builder) ImethodWithRecoverToken(intf Expr, method *types.Func) Expr {
-	return b.imethod(intf, method, true)
+	return b.imethod(intf, method, true, false)
 }
 
-func (b Builder) imethod(intf Expr, method *types.Func, recoverToken bool) Expr {
+func (b Builder) imethod(intf Expr, method *types.Func, recoverToken bool, localSlot bool) Expr {
 	prog := b.Prog
 	intfType := types.Unalias(intf.raw.Type)
 	patchedIntfType := prog.patch(intfType)
@@ -239,7 +324,12 @@ func (b Builder) imethod(intf Expr, method *types.Func, recoverToken bool) Expr 
 	if prog.CoroV2Enabled() {
 		itab = Expr{b.faceItab(impl), prog.VoidPtrPtr()}
 		b.AssertNilDeref(itab)
-		data = b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
+		if localSlot && b.Func != nil && b.Func.coroV2 != nil {
+			slot := Expr{b.Func.coroV2.IfaceDataSlot(), prog.VoidPtrPtr()}
+			data = b.InlineCall(b.Pkg.rtFunc("IfacePtrDataLocal"), intf, slot)
+		} else {
+			data = b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
+		}
 	} else {
 		data = b.InlineCall(b.Pkg.rtFunc("IfacePtrData"), intf)
 		itab = Expr{b.faceItab(impl), prog.VoidPtrPtr()}
@@ -514,8 +604,15 @@ func (b Builder) TypeAssert(x Expr, assertedTyp Type, commaOk bool) Expr {
 		val = func() Expr { return x }
 	} else {
 		if rawIntf, ok := assertedTyp.raw.Type.Underlying().(*types.Interface); ok {
-			eq = b.InlineCall(b.Pkg.rtFunc("Implements"), tabi, tx)
-			val = func() Expr { return Expr{b.unsafeInterface(rawIntf, nil, tx, b.faceData(x.impl)), assertedTyp} }
+			if b.Prog.CoroV2Enabled() && b.Prog.target.Target == "" &&
+				b.Prog.PointerSize() == 8 && b.blk != nil && !rawIntf.Empty() && !tabi.impl.IsAConstant().IsNil() {
+				tab := b.cachedDynamicItab(tabi, tx, true)
+				eq = Expr{b.impl.CreateICmp(llvm.IntNE, tab.impl, llvm.ConstNull(tab.ll), ""), b.Prog.Bool()}
+				val = func() Expr { return Expr{b.unsafeIface(tab.impl, b.faceData(x.impl)), assertedTyp} }
+			} else {
+				eq = b.InlineCall(b.Pkg.rtFunc("Implements"), tabi, tx)
+				val = func() Expr { return Expr{b.unsafeInterface(rawIntf, nil, tx, b.faceData(x.impl)), assertedTyp} }
+			}
 		} else if assertedTyp.kind == vkClosure {
 			eq = b.InlineCall(b.Pkg.rtFunc("MatchesClosure"), tabi, tx)
 			val = func() Expr { return b.valFromData(assertedTyp, b.faceData(x.impl)) }

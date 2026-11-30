@@ -577,6 +577,7 @@ func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 // IsLeafLoopPlainPkg reports whether bounded non-suspending leaf loops in
 // pkgPath may stay Plain without cooperative preemption checks.
 func IsLeafLoopPlainPkg(pkgPath string) bool {
+	pkgPath = strings.TrimPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/lib/")
 	switch pkgPath {
 	case "sync", "internal/sync", "sync/atomic", "internal/synctest",
 		"internal/poll", "syscall", "os",
@@ -586,6 +587,9 @@ func IsLeafLoopPlainPkg(pkgPath string) bool {
 		"encoding/binary", "encoding/json", "encoding/base64", "encoding/hex",
 		"bufio", "math", "math/bits", "sort", "slices", "maps", "cmp",
 		"hash", "time", "net/netip", "net/textproto", "net/url",
+		"net/http", "net/http/internal", "net/http/internal/ascii", "net/http/httptrace",
+		"mime", "path", "reflect", "errors", "context",
+		"internal/reflectlite", "internal/godebug",
 		"internal/abi", "internal/cpu",
 		"vendor/golang.org/x/net/http/httpguts":
 		return true
@@ -768,6 +772,13 @@ func isNeverSuspendFunc(fn *ssa.Function) bool {
 	// fallback symbols using the Plain ABI.
 	if pkgPath == "internal/chacha8rand" && fn.Name() == "block_generic" {
 		return true
+	}
+	// Bounded finite-depth type-graph equality in reflect never suspends.
+	if strings.TrimPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/lib/") == "reflect" {
+		switch fn.Name() {
+		case "haveIdenticalType", "haveIdenticalUnderlyingType":
+			return true
+		}
 	}
 	return false
 }

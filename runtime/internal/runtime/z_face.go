@@ -175,6 +175,22 @@ func addItab(i *Itab) *Itab {
 	return i
 }
 
+// TryItab returns the canonical *Itab when typ implements non-empty interface
+// inter, or nil otherwise.
+func TryItab(inter *InterfaceType, typ *Type) *Itab {
+	if inter == nil || typ == nil || len(inter.Methods) == 0 {
+		return nil
+	}
+	if typ.Kind() == abi.Interface || typ.TFlag&abi.TFlagUncommon == 0 {
+		return nil
+	}
+	m := NewItab(inter, typ)
+	if m != nil && m.fun[0] != 0 {
+		return m
+	}
+	return nil
+}
+
 // NewItab returns a new itab.
 func NewItab(inter *InterfaceType, typ *Type) *Itab {
 	if typ == nil {
@@ -268,20 +284,22 @@ func IfacePtrData(i iface) unsafe.Pointer {
 	return i.data
 }
 
-func DirectIfaceData(typ *abi.Type) bool {
-	switch typ.Kind() {
-	case abi.Bool, abi.Int, abi.Int8, abi.Int16, abi.Int32, abi.Int64,
-		abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr,
-		abi.Float32, abi.Float64, abi.Array, abi.Struct,
-		// These are single-word values stored directly in iface.data.
-		// For interface method calls, non-pointer receivers still require a
-		// pointer to the stored word.
-		abi.Chan, abi.Func, abi.Map, abi.UnsafePointer:
-		if isDirectIface(typ) {
-			return true
-		}
+// IfacePtrDataLocal returns a receiver pointer for a direct non-escaping
+// interface method call, storing single-word direct values in caller-owned slot
+// instead of heap-allocating an 8-byte box.
+func IfacePtrDataLocal(i iface, slot *unsafe.Pointer) unsafe.Pointer {
+	if i.tab == nil {
+		panic(errorString("invalid memory address or nil pointer dereference"))
 	}
-	return false
+	if DirectIfaceData(i.tab._type) {
+		*slot = i.data
+		return unsafe.Pointer(slot)
+	}
+	return i.data
+}
+
+func DirectIfaceData(typ *abi.Type) bool {
+	return typ.Kind_&abi.KindDirectIface != 0 && typ.Kind() != abi.Pointer
 }
 
 // MatchesClosure reports whether the type V matches the closure type T for

@@ -23,6 +23,7 @@ package reflect
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
@@ -863,15 +864,35 @@ func TypeOf(i any) Type {
 	return toType(typ)
 }
 
-var namedFuncMap sync.Map // map[*abi.StructType]*abi.FuncType
+type reflectSpinLock struct {
+	state atomic.Uint32
+}
+
+func (l *reflectSpinLock) lock() {
+	for !l.state.CompareAndSwap(0, 1) {
+	}
+}
+
+func (l *reflectSpinLock) unlock() {
+	l.state.Store(0)
+}
+
+var namedFuncCache struct {
+	mu      reflectSpinLock
+	toFunc  map[*abi.StructType]*abi.FuncType
+	toClos  map[*abi.FuncType]*abi.StructType
+}
 
 func toFuncType(typ *abi.StructType) *abi.FuncType {
 	if !typ.HasName() {
 		return typ.Fields[0].Typ.FuncType()
 	}
-	if i, ok := namedFuncMap.Load(typ); ok {
-		return i.(*abi.FuncType)
+	namedFuncCache.mu.lock()
+	if existing := namedFuncCache.toFunc[typ]; existing != nil {
+		namedFuncCache.mu.unlock()
+		return existing
 	}
+	namedFuncCache.mu.unlock()
 	size := unsafe.Sizeof(abi.FuncType{})
 	u := typ.Uncommon()
 	if u != nil {
@@ -911,8 +932,19 @@ func toFuncType(typ *abi.StructType) *abi.FuncType {
 			*(*abi.Method)(telemPtr) = *(*abi.Method)(uelemPtr)
 		}
 	}
-	tt, _ := namedFuncMap.LoadOrStore(typ, t)
-	return tt.(*abi.FuncType)
+	namedFuncCache.mu.lock()
+	if existing := namedFuncCache.toFunc[typ]; existing != nil {
+		namedFuncCache.mu.unlock()
+		return existing
+	}
+	if namedFuncCache.toFunc == nil {
+		namedFuncCache.toFunc = make(map[*abi.StructType]*abi.FuncType)
+		namedFuncCache.toClos = make(map[*abi.FuncType]*abi.StructType)
+	}
+	namedFuncCache.toFunc[typ] = t
+	namedFuncCache.toClos[t] = typ
+	namedFuncCache.mu.unlock()
+	return t
 }
 
 func toClosureType(typ *abi.FuncType) *abi.StructType {
@@ -971,7 +1003,18 @@ func toClosureType(typ *abi.FuncType) *abi.StructType {
 			*(*abi.Method)(telemPtr) = *(*abi.Method)(uelemPtr)
 		}
 	}
-	namedFuncMap.Store(t, typ)
+	namedFuncCache.mu.lock()
+	if existing := namedFuncCache.toClos[typ]; existing != nil {
+		namedFuncCache.mu.unlock()
+		return existing
+	}
+	if namedFuncCache.toFunc == nil {
+		namedFuncCache.toFunc = make(map[*abi.StructType]*abi.FuncType)
+		namedFuncCache.toClos = make(map[*abi.FuncType]*abi.StructType)
+	}
+	namedFuncCache.toFunc[t] = typ
+	namedFuncCache.toClos[typ] = t
+	namedFuncCache.mu.unlock()
 	return t
 }
 
@@ -2289,24 +2332,16 @@ const (
 )
 
 var closureLookupCache struct {
-	sync.Mutex // Guards stores (but not loads) on m.
-
-	// m is a map[uint32][]*rtype keyed by the hash calculated in FuncOf.
-	// Elements of m are append-only and thus safe for concurrent reading.
-	m sync.Map
+	mu reflectSpinLock
+	m  map[uint32][]*abi.Type
 }
 
 // Struct returns a struct type.
 func closureOf(ftyp *abi.FuncType) *abi.Type {
 	if ftyp.HasName() {
-		var t *abi.StructType
-		namedFuncMap.Range(func(key interface{}, value interface{}) bool {
-			if value == ftyp {
-				t = key.(*abi.StructType)
-				return false
-			}
-			return true
-		})
+		namedFuncCache.mu.lock()
+		t := namedFuncCache.toClos[ftyp]
+		namedFuncCache.mu.unlock()
 		if t != nil {
 			return &t.Type
 		}
@@ -2360,33 +2395,27 @@ func closureOf(ftyp *abi.FuncType) *abi.Type {
 		Fields:   fields,
 	}
 
-	closureLookupCache.Lock()
-	defer closureLookupCache.Unlock()
-
-	// Look in cache.
-	if ts, ok := closureLookupCache.m.Load(hash); ok {
-		for _, t := range ts.([]*abi.Type) {
-			if haveIdenticalUnderlyingType(&st.Type, t, true) {
-				return t
-			}
+	closureLookupCache.mu.lock()
+	for _, t := range closureLookupCache.m[hash] {
+		if haveIdenticalUnderlyingType(&st.Type, t, true) {
+			closureLookupCache.mu.unlock()
+			return t
 		}
 	}
 
-	addToCache := func(tt *abi.Type) *abi.Type {
-		var rts []*abi.Type
-		if rti, ok := closureLookupCache.m.Load(hash); ok {
-			rts = rti.([]*abi.Type)
-		}
-		closureLookupCache.m.Store(hash, append(rts, tt))
-		return tt
-	}
-
+	result := &st.Type
 	for _, tt := range typesByString(str) {
 		if haveIdenticalUnderlyingType(&st.Type, tt, true) {
-			return addToCache(tt)
+			result = tt
+			break
 		}
 	}
-	return addToCache(&st.Type)
+	if closureLookupCache.m == nil {
+		closureLookupCache.m = make(map[uint32][]*abi.Type)
+	}
+	closureLookupCache.m[hash] = append(closureLookupCache.m[hash], result)
+	closureLookupCache.mu.unlock()
+	return result
 }
 
 func structStr(fields []abi.StructField) string {

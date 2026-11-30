@@ -356,6 +356,17 @@ func (b Builder) BytesToStringView(t Type, x Expr) Expr {
 	return b.aggregateValue(b.Prog.rawType(t.raw.Type), data.impl, size.impl)
 }
 
+// StringToBytesView reinterprets an immutable Go string as a non-owning
+// read-only []byte slice without copying. Callers must prove the slice is
+// never mutated, compared against nil, or escaped.
+func (b Builder) StringToBytesView(t Type, x Expr) Expr {
+	data := b.StringData(x)
+	size := b.StringLen(x)
+	ret := b.unsafeSlice(data, size.impl, size.impl)
+	ret.Type = t
+	return ret
+}
+
 // StringToBytesWithLocalCopy supplies local storage for a short string copy.
 // The caller must prove the byte slice cannot outlive the buffer.
 func (b Builder) StringToBytesWithLocalCopy(t Type, x Expr) Expr {
@@ -1469,6 +1480,16 @@ func (b Builder) PtrCast(t Type, x Expr) Expr {
 //	t0 = make closure anon@1.2 [x y z]
 //	t1 = make closure bound$(main.I).add [i]
 func (b Builder) MakeClosure(fn Expr, bindings []Expr) Expr {
+	return b.makeClosure(fn, bindings, false)
+}
+
+// MakeClosureLocal allocates a provably non-escaping closure environment in an
+// entry-block stack/coroutine-frame slot instead of on the GC heap.
+func (b Builder) MakeClosureLocal(fn Expr, bindings []Expr) Expr {
+	return b.makeClosure(fn, bindings, true)
+}
+
+func (b Builder) makeClosure(fn Expr, bindings []Expr, localEnv bool) Expr {
 	dbgInstrf("MakeClosure %v, %v\n", fn, bindings)
 	prog := b.Prog
 	sig := fn.raw.Type.(*types.Signature)
@@ -1488,6 +1509,11 @@ func (b Builder) MakeClosure(fn Expr, bindings []Expr) Expr {
 				// entry. Heap zero-sized allocations use the module-wide non-nil
 				// sentinel.
 				data = b.Alloc(tctx, true).impl
+			} else if localEnv {
+				slot := b.AllocEntry(tctx)
+				agg := b.aggregateValue(tctx, llvmFields(bindings, rawCtx, b)...)
+				b.Store(slot, agg)
+				data = slot.impl
 			} else {
 				data = b.aggregateAllocU(tctx, llvmFields(bindings, rawCtx, b)...)
 			}

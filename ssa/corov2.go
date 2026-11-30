@@ -191,6 +191,7 @@ type CoroV2Builder struct {
 	callResMaxSize  uint64
 	callResMaxAlign int
 	waiterSlot      llvm.Value // shared alloca coroV2WaiterStorageType for ChanSend/ChanRecv
+	ifaceDataSlot   llvm.Value // shared alloca ptr for direct-iface method call receiver boxing
 
 	allocaBlk  llvm.BasicBlock // function entry block where static allocas live
 	entryBlk   llvm.BasicBlock // block containing llvm.coro.id / alloc / begin
@@ -1318,6 +1319,15 @@ func (c *CoroV2Builder) EmitClearPendingRecover() {
 		llvm.ConstInt(b.Prog.tyInt32(), off, false),
 	}, "corov2.pendrec.ptr")
 	b.impl.CreateStore(llvm.ConstInt(i8Ty, 0, false), ptr)
+}
+
+// IfaceDataSlot returns a shared coroutine-frame pointer slot used to box
+// direct-iface receiver values across synchronous interface method calls.
+func (c *CoroV2Builder) IfaceDataSlot() llvm.Value {
+	if c.ifaceDataSlot.IsNil() {
+		c.ifaceDataSlot = c.EntryAlloca(c.b.Prog.tyVoidPtr(), "corov2.iface.data")
+	}
+	return c.ifaceDataSlot
 }
 
 // EntryAlloca inserts a static alloca at the very beginning of the function's
@@ -3008,7 +3018,7 @@ func (b Builder) shouldEmitCoroV2Invoke(fn Expr) bool {
 		switch short {
 		case "AllocZ", "AllocU", "AllocAtomicZ", "AllocAtomicU", "AllocRoot", "FreeRoot", "New", "NewArray",
 			"Sigsetjmp", "Setjmp",
-			"NewItab", "IfacePtrData", "strequal",
+			"NewItab", "TryItab", "IfacePtrData", "IfacePtrDataLocal", "strequal",
 			"memequal", "memequal0", "memequal8", "memequal16", "memequal32",
 			"memequal64", "memequal128", "memequalptr",
 			"PrintBool", "PrintByte", "PrintInt", "PrintUint", "PrintHex",

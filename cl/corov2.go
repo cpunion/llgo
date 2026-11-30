@@ -48,16 +48,21 @@ type coroV2FuncState struct {
 	tailBlocks   map[*ssa.BasicBlock]bool
 	preemptValue map[coroV2LatchValue]llssa.Expr
 
-	readonlyCaptured map[*ssa.Alloc]*ssa.Parameter
+	readonlyCaptured map[*ssa.Alloc]ssa.Value
 
 	// Lazy coroutine entry: when fastBlks != nil, fast-prefix blocks execute
 	// before llvm.coro.begin and return via EmitCoroV2TailReturn (zero frame!).
-	// Transitions into lazySlowEntry route through lazyEnterRaw (coro.begin).
-	fastBlks      []bool
-	lazySlowEntry *ssa.BasicBlock
-	lazyEnterRaw  llvm.BasicBlock
-	lazyEnterBlk  llssa.BasicBlock
-	fastLpadBlk   llvm.BasicBlock
+	// Transitions into lazySlowEntries route through lazyEnterRaw (coro.begin).
+	fastBlks        []bool
+	lazySlowEntries []*ssa.BasicBlock
+	lazySlowIdx     map[*ssa.BasicBlock]int
+	lazyTrampRaw    []llvm.BasicBlock
+	lazyTrampBlks   []llssa.BasicBlock
+	lazyFastDomAll  []bool
+	lazyCrossVal    map[ssa.Value]llssa.Expr
+	lazyEnterRaw    llvm.BasicBlock
+	lazyEnterBlk    llssa.BasicBlock
+	fastLpadBlk     llvm.BasicBlock
 
 	// Two-Phase Read-Only Fast-Path Wrapper: fn is a plain non-coroutine $async
 	// function executing an acyclic read-only guard -> pure commit fast DAG,
@@ -422,7 +427,7 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 	desc := p.pkg.EmitCoroV2FrameDesc(goName, pos.Filename)
 
 	if allowLazy {
-		if fastBlks, slowEntry, lazyTailCalls, lazyTailBlocks := p.coroV2LazyEntryPlan(f); slowEntry != nil {
+		if fastBlks, slowEntries, lazyTailCalls, lazyTailBlocks := p.coroV2LazyEntryPlan(f); len(slowEntries) > 0 {
 			if !isCoroV2RecoverTransparent(f) {
 				b.EmitCoroV2ClearPendingRecover(fn.CoroV2GParam().LLVMValue())
 			}
@@ -431,30 +436,101 @@ func (p *context) beginCoroV2FuncEx(b llssa.Builder, fn llssa.Function, f *ssa.F
 			lpadBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.lpad")
 			unwindBlk := ctx.AddBasicBlock(fn.LLVMValue(), "corov2.unwind")
 
+			slowIdx := make(map[*ssa.BasicBlock]int, len(slowEntries))
+			for j, se := range slowEntries {
+				slowIdx[se] = j
+			}
+
+			var (
+				trampRaw   []llvm.BasicBlock
+				trampBlks  []llssa.BasicBlock
+				fastDomAll []bool
+				exitID     llvm.Value
+			)
+			if len(slowEntries) > 1 {
+				trampRaw = make([]llvm.BasicBlock, len(slowEntries))
+				trampBlks = make([]llssa.BasicBlock, len(slowEntries))
+				ib := b.LLVMBuilder()
+				for j := range slowEntries {
+					tr := ctx.AddBasicBlock(fn.LLVMValue(), fmt.Sprintf("corov2.enter.tramp.%d", j))
+					ib.SetInsertPointAtEnd(tr)
+					ib.CreateBr(enterRaw)
+					trampRaw[j] = tr
+					trampBlks[j] = fn.WrapCoroV2RawBlock(tr)
+				}
+				ib.SetInsertPointAtEnd(enterRaw)
+				i32Ty := p.prog.Int32().LLVMType()
+				exitID = ib.CreatePHI(i32Ty, "corov2.enter.id")
+				idVals := make([]llvm.Value, len(slowEntries))
+				for j := range slowEntries {
+					idVals[j] = llvm.ConstInt(i32Ty, uint64(j), false)
+				}
+				exitID.AddIncoming(idVals, trampRaw)
+
+				// Precompute which fast blocks dominate all fast->slow boundary preds.
+				var boundaryPreds []*ssa.BasicBlock
+				seenPred := make([]bool, len(f.Blocks))
+				for _, se := range slowEntries {
+					for _, pred := range se.Preds {
+						if fastBlks[pred.Index] && !seenPred[pred.Index] {
+							seenPred[pred.Index] = true
+							boundaryPreds = append(boundaryPreds, pred)
+						}
+					}
+				}
+				fastDomAll = make([]bool, len(f.Blocks))
+				for _, blk := range f.Blocks {
+					if !fastBlks[blk.Index] {
+						continue
+					}
+					domAll := true
+					for _, bp := range boundaryPreds {
+						if !blk.Dominates(bp) {
+							domAll = false
+							break
+						}
+					}
+					fastDomAll[blk.Index] = domAll
+				}
+			}
+
 			coro := b.BeginCoroV2At(fn, fn.Block(0).FirstLLVMBlock(), enterRaw, fn.CoroV2GParam(), fn.CoroV2ResParam(), desc, true)
 			st := &coroV2FuncState{
-				coro:          coro,
-				fn:            fn,
-				goFn:          f,
-				origSig:       sig,
-				lpadBlk:       lpadBlk,
-				unwindBlk:     unwindBlk,
-				tailCalls:     lazyTailCalls,
-				tailBlocks:    lazyTailBlocks,
-				fastBlks:      fastBlks,
-				lazySlowEntry: slowEntry,
-				lazyEnterRaw:  enterRaw,
-				lazyEnterBlk:  fn.WrapCoroV2RawBlock(enterRaw),
-				fastLpadBlk:   fastLpadBlk,
+				coro:            coro,
+				fn:              fn,
+				goFn:            f,
+				origSig:         sig,
+				lpadBlk:         lpadBlk,
+				unwindBlk:       unwindBlk,
+				tailCalls:       lazyTailCalls,
+				tailBlocks:      lazyTailBlocks,
+				fastBlks:        fastBlks,
+				lazySlowEntries: slowEntries,
+				lazySlowIdx:     slowIdx,
+				lazyTrampRaw:    trampRaw,
+				lazyTrampBlks:   trampBlks,
+				lazyFastDomAll:  fastDomAll,
+				lazyEnterRaw:    enterRaw,
+				lazyEnterBlk:    fn.WrapCoroV2RawBlock(enterRaw),
+				fastLpadBlk:     fastLpadBlk,
 			}
 			p.coroV2 = st
 
 			// Initialize defer state slots inside coro.BodyStart() so fast paths
-			// never touch deferHead/deferInUnw/deferRetIdx, then jump into slowEntry.
+			// never touch deferHead/deferInUnw/deferRetIdx, then dispatch to slowEntries.
 			if funcHasDefer(f) {
 				st.initDeferSlots(b)
 			}
-			b.LLVMBuilder().CreateBr(fn.Block(slowEntry.Index).FirstLLVMBlock())
+			if len(slowEntries) == 1 {
+				b.LLVMBuilder().CreateBr(fn.Block(slowEntries[0].Index).FirstLLVMBlock())
+			} else {
+				ib := b.LLVMBuilder()
+				i32Ty := p.prog.Int32().LLVMType()
+				sw := ib.CreateSwitch(exitID, fn.Block(slowEntries[0].Index).FirstLLVMBlock(), len(slowEntries)-1)
+				for j := 1; j < len(slowEntries); j++ {
+					sw.AddCase(llvm.ConstInt(i32Ty, uint64(j), false), fn.Block(slowEntries[j].Index).FirstLLVMBlock())
+				}
+			}
 
 			// Restore builder to function entry block (block 0) and attach fastLpad.
 			b.SetBlock(fn.Block(0))
@@ -904,7 +980,7 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 // stack allocas escaping) are also included in fastBlks so functions with only
 // a rare non-tail slow branch (e.g. encoding/json/v2.makeStringArshaler$1)
 // never allocate a coroutine frame on their normal or tail-call paths.
-func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock, map[*ssa.Call]bool, map[*ssa.BasicBlock]bool) {
+func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, []*ssa.BasicBlock, map[*ssa.Call]bool, map[*ssa.BasicBlock]bool) {
 	if f == nil || len(f.Blocks) < 2 {
 		return nil, nil, nil, nil
 	}
@@ -993,9 +1069,16 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock,
 		}
 		return false
 	}
+	pkgPath := ""
+	if f.Pkg != nil && f.Pkg.Pkg != nil {
+		pkgPath = llssa.PathOf(f.Pkg.Pkg)
+	} else if p.pkg != nil {
+		pkgPath = p.pkg.Path()
+	}
+	allowPureLoops := corov2.IsLeafLoopPlainPkg(pkgPath)
 	candTailCalls := make([]*ssa.Call, n)
 	blockIsPure := func(blk *ssa.BasicBlock) bool {
-		if blk == f.Recover || isBlockInLoop(blk) {
+		if blk == f.Recover || (!allowPureLoops && isBlockInLoop(blk)) {
 			return false
 		}
 		var blkTail *ssa.Call
@@ -1172,26 +1255,69 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock,
 	}
 
 	fastBlks := make([]bool, n)
-	fastSeen := make([]int, n)
-	fastBlks[0] = true
-	queue := []*ssa.BasicBlock{f.Blocks[0]}
 	hasFastRet := false
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if candTailCalls[cur.Index] == nil && len(cur.Instrs) > 0 {
-			if _, ok := cur.Instrs[len(cur.Instrs)-1].(*ssa.Return); ok {
-				hasFastRet = true
+	if allowPureLoops {
+		// Forward closure from all non-pure blocks: any block NOT reachable
+		// from a non-pure block stays in fastBlks, guaranteeing that no edge
+		// can ever re-enter fastBlks from slowBlks while permitting bounded
+		// pure stdlib loops (e.g. CanonicalMIMEHeaderKey, ReadSlice) to run
+		// frameless before coro.begin.
+		notFast := make([]bool, n)
+		var nfQueue []*ssa.BasicBlock
+		for _, blk := range f.Blocks {
+			if reach[blk.Index] && !pure[blk.Index] {
+				notFast[blk.Index] = true
+				nfQueue = append(nfQueue, blk)
 			}
 		}
-		for _, succ := range cur.Succs {
-			if !reach[succ.Index] {
-				continue
+		for len(nfQueue) > 0 {
+			cur := nfQueue[0]
+			nfQueue = nfQueue[1:]
+			for _, succ := range cur.Succs {
+				if reach[succ.Index] && !notFast[succ.Index] {
+					notFast[succ.Index] = true
+					nfQueue = append(nfQueue, succ)
+				}
 			}
-			fastSeen[succ.Index]++
-			if !fastBlks[succ.Index] && pure[succ.Index] && fastSeen[succ.Index] == livePreds[succ.Index] {
-				fastBlks[succ.Index] = true
-				queue = append(queue, succ)
+		}
+		if notFast[0] {
+			return nil, nil, nil, nil
+		}
+		for _, blk := range f.Blocks {
+			if reach[blk.Index] && !notFast[blk.Index] {
+				fastBlks[blk.Index] = true
+				if candTailCalls[blk.Index] != nil {
+					hasFastRet = true
+				} else if len(blk.Instrs) > 0 {
+					if _, ok := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return); ok {
+						hasFastRet = true
+					}
+				}
+			}
+		}
+	} else {
+		fastSeen := make([]int, n)
+		fastBlks[0] = true
+		queue := []*ssa.BasicBlock{f.Blocks[0]}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if candTailCalls[cur.Index] != nil {
+				hasFastRet = true
+			} else if len(cur.Instrs) > 0 {
+				if _, ok := cur.Instrs[len(cur.Instrs)-1].(*ssa.Return); ok {
+					hasFastRet = true
+				}
+			}
+			for _, succ := range cur.Succs {
+				if !reach[succ.Index] {
+					continue
+				}
+				fastSeen[succ.Index]++
+				if !fastBlks[succ.Index] && pure[succ.Index] && fastSeen[succ.Index] == livePreds[succ.Index] {
+					fastBlks[succ.Index] = true
+					queue = append(queue, succ)
+				}
 			}
 		}
 	}
@@ -1199,23 +1325,27 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock,
 		return nil, nil, nil, nil
 	}
 
-	var slowEntry *ssa.BasicBlock
+	seenSlow := make([]bool, n)
+	var slowEntries []*ssa.BasicBlock
 	for _, blk := range f.Blocks {
 		if !fastBlks[blk.Index] {
 			continue
 		}
 		for _, succ := range blk.Succs {
-			if !reach[succ.Index] || fastBlks[succ.Index] {
+			if !reach[succ.Index] || fastBlks[succ.Index] || seenSlow[succ.Index] {
 				continue
 			}
-			if slowEntry == nil {
-				slowEntry = succ
-			} else if slowEntry != succ {
+			if succ == f.Blocks[0] || succ == f.Recover {
+				return nil, nil, nil, nil
+			}
+			seenSlow[succ.Index] = true
+			slowEntries = append(slowEntries, succ)
+			if len(slowEntries) > 16 {
 				return nil, nil, nil, nil
 			}
 		}
 	}
-	if slowEntry == nil || slowEntry == f.Blocks[0] || slowEntry == f.Recover {
+	if len(slowEntries) == 0 {
 		return nil, nil, nil, nil
 	}
 	// Soundness invariant for LLVM CoroSplit with lazy coro.begin:
@@ -1249,7 +1379,7 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, *ssa.BasicBlock,
 			tailBlocks[blk] = true
 		}
 	}
-	return fastBlks, slowEntry, tailCalls, tailBlocks
+	return fastBlks, slowEntries, tailCalls, tailBlocks
 }
 
 // coroV2FastAllocSafeAcrossCoroBegin reports whether a stack-local *ssa.Alloc
@@ -1278,6 +1408,9 @@ func (p *context) coroV2FastAllocSafeAcrossCoroBegin(alloc *ssa.Alloc, fastBlks 
 	}
 	if directOnly {
 		return true
+	}
+	if isBlockInLoop(alloc.Block()) {
+		return false
 	}
 	return coroV2ValueStaysInBlocks(alloc, fastBlks) && p.coroV2ValueDoesNotEscape(alloc, 0, false)
 }
@@ -1345,8 +1478,13 @@ func (p *context) coroV2BlockTarget(from, to *ssa.BasicBlock) llssa.BasicBlock {
 			!st.syncFastPlan.fastPostBlks[to.Index] {
 			return st.syncFallbackBlk
 		}
-		if st.fastBlks != nil && st.fastBlks[from.Index] && to == st.lazySlowEntry {
-			return st.lazyEnterBlk
+		if st.fastBlks != nil && st.fastBlks[from.Index] {
+			if idx, ok := st.lazySlowIdx[to]; ok {
+				if len(st.lazyTrampBlks) > 0 {
+					return st.lazyTrampBlks[idx]
+				}
+				return st.lazyEnterBlk
+			}
 		}
 	}
 	return p.fn.Block(to.Index)
@@ -2833,9 +2971,139 @@ func (p *context) coroV2FuncIsReadOnly(f *ssa.Function, depth int) bool {
 	return true
 }
 
-// coroV2WireLazySlowPhi wires incoming edges for a *ssa.Phi in st.lazySlowEntry,
-// merging edges from st.fastBlks at the top of st.lazyEnterRaw (before coro.id)
-// and feeding the merged value into slowEntry from st.coro.BodyStart().
+func llvmBlockTargets(src, dst llvm.BasicBlock) int {
+	if src.IsNil() || dst.IsNil() {
+		return 0
+	}
+	term := src.LastInstruction()
+	if term.IsNil() {
+		return 0
+	}
+	n := term.SuccessorsCount()
+	cnt := 0
+	for i := 0; i < n; i++ {
+		if term.Successor(i) == dst {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// coroV2LazyCrossValue routes an SSA value defined in a non-dominating fastBlk
+// through a Phi at the top of st.lazyEnterRaw when referenced from slowBlks in
+// a multi-exit lazy-entry coroutine.
+func (p *context) coroV2LazyCrossValue(st *coroV2FuncState, iv instrOrValue, orig llssa.Expr) llssa.Expr {
+	if len(st.lazySlowEntries) <= 1 || orig.IsNil() || orig.LLVMValue().IsNil() || !orig.LLVMValue().IsAConstant().IsNil() {
+		return orig
+	}
+	curBlk := p.locality.function.block
+	if curBlk == nil || st.fastBlks[curBlk.Index] {
+		return orig
+	}
+	defInstr, ok := iv.(ssa.Instruction)
+	if !ok || defInstr.Block() == nil {
+		return orig
+	}
+	defBlk := defInstr.Block()
+	if !st.fastBlks[defBlk.Index] || st.lazyFastDomAll[defBlk.Index] {
+		return orig
+	}
+	// Non-heap local allocas live in the function entry block (EntryAlloca) and
+	// already dominate lazyEnterRaw.
+	if alloc, isAlloc := iv.(*ssa.Alloc); isAlloc && !alloc.Heap {
+		return orig
+	}
+	val, ok := iv.(ssa.Value)
+	if !ok {
+		return orig
+	}
+	if cached, ok := st.lazyCrossVal[val]; ok {
+		return cached
+	}
+
+	phiB := p.prog.LLVMContext().NewBuilder()
+	defer phiB.Dispose()
+	first := st.lazyEnterRaw.FirstInstruction()
+	if !first.IsNil() {
+		phiB.SetInsertPointBefore(first)
+	} else {
+		phiB.SetInsertPointAtEnd(st.lazyEnterRaw)
+	}
+	llTy := orig.LLVMType()
+	enterPhi := phiB.CreatePHI(llTy, "corov2.cross.phi")
+	wrapped := llssa.MakeRawExpr(enterPhi, orig.Type)
+	if st.lazyCrossVal == nil {
+		st.lazyCrossVal = make(map[ssa.Value]llssa.Expr, 8)
+	}
+	st.lazyCrossVal[val] = wrapped
+
+	p.phis = append(p.phis, func() {
+		undef := llvm.Undef(llTy)
+		inVals := make([]llvm.Value, len(st.lazySlowEntries))
+		for j, se := range st.lazySlowEntries {
+			tramp := st.lazyTrampRaw[j]
+			var activePreds []*ssa.BasicBlock
+			var activeBBs []llvm.BasicBlock
+			seenBB := make(map[llvm.BasicBlock]bool)
+			allDom := true
+			anyDom := false
+			for _, pred := range se.Preds {
+				if !st.fastBlks[pred.Index] {
+					continue
+				}
+				bb := p.fn.Block(pred.Index).LastLLVMBlock()
+				edges := llvmBlockTargets(bb, tramp)
+				if edges == 0 || seenBB[bb] {
+					continue
+				}
+				seenBB[bb] = true
+				dom := defBlk.Dominates(pred)
+				if dom {
+					anyDom = true
+				} else {
+					allDom = false
+				}
+				for e := 0; e < edges; e++ {
+					activePreds = append(activePreds, pred)
+					activeBBs = append(activeBBs, bb)
+				}
+			}
+			switch {
+			case len(activePreds) == 0 || !anyDom:
+				inVals[j] = undef
+			case allDom:
+				inVals[j] = orig.LLVMValue()
+			default:
+				tb := p.prog.LLVMContext().NewBuilder()
+				tFirst := tramp.FirstInstruction()
+				if !tFirst.IsNil() {
+					tb.SetInsertPointBefore(tFirst)
+				} else {
+					tb.SetInsertPointAtEnd(tramp)
+				}
+				tPhi := tb.CreatePHI(llTy, "corov2.tramp.phi")
+				tb.Dispose()
+				tVals := make([]llvm.Value, len(activePreds))
+				for i, pred := range activePreds {
+					if defBlk.Dominates(pred) {
+						tVals[i] = orig.LLVMValue()
+					} else {
+						tVals[i] = undef
+					}
+				}
+				tPhi.AddIncoming(tVals, activeBBs)
+				inVals[j] = tPhi
+			}
+		}
+		enterPhi.AddIncoming(inVals, st.lazyTrampRaw)
+	})
+	return wrapped
+}
+
+// coroV2WireLazySlowPhi wires incoming edges for a *ssa.Phi in one of
+// st.lazySlowEntries, merging edges from st.fastBlks at the top of
+// st.lazyEnterRaw (before coro.id) and feeding the merged value into the slow
+// entry from st.coro.BodyStart().
 func (p *context) coroV2WireLazySlowPhi(
 	b llssa.Builder,
 	st *coroV2FuncState,
@@ -2848,6 +3116,7 @@ func (p *context) coroV2WireLazySlowPhi(
 	edges := v.Edges
 	var fastPreds []*ssa.BasicBlock
 	var fastEdges []ssa.Value
+	var slowPredSSAs []*ssa.BasicBlock
 	var slowPreds []llssa.BasicBlock
 	var slowEdges []ssa.Value
 	for i, pred := range preds {
@@ -2858,47 +3127,110 @@ func (p *context) coroV2WireLazySlowPhi(
 			fastPreds = append(fastPreds, pred)
 			fastEdges = append(fastEdges, edges[i])
 		} else {
+			slowPredSSAs = append(slowPredSSAs, pred)
 			slowPreds = append(slowPreds, p.fn.Block(pred.Index))
 			slowEdges = append(slowEdges, edges[i])
 		}
 	}
 	inVals := make([]llvm.Value, 0, len(slowPreds)+1)
 	inBlks := make([]llvm.BasicBlock, 0, len(slowPreds)+1)
-	if len(fastPreds) == 1 {
-		fpBlk := p.fn.Block(fastPreds[0].Index)
-		p.fn.SetCoroV2Lpad(st.fastLpadBlk)
-		b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
-		val := p.compileValue(b, fastEdges[0])
-		inVals = append(inVals, val.LLVMValue())
-		inBlks = append(inBlks, st.coro.BodyStart())
-	} else if len(fastPreds) > 1 {
-		ib := b.LLVMBuilder()
-		first := st.lazyEnterRaw.FirstInstruction()
-		if !first.IsNil() {
-			ib.SetInsertPointBefore(first)
-		} else {
-			ib.SetInsertPointAtEnd(st.lazyEnterRaw)
-		}
-		enterPhi := ib.CreatePHI(phiTy.LLVMType(), "corov2.enter.phi")
-		eVals := make([]llvm.Value, len(fastPreds))
-		eBlks := make([]llvm.BasicBlock, len(fastPreds))
-		p.fn.SetCoroV2Lpad(st.fastLpadBlk)
-		for i, fp := range fastPreds {
-			fpBlk := p.fn.Block(fp.Index)
+	oldLocalBlk := p.locality.function.block
+	if len(st.lazySlowEntries) == 1 {
+		if len(fastPreds) == 1 {
+			fpBlk := p.fn.Block(fastPreds[0].Index)
+			p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+			p.locality.function.block = fastPreds[0]
 			b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
-			eVals[i] = p.compileValue(b, fastEdges[i]).LLVMValue()
-			eBlks[i] = fpBlk.LastLLVMBlock()
+			val := p.compileValue(b, fastEdges[0])
+			inVals = append(inVals, val.LLVMValue())
+			inBlks = append(inBlks, st.coro.BodyStart())
+		} else if len(fastPreds) > 1 {
+			ib := b.LLVMBuilder()
+			first := st.lazyEnterRaw.FirstInstruction()
+			if !first.IsNil() {
+				ib.SetInsertPointBefore(first)
+			} else {
+				ib.SetInsertPointAtEnd(st.lazyEnterRaw)
+			}
+			enterPhi := ib.CreatePHI(phiTy.LLVMType(), "corov2.enter.phi")
+			eVals := make([]llvm.Value, len(fastPreds))
+			eBlks := make([]llvm.BasicBlock, len(fastPreds))
+			p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+			for i, fp := range fastPreds {
+				fpBlk := p.fn.Block(fp.Index)
+				p.locality.function.block = fp
+				b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
+				eVals[i] = p.compileValue(b, fastEdges[i]).LLVMValue()
+				eBlks[i] = fpBlk.LastLLVMBlock()
+			}
+			enterPhi.AddIncoming(eVals, eBlks)
+			inVals = append(inVals, enterPhi)
+			inBlks = append(inBlks, st.coro.BodyStart())
 		}
-		enterPhi.AddIncoming(eVals, eBlks)
+	} else if len(fastPreds) > 0 {
+		entryIdx := st.lazySlowIdx[v.Block()]
+		tramp := st.lazyTrampRaw[entryIdx]
+		llTy := phiTy.LLVMType()
+		var trampVal llvm.Value
+		if len(fastPreds) == 1 {
+			fpBlk := p.fn.Block(fastPreds[0].Index)
+			p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+			p.locality.function.block = fastPreds[0]
+			b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
+			trampVal = p.compileValue(b, fastEdges[0]).LLVMValue()
+		} else {
+			tb := p.prog.LLVMContext().NewBuilder()
+			tFirst := tramp.FirstInstruction()
+			if !tFirst.IsNil() {
+				tb.SetInsertPointBefore(tFirst)
+			} else {
+				tb.SetInsertPointAtEnd(tramp)
+			}
+			tPhi := tb.CreatePHI(llTy, "corov2.tramp.phi")
+			tb.Dispose()
+			tVals := make([]llvm.Value, len(fastPreds))
+			tBlks := make([]llvm.BasicBlock, len(fastPreds))
+			p.fn.SetCoroV2Lpad(st.fastLpadBlk)
+			for i, fp := range fastPreds {
+				fpBlk := p.fn.Block(fp.Index)
+				p.locality.function.block = fp
+				b.SetBlockEx(fpBlk, llssa.BeforeLast, false)
+				tVals[i] = p.compileValue(b, fastEdges[i]).LLVMValue()
+				tBlks[i] = fpBlk.LastLLVMBlock()
+			}
+			tPhi.AddIncoming(tVals, tBlks)
+			trampVal = tPhi
+		}
+		eb := p.prog.LLVMContext().NewBuilder()
+		eFirst := st.lazyEnterRaw.FirstInstruction()
+		if !eFirst.IsNil() {
+			eb.SetInsertPointBefore(eFirst)
+		} else {
+			eb.SetInsertPointAtEnd(st.lazyEnterRaw)
+		}
+		enterPhi := eb.CreatePHI(llTy, "corov2.enter.phi")
+		eb.Dispose()
+		undef := llvm.Undef(llTy)
+		eVals := make([]llvm.Value, len(st.lazyTrampRaw))
+		for j := range st.lazyTrampRaw {
+			if j == entryIdx {
+				eVals[j] = trampVal
+			} else {
+				eVals[j] = undef
+			}
+		}
+		enterPhi.AddIncoming(eVals, st.lazyTrampRaw)
 		inVals = append(inVals, enterPhi)
 		inBlks = append(inBlks, st.coro.BodyStart())
 	}
 	p.fn.SetCoroV2Lpad(st.lpadBlk)
 	for i, spBlk := range slowPreds {
+		p.locality.function.block = slowPredSSAs[i]
 		b.SetBlockEx(spBlk, llssa.BeforeLast, false)
 		inVals = append(inVals, p.compileValue(b, slowEdges[i]).LLVMValue())
 		inBlks = append(inBlks, spBlk.LastLLVMBlock())
 	}
+	p.locality.function.block = oldLocalBlk
 	if len(inVals) > 0 {
 		phi.LLVMValue().AddIncoming(inVals, inBlks)
 	}
@@ -3695,7 +4027,7 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 	if mthd := call.Method; mthd != nil {
 		reflectCheck := p.reflectTypeMethodCheck(call, mthd)
 		o := p.compileValue(b, call.Value)
-		im := b.Imethod(o, mthd)
+		im := b.ImethodLocal(o, mthd)
 		hasVArg := fnNormal
 		if llssa.HasNameValist(call.Signature()) {
 			hasVArg = fnHasVArg
@@ -4173,7 +4505,7 @@ func unwrapBoundNoArgPtrMethod(boundFn *ssa.Function, mc *ssa.MakeClosure) *ssa.
 // before any true loop back-edge (target dominates source) in an Async function.
 func (p *context) coroV2MaybePreemptBackEdge(from *ssa.BasicBlock, pos token.Pos) {
 	st := p.coroV2
-	if st == nil || st.tailOnly || from == nil {
+	if st == nil || st.tailOnly || from == nil || (st.fastBlks != nil && st.fastBlks[from.Index]) {
 		return
 	}
 	for _, header := range from.Succs {

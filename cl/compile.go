@@ -873,7 +873,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 					case 1:
 						p.beginCoroV2FastWrapper(b, targetFn, slowFn, f, sig, fastWrapBlks)
 					case 2:
-						p.beginCoroV2FuncEx(b, targetFn, f, sig, false)
+						p.beginCoroV2FuncEx(b, targetFn, f, sig, true)
 					case 3:
 						p.beginCoroV2SyncSusp(b, targetFn, f, sig, syncPlan)
 					case 4:
@@ -941,8 +941,8 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 						}
 					}
 				}
-				for _, phi := range p.phis {
-					phi()
+				for i := 0; i < len(p.phis); i++ {
+					p.phis[i]()
 				}
 				if isCoroAsync && !isCgo {
 					p.finishCoroV2Func(b, f)
@@ -1664,26 +1664,26 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 	// suspends. Lazy/fast wrappers may forward ownership from their
 	// native stack to a continuation, so keep their existing restriction.
 	st := p.coroV2
-	frameLocal := st != nil && st.coro != nil && st.fastBlks == nil
+	frameLocal := st != nil && st.coro != nil && (st.fastBlks == nil || !st.fastBlks[v.Block().Index])
 	return p.coroV2ValueDoesNotEscape(v, 0, frameLocal)
 }
 
-// planCoroV2ReadonlyCapture defers heap boxing of a read-only parameter
-// until a closure is formed. Split coroutines keep the local copy in the
-// frame. Tail wrappers can use the incoming value directly without taking
-// a native stack address that might outlive a tail call.
+// planCoroV2ReadonlyCapture defers heap boxing of a read-only parameter or
+// single-init local until a closure is formed. Split coroutines keep the local
+// copy in the frame. Tail wrappers can use the incoming parameter directly
+// without taking a native stack address that might outlive a tail call.
 func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool {
 	st := p.coroV2
-	if st == nil || v.Block() == nil || v.Block() != v.Parent().Blocks[0] ||
+	if st == nil || v.Block() == nil || isBlockInLoop(v.Block()) ||
 		p.prog.SizeOf(elem) > 128 {
 		return false
 	}
 	if st.tailOnly {
 		// Debug locations and split continuations can still need the address.
-		if p.options.DebugSymbols || st.syncFastPlan != nil {
+		if v.Block() != v.Parent().Blocks[0] || p.options.DebugSymbols || st.syncFastPlan != nil {
 			return false
 		}
-	} else if st.coro == nil || st.fastBlks != nil {
+	} else if st.coro == nil || (st.fastBlks != nil && st.fastBlks[v.Block().Index]) {
 		return false
 	}
 	refs, ok := nonDebugReferrers(v)
@@ -1693,11 +1693,19 @@ func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool 
 	var init *ssa.Store
 	captured := false
 	for _, ref := range refs {
+		if !v.Block().Dominates(ref.Block()) {
+			return false
+		}
 		switch r := ref.(type) {
 		case *ssa.Store:
-			param, ok := r.Val.(*ssa.Parameter)
-			if !ok || init != nil || r.Addr != v || param.Parent() != v.Parent() || r.Block() != v.Block() {
+			if init != nil || r.Addr != v || r.Val == v || r.Block() != v.Block() {
 				return false
+			}
+			if st.tailOnly {
+				param, ok := r.Val.(*ssa.Parameter)
+				if !ok || param.Parent() != v.Parent() {
+					return false
+				}
 			}
 			init = r
 		case *ssa.UnOp:
@@ -1733,8 +1741,8 @@ func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool 
 	if init == nil || !captured {
 		return false
 	}
-	// The initialization must run before any use in the entry block,
-	// and dominates the remaining uses because it is in the entry.
+	// The initialization must run before any use in the defining block,
+	// and dominates the remaining uses.
 	for _, instr := range v.Block().Instrs {
 		if instr == init {
 			break
@@ -1746,16 +1754,18 @@ func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool 
 		}
 	}
 	if st.readonlyCaptured == nil {
-		st.readonlyCaptured = make(map[*ssa.Alloc]*ssa.Parameter)
+		st.readonlyCaptured = make(map[*ssa.Alloc]ssa.Value)
 	}
-	st.readonlyCaptured[v] = init.Val.(*ssa.Parameter)
+	st.readonlyCaptured[v] = init.Val
 	return true
 }
 
 func (p *context) coroV2CapturedParam(addr ssa.Value) *ssa.Parameter {
 	if st := p.coroV2; st != nil && st.tailOnly && st.readonlyCaptured != nil {
 		if alloc, ok := addr.(*ssa.Alloc); ok {
-			return st.readonlyCaptured[alloc]
+			if param, ok := st.readonlyCaptured[alloc].(*ssa.Parameter); ok {
+				return param
+			}
 		}
 	}
 	return nil
@@ -1765,10 +1775,10 @@ func (p *context) compileCoroV2ClosureBinding(b llssa.Builder, binding ssa.Value
 	st := p.coroV2
 	if st != nil && st.readonlyCaptured != nil {
 		if alloc, ok := binding.(*ssa.Alloc); ok {
-			if param := st.readonlyCaptured[alloc]; param != nil {
+			if initVal := st.readonlyCaptured[alloc]; initVal != nil {
 				var value llssa.Expr
 				if st.tailOnly {
-					value = p.compileValue(b, param)
+					value = p.compileValue(b, initVal)
 				} else {
 					value = b.Load(p.compileValue(b, binding))
 				}
@@ -2031,11 +2041,15 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 						return false
 					}
 					if p.coroV2FuncIsAsync(callee) {
-						// Limit suspend-crossing arguments to individual
-						// addresses, which CoroSplit keeps in the parent
-						// frame when they escape into a child call.
-						_, pointer := cur.Type().Underlying().(*types.Pointer)
-						if !frameLocal || !pointer {
+						// Limit suspend-crossing arguments to addresses or slices
+						// backed by frame-local storage, which CoroSplit keeps in
+						// the parent coroutine frame across child suspensions.
+						switch cur.Type().Underlying().(type) {
+						case *types.Pointer, *types.Slice:
+							if !frameLocal {
+								return false
+							}
+						default:
 							return false
 						}
 					}
@@ -2052,6 +2066,107 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 						if !p.coroV2ValueDoesNotEscape(callee.Params[idx], depth+1, frameLocal) {
 							return false
 						}
+					}
+				}
+			case *ssa.MakeClosure:
+				if depth >= 4 {
+					return false
+				}
+				child, ok := r.Fn.(*ssa.Function)
+				if !ok || len(child.FreeVars) != len(r.Bindings) {
+					return false
+				}
+				if !p.coroV2ClosureDoesNotEscape(r, depth+1, frameLocal) {
+					return false
+				}
+				for idx, binding := range r.Bindings {
+					if binding != cur {
+						continue
+					}
+					if !p.coroV2ValueDoesNotEscape(child.FreeVars[idx], depth+1, frameLocal) {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *context) canUseLocalClosureEnv(v *ssa.MakeClosure) bool {
+	if !p.prog.CoroV2Enabled() || v == nil || len(v.Bindings) == 0 || isBlockInLoop(v.Block()) {
+		return false
+	}
+	st := p.coroV2
+	if st != nil && st.tailOnly {
+		return false
+	}
+	if st != nil && st.fastBlks != nil && st.fastBlks[v.Block().Index] {
+		if !coroV2ValueStaysInBlocks(v, st.fastBlks) {
+			return false
+		}
+	}
+	frameLocal := st != nil && st.coro != nil && (st.fastBlks == nil || !st.fastBlks[v.Block().Index])
+	return p.coroV2ClosureDoesNotEscape(v, 0, frameLocal)
+}
+
+func (p *context) coroV2ClosureDoesNotEscape(root ssa.Value, depth int, frameLocal bool) bool {
+	work := []ssa.Value{root}
+	seen := map[ssa.Value]bool{root: true}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		refs, ok := nonDebugReferrers(cur)
+		if !ok {
+			return false
+		}
+		for _, ref := range refs {
+			switch r := ref.(type) {
+			case *ssa.Phi:
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.BinOp:
+				if r.Op != token.EQL && r.Op != token.NEQ {
+					return false
+				}
+			case *ssa.Call:
+				if r.Call.IsInvoke() {
+					return false
+				}
+				if r.Call.Value == cur {
+					// Direct call of the closure does not escape its env pointer,
+					// unless cur is also passed as an argument.
+					for _, arg := range r.Call.Args {
+						if arg == cur {
+							return false
+						}
+					}
+					// Calling an Async closure can suspend, so require frameLocal.
+					if !frameLocal {
+						return false
+					}
+					continue
+				}
+				if depth >= 4 {
+					return false
+				}
+				callee := p.resolveNonRedirectedGoCallee(r.Call.StaticCallee())
+				if callee == nil {
+					return false
+				}
+				if p.coroV2FuncIsAsync(callee) && !frameLocal {
+					return false
+				}
+				for idx, arg := range r.Call.Args {
+					if arg != cur {
+						continue
+					}
+					if idx >= len(callee.Params) || !p.coroV2ClosureDoesNotEscape(callee.Params[idx], depth+1, frameLocal) {
+						return false
 					}
 				}
 			default:
@@ -2192,7 +2307,10 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 	ret = phi.Expr
 	live := p.coroV2LiveBlocks
 	st := p.coroV2
-	isLazySlow := st != nil && st.fastBlks != nil && v.Block() == st.lazySlowEntry
+	isLazySlow := false
+	if st != nil && st.fastBlks != nil {
+		_, isLazySlow = st.lazySlowIdx[v.Block()]
+	}
 	p.phis = append(p.phis, func() {
 		if isLazySlow {
 			p.coroV2WireLazySlowPhi(b, st, v, phi, phiTy, live)
@@ -2230,8 +2348,12 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 					p.fn.SetCoroV2Lpad(st.lpadBlk)
 				}
 			}
+			oldLocalBlk := p.locality.function.block
+			p.locality.function.block = livePreds[i]
 			b.SetBlockEx(blk, llssa.BeforeLast, false)
-			return p.compileValue(b, liveEdges[i])
+			val := p.compileValue(b, liveEdges[i])
+			p.locality.function.block = oldLocalBlk
+			return val
 		})
 	})
 	return
@@ -2240,6 +2362,9 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue bool) (ret llssa.Expr) {
 	if asValue {
 		if v, ok := p.bvals[iv]; ok {
+			if st := p.coroV2; st != nil && len(st.lazySlowEntries) > 1 {
+				return p.coroV2LazyCrossValue(st, iv, v)
+			}
 			return v
 		}
 		// Do not format iv through its String method here. An incomplete SSA
@@ -2475,6 +2600,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			ret = b.BytesToStringView(lltyp, x)
 			break
 		}
+		if p.canUseNoCopyBytesFromString(v) {
+			ret = b.StringToBytesView(lltyp, x)
+			break
+		}
 		if p.canUseLocalStringToBytesCopy(v) {
 			ret = b.StringToBytesWithLocalCopy(lltyp, x)
 			break
@@ -2628,7 +2757,11 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				bindings[i] = p.compileCoroV2ClosureBinding(b, binding)
 			}
 		}
-		ret = b.MakeClosure(fn, bindings)
+		if p.canUseLocalClosureEnv(v) {
+			ret = b.MakeClosureLocal(fn, bindings)
+		} else {
+			ret = b.MakeClosure(fn, bindings)
+		}
 	case *ssa.TypeAssert:
 		x := p.compileValue(b, v.X)
 		t := p.type_(v.AssertedType, llssa.InGo)
@@ -2684,6 +2817,142 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	}
 	p.bvals[iv] = ret
 	return ret
+}
+
+// canUseNoCopyBytesFromString reports whether a []byte(string) conversion is
+// provably read-only, never compared against nil, and never escapes. Because
+// Go strings are immutable, such slices can view the string's backing bytes
+// directly without copying or allocating.
+func (p *context) canUseNoCopyBytesFromString(v *ssa.Convert) bool {
+	if !p.prog.CoroV2Enabled() {
+		return false
+	}
+	src, ok := v.X.Type().Underlying().(*types.Basic)
+	if !ok || src.Kind() != types.String {
+		return false
+	}
+	t, ok := v.Type().Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	elem, ok := t.Elem().Underlying().(*types.Basic)
+	if !ok || elem.Kind() != types.Byte {
+		return false
+	}
+	return p.coroV2SliceIsReadOnlyAndNonEscaping(v, 0)
+}
+
+func (p *context) coroV2SliceIsReadOnlyAndNonEscaping(root ssa.Value, depth int) bool {
+	work := []ssa.Value{root}
+	seen := map[ssa.Value]bool{root: true}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		refs, ok := nonDebugReferrers(cur)
+		if !ok {
+			return false
+		}
+		for _, ref := range refs {
+			switch r := ref.(type) {
+			case *ssa.Slice:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.ChangeType:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.Phi:
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.IndexAddr:
+				if r.X != cur {
+					return false
+				}
+				irefs, iok := nonDebugReferrers(r)
+				if !iok {
+					return false
+				}
+				for _, ir := range irefs {
+					load, ok := ir.(*ssa.UnOp)
+					if !ok || load.Op != token.MUL || load.X != r {
+						return false
+					}
+				}
+			case *ssa.Convert:
+				if r.X != cur {
+					return false
+				}
+				// string([]byte) copies bytes; cur itself is only read.
+				if rt, ok := r.Type().Underlying().(*types.Basic); ok && rt.Kind() == types.String {
+					continue
+				}
+				return false
+			case *ssa.Call:
+				if r.Call.IsInvoke() || r.Call.Value == cur {
+					return false
+				}
+				if bi, ok := r.Call.Value.(*ssa.Builtin); ok {
+					switch bi.Name() {
+					case "len", "cap":
+						continue
+					case "copy":
+						if len(r.Call.Args) != 2 || r.Call.Args[0] == cur || r.Call.Args[1] != cur {
+							return false
+						}
+						continue
+					case "append":
+						if len(r.Call.Args) != 2 || r.Call.Args[0] == cur || r.Call.Args[1] != cur {
+							return false
+						}
+						continue
+					default:
+						return false
+					}
+				}
+				callee := r.Call.StaticCallee()
+				if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
+					return false
+				}
+				pkgPath := strings.TrimPrefix(callee.Pkg.Pkg.Path(), "github.com/xgo-dev/llgo/runtime/internal/lib/")
+				name := callee.Name()
+				switch {
+				case pkgPath == "internal/bytealg" && (name == "IndexByte" || name == "Equal" || name == "Compare" || name == "Count" || name == "Index" || name == "LastIndexByte" || name == "IndexRabinKarp"):
+					continue
+				case pkgPath == "github.com/xgo-dev/llgo/runtime/internal/clite" && name == "Memcmp":
+					continue
+				}
+				if depth >= 4 {
+					return false
+				}
+				callee = p.resolveNonRedirectedGoCallee(callee)
+				if callee == nil {
+					return false
+				}
+				for idx, arg := range r.Call.Args {
+					if arg != cur {
+						continue
+					}
+					if idx >= len(callee.Params) || !p.coroV2SliceIsReadOnlyAndNonEscaping(callee.Params[idx], depth+1) {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Pass a local copy to a single synchronous consumer in the same block.
