@@ -1369,6 +1369,11 @@ func (s *Scheduler) execG(p *P, g *G) {
 			s.enqueue(g, p, false, false)
 			return
 		}
+		// A preempted CPU-bound G can otherwise keep getting picked from
+		// the global queue before the worker reaches its timer check.
+		if atomicLoadI64(&p.nextTimerNs) != 0 && !s.isDone() {
+			s.fireDueTimers(p, false)
+		}
 		g.Status = GRunnable
 		s.pushGlobal(g)
 		if len(s.ps) > 1 {

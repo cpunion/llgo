@@ -2,6 +2,28 @@ package corov2
 
 import "testing"
 
+func TestYieldServicesDueLocalTimerBeforeResume(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	now := int64(100)
+	s.hooks.NowNs = func() int64 { return now }
+	fired := false
+	s.AfterFunc(10, 0, func() { fired = true })
+	s.Spawn(nil, runMockCoro(s,
+		func(g *G, _ *mockFrame) bool {
+			now = 111
+			g.MarkYield()
+			return true
+		},
+		func(_ *G, _ *mockFrame) bool {
+			if !fired {
+				t.Error("yielded goroutine resumed before the timer that was already due")
+			}
+			return false
+		},
+	))
+	s.RunUntilIdle()
+}
+
 func TestTimerWakeBatchPreservesHandoff(t *testing.T) {
 	s := newTestScheduler(t, 2)
 	p := &s.ps[0]
