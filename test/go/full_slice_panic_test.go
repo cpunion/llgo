@@ -81,6 +81,15 @@ func TestFullSliceBoundsPanicText(t *testing.T) {
 				_ = s[0:0:k]
 			},
 		},
+		{
+			name: "unsigned max exceeds MaxInt",
+			want: "runtime error: slice bounds out of range [::18446744073709551615] with capacity 1",
+			f: func() {
+				s := []int{1}
+				k := ^uint64(0)
+				_ = s[0:0:k]
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

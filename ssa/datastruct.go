@@ -541,19 +541,25 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		).impl
 		return
 	}
-	ret.impl = b.InlineCall(
-		b.Pkg.rtFunc("NewSlice3Bounds"),
-		base,
-		nEltSize,
-		nCap,
-		lowArg,
-		highArg,
-		maxArg,
-		prog.BoolVal(lowSigned),
-		prog.BoolVal(highSigned),
-		prog.BoolVal(maxSigned),
-		prog.BoolVal(upperIsLen),
-	).impl
+	fullSliceArgs := []Expr{
+		base, nEltSize, nCap, lowArg, highArg, maxArg,
+		prog.BoolVal(lowSigned), prog.BoolVal(highSigned),
+		prog.BoolVal(maxSigned), prog.BoolVal(upperIsLen),
+	}
+	if _, isSlice := x.raw.Type.Underlying().(*types.Slice); isSlice && prog.CoroV2Enabled() && !prog.is32Bits {
+		// These unsigned comparisons also reject negative bounds and values
+		// above MaxInt. The panic helper retains the original bound types.
+		maxOK := llvm.CreateICmp(b.impl, llvm.IntULE, maxArg.impl, nCap.impl)
+		highOK := llvm.CreateICmp(b.impl, llvm.IntULE, highArg.impl, maxArg.impl)
+		lowOK := llvm.CreateICmp(b.impl, llvm.IntULE, lowArg.impl, highArg.impl)
+		ok := b.impl.CreateAnd(maxOK, b.impl.CreateAnd(highOK, lowOK, ""), "")
+		b.guardSliceBounds(ok, func(cold Builder) {
+			cold.Call(cold.Pkg.rtFunc("NewSlice3Bounds"), fullSliceArgs...)
+		})
+		ret.impl = b.sliceUnchecked(ret.Type, base, low, high, max).impl
+		return
+	}
+	ret.impl = b.InlineCall(b.Pkg.rtFunc("NewSlice3Bounds"), fullSliceArgs...).impl
 	return
 }
 
@@ -561,12 +567,15 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 // Length and capacity are signed nonnegative, so unsigned comparisons also
 // reject negative bounds and unsigned values above MaxInt64.
 func (b Builder) guardTwoIndexSlice(low, high, limit Expr, fail func(Builder)) {
-	orig := b.blk
 	highOK := llvm.CreateICmp(b.impl, llvm.IntULE, high.impl, limit.impl)
 	lowOK := llvm.CreateICmp(b.impl, llvm.IntULE, low.impl, high.impl)
-	ok := Expr{b.impl.CreateAnd(highOK, lowOK, ""), b.Prog.Bool()}
+	b.guardSliceBounds(b.impl.CreateAnd(highOK, lowOK, ""), fail)
+}
+
+func (b Builder) guardSliceBounds(ok llvm.Value, fail func(Builder)) {
+	orig := b.blk
 	blocks := b.Func.MakeBlocks(2)
-	b.If(ok, blocks[1], blocks[0])
+	b.If(Expr{ok, b.Prog.Bool()}, blocks[1], blocks[0])
 	cold := b.SetBlock(blocks[0])
 	fail(cold)
 	cold.Unreachable()
