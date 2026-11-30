@@ -439,9 +439,16 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		ret.Type = x.Type
 		if prog.disableBoundsChecks {
 			ret.impl = b.stringSliceUnchecked(x, low, high).impl
-		} else {
-			ret.impl = b.InlineCall(b.Pkg.rtFunc("StringSlice2"), x, lowArg, highArg, prog.BoolVal(lowSigned), prog.BoolVal(highSigned)).impl
+			return
 		}
+		if prog.CoroV2Enabled() && !prog.is32Bits {
+			b.guardTwoIndexSlice(lowArg, highArg, b.StringLen(x), func(cold Builder) {
+				cold.Call(cold.Pkg.rtFunc("StringSlice2"), x, lowArg, highArg, prog.BoolVal(lowSigned), prog.BoolVal(highSigned))
+			})
+			ret.impl = b.stringSliceUnchecked(x, low, high).impl
+			return
+		}
+		ret.impl = b.InlineCall(b.Pkg.rtFunc("StringSlice2"), x, lowArg, highArg, prog.BoolVal(lowSigned), prog.BoolVal(highSigned)).impl
 		return
 	case *types.Slice:
 		nEltSize = SizeOf(prog, prog.Index(x.Type))
@@ -485,32 +492,19 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 	}
 	if max.IsNil() {
 		if prog.CoroV2Enabled() && !prog.is32Bits {
-			// Inline fast path for 2-index slice on 64-bit: since 0 <= nCap <= MaxInt64,
-			// unsigned comparisons high <=u nCap && low <=u high are equivalent to
-			// 0 <= low <= high <= nCap for both signed and unsigned indices.
-			origBlk := b.blk
-			jOK := llvm.CreateICmp(b.impl, llvm.IntULE, highArg.impl, nCap.impl)
-			iOK := llvm.CreateICmp(b.impl, llvm.IntULE, lowArg.impl, highArg.impl)
-			ok := Expr{b.impl.CreateAnd(jOK, iOK, ""), prog.Bool()}
-			blks := b.Func.MakeBlocks(2)
-			b.If(ok, blks[1], blks[0])
-			b.SetBlockEx(blks[0], AtEnd, false)
-			b.Call(
-				b.Pkg.rtFunc("NewSlice2"),
-				base,
-				nEltSize,
-				nCap,
-				lowArg,
-				highArg,
-				prog.BoolVal(lowSigned),
-				prog.BoolVal(highSigned),
-				prog.BoolVal(upperIsLen),
-			)
-			b.Jump(blks[0])
-			b.SetBlockEx(blks[1], AtEnd, false)
-			if origBlk != nil {
-				origBlk.last = blks[1].last
-			}
+			b.guardTwoIndexSlice(lowArg, highArg, nCap, func(cold Builder) {
+				cold.Call(
+					cold.Pkg.rtFunc("NewSlice2"),
+					base,
+					nEltSize,
+					nCap,
+					lowArg,
+					highArg,
+					prog.BoolVal(lowSigned),
+					prog.BoolVal(highSigned),
+					prog.BoolVal(upperIsLen),
+				)
+			})
 			newLen := b.impl.CreateSub(highArg.impl, lowArg.impl, "")
 			newCap := b.impl.CreateSub(nCap.impl, lowArg.impl, "")
 			byteOff := lowArg.impl
@@ -550,6 +544,26 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		prog.BoolVal(upperIsLen),
 	).impl
 	return
+}
+
+// guardTwoIndexSlice emits the shared 64-bit test for 0 <= low <= high <= limit.
+// Length and capacity are signed nonnegative, so unsigned comparisons also
+// reject negative bounds and unsigned values above MaxInt64.
+func (b Builder) guardTwoIndexSlice(low, high, limit Expr, fail func(Builder)) {
+	orig := b.blk
+	highOK := llvm.CreateICmp(b.impl, llvm.IntULE, high.impl, limit.impl)
+	lowOK := llvm.CreateICmp(b.impl, llvm.IntULE, low.impl, high.impl)
+	ok := Expr{b.impl.CreateAnd(highOK, lowOK, ""), b.Prog.Bool()}
+	blocks := b.Func.MakeBlocks(2)
+	b.If(ok, blocks[1], blocks[0])
+	cold := b.SetBlock(blocks[0])
+	fail(cold)
+	cold.Unreachable()
+	b.SetBlockEx(blocks[1], AtEnd, false)
+	b.blk = orig
+	if orig != nil {
+		orig.last = blocks[1].last
+	}
 }
 
 func (b Builder) stringSliceUnchecked(x, low, high Expr) Expr {
@@ -682,16 +696,7 @@ func (b Builder) AppendSlice(dst, src Expr, onGrow func(Builder)) Expr {
 			return result
 		}
 		if size != 0 {
-			byteCount := count
-			if size != 1 {
-				byteCount = b.BinOp(token.MUL, count, prog.IntVal(size, prog.Int()))
-			}
-			// A zero-length llvm.memmove permits null pointers. A nonzero
-			// extent is wholly inside the source and destination slices.
-			addr := b.Advance(b.SliceData(dst), length)
-			b.impl.CreateIntrinsic(prog.Void().ll, llvm.LookupIntrinsicID("llvm.memmove"), []llvm.Value{
-				addr.impl, data.impl, byteCount.impl, prog.BoolVal(false).impl,
-			}, "")
+			b.moveSliceElements(b.Advance(b.SliceData(dst), length), data, count, size)
 		}
 		next := b.BinOp(token.ADD, length, count)
 		result := Expr{b.impl.CreateInsertValue(dst.impl, next.impl, 1, ""), dst.Type}
@@ -702,6 +707,32 @@ func (b Builder) AppendSlice(dst, src Expr, onGrow func(Builder)) Expr {
 	b.blk = originalBlock
 	b.blk.last = blocks[2].last
 	return phi.Expr
+}
+
+// moveSliceElements copies a bounded range and permits overlapping storage.
+// A zero-length llvm.memmove also permits nil pointers.
+func (b Builder) moveSliceElements(dst, src, count Expr, size uint64) {
+	prog := b.Prog
+	if size != 1 {
+		count = b.BinOp(token.MUL, count, prog.IntVal(size, prog.Int()))
+	}
+	b.impl.CreateIntrinsic(prog.Void().ll, llvm.LookupIntrinsicID("llvm.memmove"), []llvm.Value{
+		dst.impl, src.impl, count.impl, prog.BoolVal(false).impl,
+	}, "")
+}
+
+func (b Builder) copySlice(dst, srcData, srcLen Expr, size uint64) Expr {
+	prog := b.Prog
+	if !prog.CoroV2Enabled() || prog.Target().Target != "" || prog.Target().GOARCH == "wasm" {
+		return b.InlineCall(b.Pkg.rtFunc("SliceCopy"), dst, srcData, srcLen, prog.IntVal(size, prog.Int()))
+	}
+	dstLen := b.SliceLen(dst)
+	srcShorter := llvm.CreateICmp(b.impl, llvm.IntULT, srcLen.impl, dstLen.impl)
+	n := Expr{b.impl.CreateSelect(srcShorter, srcLen.impl, dstLen.impl, ""), prog.Int()}
+	if size != 0 {
+		b.moveSliceElements(b.SliceData(dst), srcData, n, size)
+	}
+	return n
 }
 
 // fit size to int

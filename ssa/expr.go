@@ -1933,13 +1933,12 @@ func (b Builder) BuiltinCall(fn string, args ...Expr) (ret Expr) {
 			dst := args[0]
 			if dst.kind == vkSlice {
 				src := args[1]
-				prog := b.Prog
-				etSize := prog.Val(int(prog.SizeOf(prog.Elem(dst.Type))))
+				size := b.Prog.SizeOf(b.Prog.Elem(dst.Type))
 				switch src.kind {
 				case vkSlice:
-					return b.InlineCall(b.Pkg.rtFunc("SliceCopy"), dst, b.SliceData(src), b.SliceLen(src), etSize)
+					return b.copySlice(dst, b.SliceData(src), b.SliceLen(src), size)
 				case vkString:
-					return b.InlineCall(b.Pkg.rtFunc("SliceCopy"), dst, b.StringData(src), b.StringLen(src), etSize)
+					return b.copySlice(dst, b.StringData(src), b.StringLen(src), size)
 				}
 			}
 		}
