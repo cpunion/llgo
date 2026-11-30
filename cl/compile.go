@@ -2218,6 +2218,11 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 			liveEdges = append(liveEdges, edges[i])
 		}
 		phi.AddIncoming(b, bblks, func(i int, blk llssa.BasicBlock) llssa.Expr {
+			if st != nil {
+				if carried, ok := st.preemptValue[coroV2LatchValue{livePreds[i], liveEdges[i]}]; ok {
+					return carried
+				}
+			}
 			if st != nil && st.fastBlks != nil {
 				if st.fastBlks[livePreds[i].Index] {
 					p.fn.SetCoroV2Lpad(st.fastLpadBlk)
@@ -3231,7 +3236,13 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 				return
 			}
 		}
-		cond := p.compileValue(b, v.Cond)
+		var cond llssa.Expr
+		if p.coroV2 != nil {
+			cond = p.coroV2.preemptValue[coroV2LatchValue{v.Block(), v.Cond}]
+		}
+		if cond == llssa.Nil {
+			cond = p.compileValue(b, v.Cond)
+		}
 		thenb := p.coroV2BlockTarget(v.Block(), succs[0])
 		elseb := p.coroV2BlockTarget(v.Block(), succs[1])
 		b.If(cond, thenb, elseb)

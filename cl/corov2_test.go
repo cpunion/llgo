@@ -42,6 +42,14 @@ func nestedLoops(ch chan int, n int) {
 	}
 }
 
+func numericLoop(ch chan int, n int) {
+	value := 1
+	for i := range n {
+		value = plainAdd(value, i)
+	}
+	ch <- value
+}
+
 func testRecoverAsync() (res int) {
 	ch := make(chan int, 1)
 	defer func() {
@@ -83,6 +91,7 @@ func main() {
 	_ = fn(adder.Add(10), sum+selSum)
 	_ = testRecoverAsync()
 	nestedLoops(a, 0)
+	numericLoop(a, 1)
 	println("COROV2_OK", sum, selSum)
 }
 `
@@ -130,6 +139,19 @@ func main() {
 	}
 	if fairPolls := strings.Count(ir, "@__llgo_coro_poll_fair_root("); loopPolls != 2 || fairPolls != 1 {
 		t.Fatalf("got %d loop polls and %d fairness polls, want 2 and 1", loopPolls, fairPolls)
+	}
+	numeric := lpkg.Module().NamedFunction("main.numericLoop$async")
+	if slow := lpkg.Module().NamedFunction("main.numericLoop$async.slow"); !slow.IsNil() {
+		numeric = slow
+	}
+	if numeric.IsNil() {
+		t.Fatal("missing numeric loop coroutine")
+	}
+	ir = numeric.String()
+	for _, want := range []string{"corov2.yield.save", "load volatile", "store volatile", "corov2.yield.value"} {
+		if !strings.Contains(ir, want) {
+			t.Fatalf("missing cold latch save/restore %q:\n%s", want, ir)
+		}
 	}
 	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
 		t.Fatalf("LowerCoroV2Module failed: %v\nIR:\n%s", err, lpkg.String())

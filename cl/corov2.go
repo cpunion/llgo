@@ -43,9 +43,10 @@ type coroV2FuncState struct {
 	// tailOnly marks Async functions whose only suspending operations are direct
 	// tail calls (no defers, no recover, no loop back-edges, no chan/select).
 	// They obey the exact $async ABI with zero coroutine frame allocation.
-	tailOnly   bool
-	tailCalls  map[*ssa.Call]bool
-	tailBlocks map[*ssa.BasicBlock]bool
+	tailOnly     bool
+	tailCalls    map[*ssa.Call]bool
+	tailBlocks   map[*ssa.BasicBlock]bool
+	preemptValue map[coroV2LatchValue]llssa.Expr
 
 	readonlyCaptured map[*ssa.Alloc]*ssa.Parameter
 
@@ -75,6 +76,11 @@ type coroV2FuncState struct {
 	syncDesc        llvm.Value
 	syncFallbackRaw llvm.BasicBlock
 	syncFallbackBlk llssa.BasicBlock
+}
+
+type coroV2LatchValue struct {
+	latch *ssa.BasicBlock
+	value ssa.Value
 }
 
 type coroV2ROParamAlloc struct {
@@ -4166,15 +4172,93 @@ func unwrapBoundNoArgPtrMethod(boundFn *ssa.Function, mc *ssa.MakeClosure) *ssa.
 // coroV2MaybePreemptBackEdge inserts a 1-load cooperative preemption check
 // before any true loop back-edge (target dominates source) in an Async function.
 func (p *context) coroV2MaybePreemptBackEdge(from *ssa.BasicBlock, pos token.Pos) {
-	if p.coroV2 == nil || p.coroV2.tailOnly || from == nil {
+	st := p.coroV2
+	if st == nil || st.tailOnly || from == nil {
 		return
 	}
-	for _, s := range from.Succs {
-		if s.Dominates(from) {
-			p.coroV2.coro.EmitPreemptCheck(p.coroV2Line(pos), coroV2IsOuterLoop(s))
+	for _, header := range from.Succs {
+		if !header.Dominates(from) {
+			continue
+		}
+		outer := coroV2IsOuterLoop(header)
+		var values []ssa.Value
+		var carry []llssa.Expr
+		// Splitting the edge pays off for a single-block outer loop. In
+		// an inner loop the new join can otherwise inhibit register reuse.
+		if outer && header == from && len(from.Succs) == 2 && st.fastBlks == nil && st.fastWrapBlks == nil {
+			values, carry = p.coroV2PreemptLatchValues(from)
+		}
+		merged := st.coro.EmitPreemptCheck(p.coroV2Line(pos), outer, carry)
+		if len(merged) != 0 && st.preemptValue == nil {
+			st.preemptValue = make(map[coroV2LatchValue]llssa.Expr)
+		}
+		for i, v := range values {
+			st.preemptValue[coroV2LatchValue{from, v}] = merged[i]
+		}
+		return
+	}
+}
+
+// coroV2PreemptLatchValues selects scalar latch definitions whose only
+// post-poll uses are the latch condition and its outgoing phi edges.
+func (p *context) coroV2PreemptLatchValues(latch *ssa.BasicBlock) ([]ssa.Value, []llssa.Expr) {
+	var values []ssa.Value
+	var carry []llssa.Expr
+	add := func(v ssa.Value) {
+		if len(values) == 4 {
 			return
 		}
+		for _, value := range values {
+			if v == value {
+				return
+			}
+		}
+		def, ok := v.(ssa.Instruction)
+		if !ok || def.Block() != latch || v.Referrers() == nil {
+			return
+		}
+		basic, ok := v.Type().Underlying().(*types.Basic)
+		if !ok || basic.Info()&(types.IsBoolean|types.IsInteger|types.IsFloat) == 0 {
+			return
+		}
+		for _, use := range *v.Referrers() {
+			switch x := use.(type) {
+			case *ssa.Phi:
+				for i, edge := range x.Edges {
+					if edge == v && x.Block().Preds[i] != latch {
+						return
+					}
+				}
+			case *ssa.DebugRef:
+			default:
+				if use.Block() != latch {
+					return
+				}
+			}
+		}
+		if value, ok := p.bvals[v]; ok {
+			values = append(values, v)
+			carry = append(carry, value)
+		}
 	}
+	for _, target := range latch.Succs {
+		for i, pred := range target.Preds {
+			if pred != latch {
+				continue
+			}
+			for _, ins := range target.Instrs {
+				phi, ok := ins.(*ssa.Phi)
+				if !ok {
+					break
+				}
+				add(phi.Edges[i])
+			}
+		}
+	}
+	if branch, ok := latch.Instrs[len(latch.Instrs)-1].(*ssa.If); ok {
+		add(branch.Cond)
+	}
+	return values, carry
 }
 
 // coroV2IsOuterLoop is true when the header is outside every enclosing

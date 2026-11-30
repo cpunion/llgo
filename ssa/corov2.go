@@ -170,13 +170,13 @@ func (p Program) coroV2TimerStorageType() llvm.Type {
 //
 //	define ptr @fn$async([ptr swiftself/nest %env], ptr %g, ptr %res, goArgs...)
 type CoroV2Builder struct {
-	b           Builder
-	fn          Function
-	gParam      llvm.Value
-	resParam    llvm.Value
-	descGlobal  llvm.Value // *corov2.FrameDesc constant global (may be null)
-	id          llvm.Value // token from llvm.coro.id
-	handle      llvm.Value // ptr from llvm.coro.begin
+	b             Builder
+	fn            Function
+	gParam        llvm.Value
+	resParam      llvm.Value
+	descGlobal    llvm.Value // *corov2.FrameDesc constant global (may be null)
+	id            llvm.Value // token from llvm.coro.id
+	handle        llvm.Value // ptr from llvm.coro.begin
 	resumedSlot   llvm.Value // alloca i1: false in ramp, true once suspended
 	frameSlot     llvm.Value // alloca %corov2.Frame: lives inside coro frame
 	faultJmpArmed llvm.Value // optional alloca i1: true when g.FaultJmp was pushed
@@ -1590,18 +1590,20 @@ const (
 
 // EmitPreemptCheck emits a cooperative preemption poll. A local fairness
 // request may yield only at a qualifying loop boundary.
-func (c *CoroV2Builder) EmitPreemptCheck(line uint32, fairBoundary bool) llvm.BasicBlock {
+func (c *CoroV2Builder) EmitPreemptCheck(line uint32, fairBoundary bool, carry []Expr) []Expr {
 	b := c.b
 	ctx := b.Prog.ctx
 	i32Ty := b.Prog.tyInt32()
 
+	fastBlk := b.impl.GetInsertBlock()
+	var fairBlk llvm.BasicBlock
 	preemptVal := b.impl.CreateLoad(i32Ty, c.gParam, "corov2.preempt")
 	yieldBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield")
 	contBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield.cont")
 	if fairBoundary {
 		needYield := b.impl.CreateICmp(llvm.IntNE, preemptVal, llvm.ConstInt(i32Ty, 0, false), "corov2.need_yield")
 		checkBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield.check")
-		fairBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.yield.fair")
+		fairBlk = ctx.AddBasicBlock(c.fn.impl, "corov2.yield.fair")
 		b.impl.CreateCondBr(needYield, checkBlk, contBlk)
 
 		b.impl.SetInsertPointAtEnd(checkBlk)
@@ -1618,13 +1620,36 @@ func (c *CoroV2Builder) EmitPreemptCheck(line uint32, fairBoundary bool) llvm.Ba
 	}
 
 	b.impl.SetInsertPointAtEnd(yieldBlk)
+	slots := make([]llvm.Value, len(carry))
+	for i, value := range carry {
+		slot := c.EntryAlloca(value.ll, "corov2.yield.save")
+		// Keep mem2reg from reintroducing an SSA use across the suspend.
+		b.impl.CreateStore(value.impl, slot).SetVolatile(true)
+		slots[i] = slot
+	}
 	yieldFn, yieldFnTy := b.Pkg.coroV2YieldHook()
 	b.impl.CreateCall(yieldFnTy, yieldFn, []llvm.Value{c.gParam}, "")
 	c.EmitSuspendPoint(line)
+	resumeBlk := b.impl.GetInsertBlock()
+	reloaded := make([]llvm.Value, len(carry))
+	for i, value := range carry {
+		load := b.impl.CreateLoad(value.ll, slots[i], "corov2.yield.reload")
+		load.SetVolatile(true)
+		reloaded[i] = load
+	}
 	b.impl.CreateBr(contBlk)
 
 	c.updateCurBlock(contBlk)
-	return contBlk
+	merged := make([]Expr, len(carry))
+	for i, value := range carry {
+		phi := b.impl.CreatePHI(value.ll, "corov2.yield.value")
+		phi.AddIncoming([]llvm.Value{value.impl, reloaded[i]}, []llvm.BasicBlock{fastBlk, resumeBlk})
+		if fairBoundary {
+			phi.AddIncoming([]llvm.Value{value.impl}, []llvm.BasicBlock{fairBlk})
+		}
+		merged[i] = Expr{phi, value.Type}
+	}
+	return merged
 }
 
 // EmitYield unconditionally yields the current goroutine back to the scheduler.
