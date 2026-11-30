@@ -428,6 +428,9 @@ func selectStartIdx(g *G, n int) int {
 	} else if g != nil {
 		r = uint32(g.ID*0x9e3779b9) ^ uint32(n)
 	}
+	if n == 2 {
+		return int(r & 1)
+	}
 	return int(r % uint32(n))
 }
 
@@ -438,8 +441,10 @@ func SelectTry(g *G, ops []SelectOp) (chosen int, recvOK, ok, sendClosed bool) {
 		return -1, false, false, false
 	}
 	start := selectStartIdx(g, n)
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
+	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
+		if idx == n {
+			idx = 0
+		}
 		op := ops[idx]
 		if op.C == nil {
 			continue
@@ -559,9 +564,12 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 	done = false
 	sendClosed = false
 
-	start := selectStartIdx(g, len(ops))
-	for i := 0; i < len(ops); i++ {
-		idx := (start + i) % len(ops)
+	n := len(ops)
+	start := selectStartIdx(g, n)
+	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
+		if idx == n {
+			idx = 0
+		}
 		op := ops[idx]
 		if op.C == nil {
 			continue
@@ -587,14 +595,16 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 
 	*state = SelectState{Chosen: -1}
 	g.ArmPark()
-	for i := 0; i < len(ops); i++ {
-		idx := (start + i) % len(ops)
+	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
+		if idx == n {
+			idx = 0
+		}
 		op := ops[idx]
-		waiters[idx] = Waiter{}
+		w := &waiters[idx]
 		if op.C == nil {
+			*w = Waiter{}
 			continue
 		}
-		w := &waiters[idx]
 		*w = Waiter{
 			G:         g,
 			Ch:        op.C,
