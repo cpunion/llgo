@@ -2,6 +2,7 @@ package cl
 
 import (
 	"fmt"
+	"go/ast"
 	"go/token"
 	"go/types"
 	"strconv"
@@ -5023,4 +5024,264 @@ func (p *context) coroV2TrySpecializePlainCall(callee *ssa.Function, call *ssa.C
 		b.EndBuild()
 	})
 	return specFn, keepIdx, true
+}
+
+// coroV2TryEmitAvailableExternally emits a small cross-package Plain callee's
+// body into the current LLVM module with AvailableExternallyLinkage and
+// inlinehint so LLVM can inline hot cross-package helpers (e.g. jsonwire,
+// jsonflags, reflect.Value, httpguts, internal/abi) just like Go's cmd/compile,
+// while discarding any uninlined copies before code generation.
+func (p *context) coroV2TryEmitAvailableExternally(fn *ssa.Function, aFn llssa.Function) {
+	if !p.coroV2Enabled() || disableInline || fn == nil || aFn == nil || aFn.HasBody() {
+		return
+	}
+	if p.coroV2AvailExtDepth >= 2 || fn.Pkg == nil || fn.Pkg == p.goPkg || fn.Pkg.Pkg == nil {
+		return
+	}
+	if p.pkg != nil && corov2.IsRuntimeCorePkg(p.pkg.Path()) {
+		return
+	}
+	declName := aFn.Name()
+	if p.coroV2AvailExtDone != nil && p.coroV2AvailExtDone[declName] {
+		return
+	}
+	if p.coroV2AvailExtDone == nil {
+		p.coroV2AvailExtDone = make(map[string]bool, 32)
+	}
+	p.coroV2AvailExtDone[declName] = true
+
+	if !aFn.LLVMValue().IsDeclaration() {
+		return
+	}
+	resolved, live := p.coroV2CanEmitAvailableExternally(fn)
+	if resolved == nil {
+		return
+	}
+
+	aFn.MakeBlocks(len(resolved.Blocks))
+	llFn := aFn.LLVMValue()
+	llFn.SetLinkage(llvm.AvailableExternallyLinkage)
+	llFn.AddFunctionAttr(p.prog.LLVMContext().CreateEnumAttribute(llvm.AttributeKindID("inlinehint"), 0))
+
+	depth := p.coroV2AvailExtDepth + 1
+	p.inits = append(p.inits, func() {
+		oldFn, oldGoFn := p.fn, p.goFn
+		oldMethodNil, oldRecvNil := p.methodNilDerefChecks, p.recvNilDerefChecks
+		oldCallerMark := p.callerFrameMark
+		oldLocality := p.locality.function
+		oldRecoverSlots, oldImplicitDefers := p.recoverSlots, p.implicitDeferResults
+		oldGCRoots, oldGCClosRoot := p.gcRoots, p.gcClosureRoot
+		oldSafeEntry, oldSafepoints := p.safepointEntry, p.safepoints
+		oldCoroV2, oldCoroV2Live := p.coroV2, p.coroV2LiveBlocks
+		oldNonNil := p.coroV2NonNilChecked
+		oldSpecMap, oldSpecIdx := p.coroV2SpecParamMap, p.coroV2SpecParamIdx
+		oldDebug, oldDebugSyms := p.options.Debug, p.options.DebugSymbols
+		oldDIVars, oldAllocVars := p.debugDIVars, p.debugAllocVars
+		oldBvals, oldPhis, oldBlkInfos := p.bvals, p.phis, p.blkInfos
+		oldRewrites := p.rewrites
+		oldStaticStores, oldStaticInstrs := p.staticInitStores, p.staticInitInstrs
+		oldInAvailExt, oldDepth := p.coroV2InAvailExt, p.coroV2AvailExtDepth
+		defer func() {
+			p.fn, p.goFn = oldFn, oldGoFn
+			p.methodNilDerefChecks, p.recvNilDerefChecks = oldMethodNil, oldRecvNil
+			p.callerFrameMark = oldCallerMark
+			p.locality.function = oldLocality
+			p.recoverSlots, p.implicitDeferResults = oldRecoverSlots, oldImplicitDefers
+			p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosRoot
+			p.safepointEntry, p.safepoints = oldSafeEntry, oldSafepoints
+			p.coroV2, p.coroV2LiveBlocks = oldCoroV2, oldCoroV2Live
+			p.coroV2NonNilChecked = oldNonNil
+			p.coroV2SpecParamMap, p.coroV2SpecParamIdx = oldSpecMap, oldSpecIdx
+			p.options.Debug, p.options.DebugSymbols = oldDebug, oldDebugSyms
+			p.debugDIVars, p.debugAllocVars = oldDIVars, oldAllocVars
+			p.bvals, p.phis, p.blkInfos = oldBvals, oldPhis, oldBlkInfos
+			p.rewrites = oldRewrites
+			p.staticInitStores, p.staticInitInstrs = oldStaticStores, oldStaticInstrs
+			p.coroV2InAvailExt, p.coroV2AvailExtDepth = oldInAvailExt, oldDepth
+		}()
+
+		p.fn = aFn
+		p.goFn = resolved
+		p.coroV2 = nil
+		p.coroV2LiveBlocks = live
+		p.coroV2NonNilChecked = nil
+		p.coroV2SpecParamMap = nil
+		p.coroV2SpecParamIdx = nil
+		p.coroV2InAvailExt = true
+		p.coroV2AvailExtDepth = depth
+		p.options.Debug = false
+		p.options.DebugSymbols = false
+		p.debugDIVars = nil
+		p.debugAllocVars = nil
+		p.callerFrameMark = llssa.Nil
+		p.locality.function = localityFunction{}
+		p.recoverSlots = nil
+		p.implicitDeferResults = nil
+		p.rewrites = nil
+		p.staticInitStores = nil
+		p.staticInitInstrs = nil
+		p.phis = nil
+		p.bvals = make(map[ssa.Value]llssa.Expr)
+		p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(resolved, p.options.ReceiverNilChecks)
+		p.prepareCooperativeSafepoints(resolved, false)
+		p.prepareGCRoots(resolved, false)
+
+		b := aFn.NewBuilder()
+		p.initGCRoots(b, resolved)
+		off := make([]int, len(resolved.Blocks))
+		for i, block := range resolved.Blocks {
+			off[i] = p.compilePhis(b, block)
+		}
+		p.blkInfos = blocks.Infos(resolved.Blocks)
+		for i := 0; i >= 0; i = p.blkInfos[i].Next {
+			p.compileBlock(b, resolved.Blocks[i], off[i], false)
+		}
+		for _, phi := range p.phis {
+			phi()
+		}
+		b.EndBuild()
+	})
+}
+
+func (p *context) coroV2CanEmitAvailableExternally(fn *ssa.Function) (*ssa.Function, []bool) {
+	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
+		return nil, nil
+	}
+	pkgPath := llssa.PathOf(fn.Pkg.Pkg)
+	if corov2.IsRuntimeCorePkg(pkgPath) ||
+		pkgPath == "unsafe" || pkgPath == "C" || pkgPath == "runtime/cgo" ||
+		pkgPath == "runtime" || pkgPath == "syscall" ||
+		strings.HasPrefix(pkgPath, "internal/syscall/") {
+		return nil, nil
+	}
+	if p.needsLinkOnce(fn) {
+		return nil, nil
+	}
+	resolved := fn
+	if patch, ok := p.patches[pkgPath]; ok && patch.Alt != nil && patch.Alt != fn.Pkg {
+		resolved = resolveCoroV2InPatchedPkg(fn.Prog, patch, fn)
+		if resolved == nil {
+			return nil, nil
+		}
+	}
+	if resolved.Pkg == nil || resolved.Pkg.Pkg == nil || len(resolved.Blocks) == 0 {
+		return nil, nil
+	}
+	if len(resolved.FreeVars) > 0 || len(resolved.AnonFuncs) > 0 || resolved.Synthetic != "" || resolved.Parent() != nil {
+		return nil, nil
+	}
+	if resolved.Recover != nil || isCgoExternSymbol(resolved) || resolved.Name() == "init" || strings.HasPrefix(resolved.Name(), "init$") {
+		return nil, nil
+	}
+	if p.needsLinkOnce(resolved) || p.funcKind(resolved) != fnNormal {
+		return nil, nil
+	}
+	pkgTypes, _, ftype := p.funcName(resolved)
+	if ftype != goFunc || p.coroV2FuncIsAsync(resolved) {
+		return nil, nil
+	}
+	if hasNoInlineDirective(resolved) || needsRuntimeStackNoInline(pkgTypes, resolved) || p.needsPCLineNoInline(resolved) {
+		return nil, nil
+	}
+	if decl, ok := resolved.Syntax().(*ast.FuncDecl); ok {
+		fullName, _ := astFuncName(llssa.PathOf(pkgTypes), decl)
+		if p.prog.HasClosureEnvDirective(p.goProg.Fset, fullName, decl.Pos()) {
+			return nil, nil
+		}
+	}
+	if p.prog != nil {
+		orgName := funcName(resolved.Pkg.Pkg, resolved, false)
+		if target, ok := p.prog.Linkname(orgName); ok && target != orgName {
+			return nil, nil
+		}
+		if p.prog.HasLinknameTarget(orgName) {
+			return nil, nil
+		}
+		if fn != resolved {
+			fnOrg := funcName(fn.Pkg.Pkg, fn, false)
+			if target, ok := p.prog.Linkname(fnOrg); ok && target != fnOrg {
+				return nil, nil
+			}
+			if p.prog.HasLinknameTarget(fnOrg) {
+				return nil, nil
+			}
+		}
+	}
+	if !types.Identical(p.patchType(resolved.Signature), p.patchType(fn.Signature)) {
+		return nil, nil
+	}
+
+	live := corov2.LiveBlocks(resolved)
+	liveBlks, liveInstrs := 0, 0
+	var ops []*ssa.Value
+	for _, blk := range resolved.Blocks {
+		if !live[blk.Index] {
+			continue
+		}
+		liveBlks++
+		if liveBlks > 16 {
+			return nil, nil
+		}
+		for _, ins := range blk.Instrs {
+			if _, isDbg := ins.(*ssa.DebugRef); isDbg {
+				continue
+			}
+			liveInstrs++
+			if liveInstrs > 90 {
+				return nil, nil
+			}
+			switch iv := ins.(type) {
+			case *ssa.Defer, *ssa.Go, *ssa.Send, *ssa.Select, *ssa.MakeClosure, *ssa.RunDefers:
+				return nil, nil
+			case *ssa.Call:
+				if iv.Call.IsInvoke() {
+					return nil, nil
+				}
+				switch cv := iv.Call.Value.(type) {
+				case *ssa.Builtin:
+					if cv.Name() == "recover" || cv.Name() == "ssa:deferstack" {
+						return nil, nil
+					}
+				case *ssa.Function:
+					if cv.Pkg == nil || cv.Pkg.Pkg == nil {
+						return nil, nil
+					}
+					cp := llssa.PathOf(cv.Pkg.Pkg)
+					if cp == "runtime" || cp == "unsafe" || cp == "C" {
+						return nil, nil
+					}
+					_, _, cf := p.funcName(cv)
+					if cf != goFunc || len(cv.FreeVars) > 0 || isCgoExternSymbol(cv) || p.needsLinkOnce(cv) || p.funcKind(cv) != fnNormal || p.coroV2FuncIsAsync(cv) {
+						return nil, nil
+					}
+				default:
+					return nil, nil
+				}
+			}
+			ops = ins.Operands(ops[:0])
+			for _, opPtr := range ops {
+				if opPtr == nil || *opPtr == nil {
+					continue
+				}
+				switch op := (*opPtr).(type) {
+				case *ssa.Global:
+					if isCgoVar(op.Name()) || op.Pkg == nil || op.Pkg.Pkg == nil {
+						return nil, nil
+					}
+					_, vt, _ := p.varName(p.ensureLoaded(op.Pkg.Pkg), op)
+					if vt != goVar {
+						return nil, nil
+					}
+				case *ssa.Function:
+					if call, ok := ins.(*ssa.Call); !ok || call.Call.Value != op {
+						return nil, nil
+					}
+				}
+			}
+		}
+	}
+	if liveBlks == 0 {
+		return nil, nil
+	}
+	return resolved, live
 }

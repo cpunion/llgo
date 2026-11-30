@@ -236,6 +236,9 @@ type context struct {
 	coroV2SpecFuncs     map[string]llssa.Function
 	coroV2SpecParamMap  map[*ssa.Parameter]*ssa.Function
 	coroV2SpecParamIdx  map[*ssa.Parameter]int
+	coroV2AvailExtDone  map[string]bool
+	coroV2AvailExtDepth int
+	coroV2InAvailExt    bool
 	coroV2GoSeq         int
 	files               []*ast.File
 }

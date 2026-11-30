@@ -3786,7 +3786,7 @@ func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level) {
 		minSize = ctx.CreateEnumAttribute(gllvm.AttributeKindID("minsize"), 0)
 	}
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if fn.IsDeclaration() {
+		if fn.IsDeclaration() || fn.Linkage() == gllvm.AvailableExternallyLinkage {
 			continue
 		}
 		fn.AddFunctionAttr(optSize)

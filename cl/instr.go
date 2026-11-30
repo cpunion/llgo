@@ -771,6 +771,9 @@ func (p *context) funcOf(fn *ssa.Function) (aFn llssa.Function, pyFn llssa.PyObj
 				aFn.Inline(llssa.NoInline)
 			}
 		}
+		if ftype == goFunc && !isCoroAsync && aFn != nil && !aFn.HasBody() {
+			p.coroV2TryEmitAvailableExternally(fn, aFn)
+		}
 	}
 	return
 }
@@ -2081,7 +2084,7 @@ func (p *context) recordCallerLocationForCall(b llssa.Builder, call *ssa.CallCom
 }
 
 func (p *context) emitPCLineLabel(b llssa.Builder, pos token.Pos) {
-	if p == nil || p.pkg == nil || p.fn == nil || !p.prog.FuncInfoSitesEnabled() || !p.shouldTrackCallerFrames() {
+	if p == nil || p.pkg == nil || p.fn == nil || p.coroV2InAvailExt || !p.prog.FuncInfoSitesEnabled() || !p.shouldTrackCallerFrames() {
 		return
 	}
 	target := p.prog.Target()
