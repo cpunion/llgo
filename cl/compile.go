@@ -2492,7 +2492,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			return
 		}
 		elem := p.type_(t.Elem(), llssa.InGo)
-		if p.isNonEscapingAppendVarargsAlloc(v, elem) {
+		if p.isNonEscapingAppendVarargsAlloc(v, elem) || p.isCoroV2BorrowedScalarAlloc(v, elem) {
 			ret = b.AllocEntry(elem)
 		} else {
 			heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
