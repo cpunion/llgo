@@ -25,6 +25,59 @@ func TestSchedulerOnlyInterruptsBlockingNetpoll(t *testing.T) {
 	}
 }
 
+func TestNonblockingNetpollWakesIdleWorkerWhenWaitersRemain(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	s.exitOnMain = true
+	ready := new(G)
+	woken := make(chan struct{}, 1)
+	enteredIdle := make(chan struct{}, 1)
+	var waiters int64 = 1
+	var firstNonblocking uint32
+
+	s.SetNetpollHooks(func(delay int64) *G {
+		if delay == 0 {
+			if atomicCasU32(&firstNonblocking, 0, 1) {
+				// Wait until worker 1 is parked on cond because worker 0 held
+				// netpollNonblocking when worker 1 tried to claim blocking poll.
+				<-enteredIdle
+				return ready
+			}
+			return nil
+		}
+		select {
+		case woken <- struct{}{}:
+		default:
+		}
+		atomicStoreI64(&waiters, 0)
+		s.Stop()
+		return nil
+	}, func() {}, func() bool {
+		return atomicLoadI64(&waiters) > 0
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Force worker 1 into findRunnable while worker 0 holds netpollNonblocking.
+		for atomicLoadU32(&s.netpollState) != netpollNonblocking {
+			osYield()
+		}
+		go func() {
+			for atomicLoadI64(&s.idleMs) == 0 {
+				osYield()
+			}
+			enteredIdle <- struct{}{}
+		}()
+		_ = s.findRunnable(&s.ps[1], false)
+	}()
+
+	if got := s.findRunnable(&s.ps[0], false); got != ready {
+		t.Fatalf("findRunnable returned %p, want %p", got, ready)
+	}
+	<-woken
+	<-done
+}
+
 func TestNetpollBatchCountsWakesBeforeParkCommit(t *testing.T) {
 	np := &Netpoller{waiters: 4}
 	beforePark := &G{parkState: parkArmed}

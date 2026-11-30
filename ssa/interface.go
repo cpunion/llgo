@@ -70,6 +70,11 @@ func (b Builder) cachedConcreteItab(tintf, typ Expr) Expr {
 	loaded.SetOrdering(llvm.AtomicOrderingAcquire)
 	loaded.SetAlignment(prog.PointerSize())
 	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
 	missing := b.impl.CreateICmp(llvm.IntEQ, loaded, llvm.ConstNull(tabTy.ll), "")
 	blks := b.Func.MakeBlocks(2)
 	b.If(Expr{missing, prog.Bool()}, blks[0], blks[1])
@@ -83,7 +88,11 @@ func (b Builder) cachedConcreteItab(tintf, typ Expr) Expr {
 	b.SetBlockEx(blks[1], AtEnd, false)
 	result := b.impl.CreatePHI(tabTy.ll, "")
 	result.AddIncoming([]llvm.Value{loaded, tab.impl}, []llvm.BasicBlock{orig, filled})
-	b.blk.last = blks[1].last
+	if updateTail {
+		b.blk.last = blks[1].last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
 	return Expr{result, tabTy}
 }
 

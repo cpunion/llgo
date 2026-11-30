@@ -753,9 +753,9 @@ func (s *Scheduler) wakeBlockingNetpoll() {
 }
 
 // WakeForNetpoll wakes an idle worker M when a goroutine parks on I/O and no
-// worker is currently polling the OS netpoller.
+// worker is currently blocking in the OS netpoller.
 func (s *Scheduler) WakeForNetpoll() {
-	if atomicLoadU32(&s.netpollState) == netpollIdle && atomicLoadI64(&s.idleMs) > 0 {
+	if atomicLoadU32(&s.netpollState) != netpollBlocking && atomicLoadI64(&s.idleMs) > 0 {
 		s.wakeWorker(true)
 	}
 }
@@ -1115,6 +1115,9 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 				readyList := s.hooks.Netpoll(0)
 				atomicStoreU32(&s.netpollState, netpollIdle)
 				if readyList != nil {
+					if atomicLoadI64(&s.idleMs) > 0 && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
+						s.wakeWorker(false)
+					}
 					return s.injectReadyList(p, readyList)
 				}
 			}

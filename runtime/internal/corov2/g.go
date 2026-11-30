@@ -72,6 +72,14 @@ type gPanicState struct {
 	deferPanics         []savedPanic
 }
 
+// Compile-time layout guards for compiler offsets and BDWGC GC_malloc_many
+// freelist link clearing (word 0 holds Preempt + 4 zero-initialized flags).
+const (
+	_ = uint(unsafe.Offsetof(G{}.Preempt))
+	_ = uint(8 - unsafe.Offsetof(G{}.SlabCur))
+	_ = uint(unsafe.Offsetof(G{}.SlabCur) - 8)
+)
+
 // G holds all per-goroutine execution state. Hot fields checked by compiled
 // code (Preempt, Panicking, Goexiting, Completed, SlabCur, SlabEnd) are pinned
 // at the top of the struct so LLVM loads them with small immediate offsets from %g.
