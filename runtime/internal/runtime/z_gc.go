@@ -74,7 +74,17 @@ func AllocAtomicZ(size uintptr) unsafe.Pointer {
 	if ret == nil {
 		panic("out of memory")
 	}
-	c.Memset(ret, 0, size)
+	if size <= 64 {
+		var off uintptr
+		for ; off+8 <= size; off += 8 {
+			*(*uint64)(unsafe.Add(ret, off)) = 0
+		}
+		for ; off < size; off++ {
+			*(*byte)(unsafe.Add(ret, off)) = 0
+		}
+	} else {
+		c.Memset(ret, 0, size)
+	}
 	if p := memProfileRatePtr; p != nil {
 		if rate := *p; rate == 1 || (rate > 1 && size >= uintptr(rate)) {
 			recordMemProfileAllocSlow(size)

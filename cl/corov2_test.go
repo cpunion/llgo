@@ -2080,3 +2080,136 @@ func main() {
 		t.Fatalf("corov2.defer.node escaped to native stack in chainedDefersAcrossSuspend$async:\n%s", rampBody("main.chainedDefersAcrossSuspend$async"))
 	}
 }
+
+func TestCoroV2OnceDoGuardIndexByteAndMapKeyStack(t *testing.T) {
+	// 1. Verify map[any]int lookup uses stack alloca (EntryAllocaT) rather than heap AllocU.
+	{
+		const src = `package main
+
+//go:noinline
+func LookupAny(m map[any]int, k any) int {
+	return m[k]
+}
+
+func main() {
+	_ = LookupAny(map[any]int{1: 2}, 1)
+}
+`
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf := types.Config{Importer: importer.Default()}
+		ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("main", "main"), []*ast.File{file}, ssa.SanityCheckFunctions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog := llssa.NewProgram(nil)
+		defer prog.Dispose()
+		prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+		prog.EnableCoroV2(true)
+		rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog.SetRuntime(rtPkg)
+		lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+			prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+			cl.Options{CoroV2: true},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+			t.Fatalf("LowerCoroV2Module failed: %v", err)
+		}
+		ir := lpkg.String()
+		needle := `define i64 @main.LookupAny(`
+		start := strings.Index(ir, needle)
+		if start < 0 {
+			t.Fatalf("missing %s in lowered IR", needle)
+		}
+		body := ir[start:]
+		if end := strings.Index(body, "\n}\n"); end >= 0 {
+			body = body[:end+3]
+		}
+		if strings.Contains(body, `runtime.AllocU`) {
+			t.Fatalf("expected map[any]int key to use stack alloca rather than AllocU:\n%s", body)
+		}
+		if !strings.Contains(body, `alloca `) {
+			t.Fatalf("expected entry-block stack alloca for map[any]int key:\n%s", body)
+		}
+	}
+
+	// 2. Verify real stdlib bytes.IndexByte lowers internal/bytealg.IndexByte to C memchr,
+	//    and net/textproto.canonicalMIMEHeaderKey emits inline acquire load for sync.Once.Do
+	//    with SingleCallSyncFastPlan (.susp).
+	fset := token.NewFileSet()
+	cfg := &packages.Config{
+		Mode: packages.LoadAllSyntax,
+		Fset: fset,
+		Env:  append(os.Environ(), "CGO_ENABLED=0"),
+	}
+	loaded, err := packages.Load(cfg, "bytes", "net/textproto")
+	if err != nil {
+		t.Fatalf("packages.Load: %v", err)
+	}
+	ssaProg, ssaPkgs := ssautil.AllPackages(loaded, ssa.SanityCheckFunctions|ssa.InstantiateGenerics)
+	ssaProg.Build()
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pkg := range loaded {
+		prog := llssa.NewProgram(nil)
+		prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+		prog.EnableCoroV2(true)
+		prog.SetRuntime(rtPkg)
+		lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+			prog, nil, nil, nil, ssaPkgs[i], pkg.Syntax, nil, false,
+			cl.Options{CoroV2: true},
+		)
+		if err != nil {
+			prog.Dispose()
+			t.Fatal(err)
+		}
+		if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+			prog.Dispose()
+			t.Fatalf("LowerCoroV2Module(%s) failed: %v", pkg.PkgPath, err)
+		}
+		ir := lpkg.String()
+		prog.Dispose()
+		switch pkg.PkgPath {
+		case "bytes":
+			needle := `define i64 @bytes.IndexByte(`
+			start := strings.Index(ir, needle)
+			if start < 0 {
+				t.Fatalf("missing %s in bytes IR", needle)
+			}
+			body := ir[start:]
+			if end := strings.Index(body, "\n}\n"); end >= 0 {
+				body = body[:end+3]
+			}
+			if !strings.Contains(body, `call ptr @memchr(`) {
+				t.Fatalf("expected bytes.IndexByte to lower to memchr:\n%s", body)
+			}
+		case "net/textproto":
+			needle := `define ptr @"net/textproto.canonicalMIMEHeaderKey$async"(`
+			start := strings.Index(ir, needle)
+			if start < 0 {
+				t.Fatalf("missing %s in net/textproto IR", needle)
+			}
+			body := ir[start:]
+			if end := strings.Index(body, "\n}\n"); end >= 0 {
+				body = body[:end+3]
+			}
+			if !strings.Contains(body, `load atomic i32, ptr @"net/textproto.commonHeaderOnce" acquire`) {
+				t.Fatalf("expected inline acquire load of sync.Once.done in canonicalMIMEHeaderKey$async:\n%s", body)
+			}
+			if !strings.Contains(ir, `@"net/textproto.canonicalMIMEHeaderKey$async.susp"(`) {
+				t.Fatalf("expected canonicalMIMEHeaderKey to use SingleCallSyncFastPlan (.susp)")
+			}
+		}
+	}
+}

@@ -1050,3 +1050,78 @@ func TestLocalFairnessPollPreservesPendingHandoff(t *testing.T) {
 		t.Fatal("ordinary preemption should remain independent of local fairness")
 	}
 }
+
+func TestOnBindPMutualExclusion(t *testing.T) {
+	// Exact per-P mutual exclusion check with procs=1 + blocking syscall retake:
+	// main worker owns P0, enters syscall (OnBindP(-1)), sysmon retakes P0 to
+	// compWorker (OnBindP(0)), compWorker finishes and unbinds (OnBindP(-1)),
+	// main worker exits syscall (OnBindP(0)), then exits workerLoop (OnBindP(-1)).
+	var p0Owners atomic.Int32
+	var p0Violations atomic.Int32
+	var p0Binds atomic.Int32
+	var p0Unbinds atomic.Int32
+
+	var s1 *Scheduler
+	s1 = NewScheduler(1, Hooks{
+		OnBindP: func(pid int32) {
+			if pid == 0 {
+				p0Binds.Add(1)
+				if p0Owners.Add(1) != 1 {
+					p0Violations.Add(1)
+				}
+			} else if pid == -1 {
+				p0Unbinds.Add(1)
+				if p0Owners.Add(-1) != 0 {
+					p0Violations.Add(1)
+				}
+			} else {
+				p0Violations.Add(1)
+			}
+		},
+	})
+
+	compRan := make(chan struct{})
+	releaseSyscall := make(chan struct{})
+	s1.Spawn(nil, func(g *G) unsafe.Pointer {
+		s1.Spawn(g, func(g2 *G) unsafe.Pointer {
+			close(compRan)
+			return nil
+		})
+		s1.EnterSyscall(g)
+		<-releaseSyscall
+		s1.ExitSyscall(g)
+		return nil
+	})
+	done := make(chan struct{})
+	go func() {
+		s1.RunUntilIdle()
+		close(done)
+	}()
+
+	lastTicks := make([]uint32, 1)
+	sameCount := make([]uint32, 1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s1.RetakeSyscalls(lastTicks, sameCount)
+		select {
+		case <-compRan:
+			goto retaken
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Fatal("timed out waiting for syscall retake compensation worker")
+retaken:
+	close(releaseSyscall)
+	<-done
+
+	if v := p0Violations.Load(); v != 0 {
+		t.Fatalf("OnBindP mutual exclusion violations = %d", v)
+	}
+	if p0Owners.Load() != 0 {
+		t.Fatalf("p0Owners leaked = %d, want 0", p0Owners.Load())
+	}
+	if p0Binds.Load() < 3 || p0Binds.Load() != p0Unbinds.Load() {
+		t.Fatalf("unbalanced OnBindP calls: binds=%d unbinds=%d", p0Binds.Load(), p0Unbinds.Load())
+	}
+}

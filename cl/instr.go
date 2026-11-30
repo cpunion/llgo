@@ -541,6 +541,49 @@ func (p *context) tryMul64(b llssa.Builder, fn *ssa.Function, call *ssa.CallComm
 	return b.Mul64(p.type_(results, llssa.InGo), x, y), true
 }
 
+// tryIndexByte lowers internal/bytealg.IndexByte and IndexByteString to an
+// inline length-guarded C memchr call on native CoroV2 targets, avoiding
+// translated plan9asm SIMD shuffle overhead on arm64.
+func (p *context) tryIndexByte(b llssa.Builder, fn *ssa.Function, call *ssa.CallCommon) (llssa.Expr, bool) {
+	if p.prog.Target().Target != "" || p.prog.Target().GOARCH == "wasm" ||
+		fn.Pkg == nil || fn.Pkg.Pkg == nil || fn.Synthetic != "" || len(call.Args) != 2 {
+		return llssa.Nil, false
+	}
+	if strings.TrimPrefix(fn.Pkg.Pkg.Path(), "github.com/xgo-dev/llgo/runtime/internal/lib/") != "internal/bytealg" {
+		return llssa.Nil, false
+	}
+	name := fn.Name()
+	if name != "IndexByte" && name != "IndexByteString" {
+		return llssa.Nil, false
+	}
+	results := fn.Signature.Results()
+	if results.Len() != 1 {
+		return llssa.Nil, false
+	}
+	if resBasic, ok := results.At(0).Type().Underlying().(*types.Basic); !ok || resBasic.Kind() != types.Int {
+		return llssa.Nil, false
+	}
+	if cBasic, ok := call.Args[1].Type().Underlying().(*types.Basic); !ok || cBasic.Kind() != types.Uint8 {
+		return llssa.Nil, false
+	}
+	if name == "IndexByte" {
+		sl, ok := call.Args[0].Type().Underlying().(*types.Slice)
+		if !ok {
+			return llssa.Nil, false
+		}
+		if elemBasic, ok := sl.Elem().Underlying().(*types.Basic); !ok || elemBasic.Kind() != types.Uint8 {
+			return llssa.Nil, false
+		}
+	} else {
+		if sBasic, ok := call.Args[0].Type().Underlying().(*types.Basic); !ok || sBasic.Kind() != types.String {
+			return llssa.Nil, false
+		}
+	}
+	seq := p.compileValue(b, call.Args[0])
+	ch := p.compileValue(b, call.Args[1])
+	return b.IndexByteMemchr(seq, ch), true
+}
+
 // Darwin syscall trampoline remap rationale:
 // - open/openat/fcntl/ioctl: avoid varargs/ABI width mismatches when calling through llgo.syscall.
 // - fdopendir/readdir_r (plus closedir for call-chain consistency): avoid darwin/amd64 INODE64 symbol-name mismatches.
@@ -2677,6 +2720,9 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 			}
 		}
 		if p.coroV2Enabled() && act == llssa.Call {
+			if idx, handled := p.tryIndexByte(b, cv, call); handled {
+				return idx
+			}
 			if fixed, handled := p.tryDarwinSyscall3(b, cv, call); handled {
 				return fixed
 			}

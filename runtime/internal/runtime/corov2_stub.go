@@ -13,6 +13,8 @@ func coroV2NumGoroutine() int    { return 0 }
 func coroV2Gosched()             {}
 func CoroV2EnterSyscall()        {}
 func CoroV2ExitSyscall()         {}
+func CoroV2CurrentPID() int32       { return -1 }
+func CoroV2ConfiguredMaxProcs() int { return 0 }
 func coroV2RunOrEnqueueCleanup(fn func()) {
 	fn()
 }

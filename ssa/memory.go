@@ -279,6 +279,30 @@ func (b Builder) AllocaT(t Type) (ret Expr) {
 	return
 }
 
+// EntryAllocaT allocates a stack slot in the function's entry block so
+// loop-executed temporary slots (e.g. map lookup/assign keys) never grow the
+// stack per iteration and stay compatible with LLVM CoroSplit.
+func (b Builder) EntryAllocaT(t Type) (ret Expr) {
+	prog := b.Prog
+	if b.Func != nil && b.Func.coroV2 != nil {
+		ret.impl = b.Func.coroV2.EntryAlloca(t.ll, "")
+	} else if b.Func != nil && !b.Func.impl.IsNil() {
+		entry := b.Func.impl.FirstBasicBlock()
+		eb := prog.ctx.NewBuilder()
+		defer eb.Dispose()
+		if first := entry.FirstInstruction(); !first.IsNil() {
+			eb.SetInsertPointBefore(first)
+		} else {
+			eb.SetInsertPointAtEnd(entry)
+		}
+		ret.impl = eb.CreateAlloca(t.ll, "")
+	} else {
+		ret.impl = llvm.CreateAlloca(b.impl, t.ll)
+	}
+	ret.Type = prog.Pointer(t)
+	return
+}
+
 /* TODO(xsw):
 // AllocaU allocates uninitialized space for n*sizeof(elem) bytes.
 func (b Builder) AllocaU(elem Type, n ...int64) (ret Expr) {

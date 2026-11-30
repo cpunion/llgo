@@ -977,6 +977,48 @@ const (
 // null) it stays on the native stack with zero coroutine frame allocation; on
 // cold suspension (childHdl != null) it tail-calls suspFn(g, res, savedCur,
 // [slot,] liveArgs...) which lazily allocates its coroutine frame and suspends.
+// EmitCoroV2OnceDoGuard emits an inline acquire load of sync.Once.done (uint32
+// at offset 0), running emitSlow only when done == 0 and skipping the async
+// sync.(*Once).Do call completely on the initialized fast path.
+func (b Builder) EmitCoroV2OnceDoGuard(oncePtr Expr, emitSlow func()) {
+	ctx := b.Prog.ctx
+	fn := b.Func.impl
+	i32Ty := b.Prog.tyInt32()
+	done := b.impl.CreateLoad(i32Ty, oncePtr.impl, "corov2.once.done")
+	done.SetOrdering(llvm.AtomicOrderingAcquire)
+	done.SetAlignment(4)
+	isZero := b.impl.CreateICmp(llvm.IntEQ, done, llvm.ConstInt(i32Ty, 0, false), "corov2.once.zero")
+	slowBB := ctx.AddBasicBlock(fn, "corov2.once.slow")
+	contBB := ctx.AddBasicBlock(fn, "corov2.once.cont")
+	b.impl.CreateCondBr(isZero, slowBB, contBB)
+
+	b.impl.SetInsertPointAtEnd(slowBB)
+	if b.blk != nil {
+		b.blk.last = slowBB
+	}
+	emitSlow()
+	if cur := b.impl.GetInsertBlock(); !bbHasTerminator(cur) {
+		b.impl.CreateBr(contBB)
+	}
+
+	b.impl.SetInsertPointAtEnd(contBB)
+	if b.blk != nil {
+		b.blk.last = contBB
+	}
+}
+
+func bbHasTerminator(bb llvm.BasicBlock) bool {
+	last := bb.LastInstruction()
+	if last.IsNil() {
+		return false
+	}
+	switch last.InstructionOpcode() {
+	case llvm.Ret, llvm.Br, llvm.Switch, llvm.IndirectBr, llvm.Invoke, llvm.Unreachable, llvm.Resume:
+		return true
+	}
+	return false
+}
+
 func (b Builder) EmitCoroV2SyncFastCall(
 	fn Function,
 	callee llvm.Value,

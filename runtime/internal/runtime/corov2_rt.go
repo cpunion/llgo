@@ -17,6 +17,32 @@ const platformCoroV2LLGoFiles = "; _wrap/corov2_unwind.c"
 //llgointernal:tls
 var currentCoroG uintptr
 
+// currentCoroPIDPlus1 stores (pid + 1) while this OS thread owns a CoroV2 P,
+// or 0 when unbound. Allows sync.Pool and runtime caches to index per-P slots
+// via native TLS without pthread_getspecific.
+//
+//llgointernal:tls
+var currentCoroPIDPlus1 int32
+
+var coroMaxProcsCached int
+
+// CoroV2CurrentPID returns the currently bound CoroV2 processor ID, or -1 if
+// the calling thread is not bound to a P.
+func CoroV2CurrentPID() int32 {
+	return currentCoroPIDPlus1 - 1
+}
+
+// CoroV2ConfiguredMaxProcs returns the configured CoroV2 processor count even
+// before RunCoroV2Main creates coroSched (e.g. for sync.Pool created in init).
+func CoroV2ConfiguredMaxProcs() int {
+	if n := coroMaxProcsCached; n > 0 {
+		return n
+	}
+	n := coroV2DetectMaxProcs()
+	coroMaxProcsCached = n
+	return n
+}
+
 var coroSched *corov2.Scheduler
 var coroNetpoller *corov2.Netpoller
 var coroAddrSema corov2.AddrSemaTable
@@ -532,7 +558,7 @@ func coroV2InitGC(maxProcs int) {
 // RunCoroV2Main boots the Route B coroutine scheduler and executes mainEntry
 // (the compiler-generated __llgo_coro_main$async coroutine) as goroutine 1.
 func RunCoroV2Main(mainEntry unsafe.Pointer) {
-	maxProcs := coroV2DetectMaxProcs()
+	maxProcs := CoroV2ConfiguredMaxProcs()
 	coroV2InitGC(maxProcs)
 	atomic.Store(&coroSysmonStop, 0)
 	sched := corov2.NewScheduler(maxProcs, corov2.Hooks{
@@ -554,6 +580,13 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 		UnhandledPanic: coroV2UnhandledPanic,
 		OnBindG: func(g *corov2.G) {
 			currentCoroG = uintptr(unsafe.Pointer(g))
+		},
+		OnBindP: func(pid int32) {
+			if pid >= 0 {
+				currentCoroPIDPlus1 = pid + 1
+			} else {
+				currentCoroPIDPlus1 = 0
+			}
 		},
 	})
 	coroSched = sched

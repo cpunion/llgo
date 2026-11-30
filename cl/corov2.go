@@ -979,7 +979,7 @@ func (p *context) coroV2TryTailCall(b llssa.Builder, instr ssa.Instruction) bool
 
 	if mthd := call.Method; mthd != nil {
 		o := p.compileValue(b, call.Value)
-		im := b.Imethod(o, mthd)
+		im := b.ImethodLocal(o, mthd)
 		hasVArg := fnNormal
 		if llssa.HasNameValist(call.Signature()) {
 			hasVArg = fnHasVArg
@@ -1591,6 +1591,7 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 		pkgPath = p.pkg.Path()
 	}
 	allowLeafLoops := corov2.IsLeafLoopPlainPkg(pkgPath)
+	allowStdlibSyncFast := allowLeafLoops || pkgPath == "io"
 
 	live := corov2.LiveBlocks(f)
 	n := len(f.Blocks)
@@ -1768,10 +1769,14 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 					isSusp bool
 					csig   *types.Signature
 				)
-				if iv.Call.Method != nil {
-					// Interface dispatch cannot be proven non-cyclic (an
-					// implementation may re-enter f), so retain coroutine lowering.
-					return nil
+				if mthd := iv.Call.Method; mthd != nil {
+					if !allowStdlibSyncFast || p.reflectTypeMethodCheck(&iv.Call, mthd).Kind != 0 {
+						// User interface dispatch cannot be proven non-cyclic (an
+						// implementation may re-enter f), so retain coroutine lowering.
+						return nil
+					}
+					isSusp = true
+					csig = p.patchType(mthd.Type()).(*types.Signature)
 				} else {
 					kind := p.funcKind(iv.Call.Value)
 					if kind == fnIgnore {
@@ -1795,7 +1800,23 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 								if cv.Pkg != nil && cv.Pkg.Pkg != nil && cv.Pkg.Pkg.Path() == "reflect" {
 									return nil
 								}
-								if !p.coroV2Analyzer.IsProvenAcyclicCall(f, cv) {
+								acyclic := p.coroV2Analyzer.IsProvenAcyclicCall(f, cv)
+								if !acyclic && allowStdlibSyncFast {
+									acyclic = p.coroV2Analyzer.IsProvenStaticAcyclicCall(f, cv)
+								}
+								if !acyclic && p.coroV2IsSyncOnceDo(cv, &iv.Call) {
+									var cbFn *ssa.Function
+									switch cb := iv.Call.Args[1].(type) {
+									case *ssa.Function:
+										cbFn = cb
+									case *ssa.MakeClosure:
+										cbFn, _ = cb.Fn.(*ssa.Function)
+									}
+									if cbFn != nil && p.coroV2Analyzer.IsProvenAcyclicCall(f, cbFn) {
+										acyclic = true
+									}
+								}
+								if !acyclic {
 									return nil
 								}
 								isSusp = true
@@ -1999,7 +2020,7 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 			}
 		}
 	}
-	if postCount > 12 || postInstrs > 70 {
+	if postCount > 28 || postInstrs > 180 {
 		return nil
 	}
 
@@ -2530,6 +2551,36 @@ func (p *context) beginCoroV2SyncSusp(
 	}
 }
 
+func (p *context) coroV2IsSyncOnceDo(cv *ssa.Function, call *ssa.CallCommon) bool {
+	if cv == nil || cv.Name() != "Do" || cv.Pkg == nil || cv.Pkg.Pkg == nil || len(call.Args) != 2 {
+		return false
+	}
+	if strings.TrimPrefix(cv.Pkg.Pkg.Path(), "github.com/xgo-dev/llgo/runtime/internal/lib/") != "sync" {
+		return false
+	}
+	if cv.Signature == nil || cv.Signature.Recv() == nil || cv.Signature.Results().Len() != 0 {
+		return false
+	}
+	ptr, ok := cv.Signature.Recv().Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	st, ok := ptr.Elem().Underlying().(*types.Struct)
+	if !ok || st.NumFields() == 0 {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		fld := st.Field(i)
+		ft := p.patchType(fld.Type())
+		sz := p.prog.SizeOf(p.type_(ft, llssa.InGo))
+		if sz == 0 {
+			continue
+		}
+		return fld.Name() == "done" && sz == 4
+	}
+	return false
+}
+
 func (p *context) coroV2TrySyncFastCall(b llssa.Builder, call *ssa.CallCommon) (llssa.Expr, bool) {
 	st := p.coroV2
 	if st == nil || st.syncFastPlan == nil || call != &st.syncFastPlan.callInstr.Call {
@@ -2546,7 +2597,7 @@ func (p *context) coroV2TrySyncFastCall(b llssa.Builder, call *ssa.CallCommon) (
 
 	if mthd := call.Method; mthd != nil {
 		o := p.compileValue(b, call.Value)
-		im := b.Imethod(o, mthd)
+		im := b.ImethodLocal(o, mthd)
 		hasVArg := fnNormal
 		if llssa.HasNameValist(call.Signature()) {
 			hasVArg = fnHasVArg
@@ -2562,8 +2613,19 @@ func (p *context) coroV2TrySyncFastCall(b llssa.Builder, call *ssa.CallCommon) (
 	switch cv := call.Value.(type) {
 	case *ssa.Function:
 		aFn, _, _ := p.compileFunction(cv)
-		args := p.compileValues(b, call.Args, kind)
 		origSig := p.patchType(cv.Signature).(*types.Signature)
+		if p.coroV2IsSyncOnceDo(cv, call) {
+			oncePtr := p.compileValue(b, call.Args[0])
+			b.EmitCoroV2OnceDoGuard(oncePtr, func() {
+				fnArg := p.compileValue(b, call.Args[1])
+				b.EmitCoroV2SyncFastCall(
+					st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, []llssa.Expr{oncePtr, fnArg},
+					plan.resMode, st.syncSuspFn, plan.suspSig, liveArgs, st.syncDesc, line, st.syncFallbackRaw,
+				)
+			})
+			return llssa.Nil, true
+		}
+		args := p.compileValues(b, call.Args, kind)
 		return b.EmitCoroV2SyncFastCall(
 			st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, args, plan.resMode, st.syncSuspFn, plan.suspSig, liveArgs, st.syncDesc, line, st.syncFallbackRaw,
 		), true
@@ -4137,6 +4199,15 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 		aFn, _, ftype := p.compileFunction(cv)
 		if ftype != goFunc || !p.coroV2FuncIsAsync(cv) {
 			return llssa.Nil, false
+		}
+		if p.coroV2IsSyncOnceDo(cv, call) {
+			oncePtr := p.compileValue(b, call.Args[0])
+			origSig := p.patchType(cv.Signature).(*types.Signature)
+			b.EmitCoroV2OnceDoGuard(oncePtr, func() {
+				fnArg := p.compileValue(b, call.Args[1])
+				st.coro.EmitCallAsync(aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, []llssa.Expr{oncePtr, fnArg}, line, st.unwindBlk)
+			})
+			return llssa.Nil, true
 		}
 		args := p.compileValues(b, call.Args, kind)
 		var reflectCheck llssa.ReflectMethodCheck

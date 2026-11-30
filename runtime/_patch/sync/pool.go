@@ -140,11 +140,12 @@ func (p *Pool) pin() (*poolLocal, int) {
 }
 
 func (p *Pool) pinSlow() (*poolLocal, int) {
-	p.once.Do(func() {
-		atomic.StorePointer(&p.local, runtime_poolLocalAlloc(&p.victim))
-	})
-	l := &poolLocal{}
-	runtime_poolLocalSet(p.local, unsafe.Pointer(l))
+	ptr := runtime_poolLocalInit(&p.local, &p.victim)
+	l := (*poolLocal)(runtime_poolLocalGet(ptr))
+	if l == nil {
+		l = &poolLocal{}
+		runtime_poolLocalSet(ptr, unsafe.Pointer(l))
+	}
 	return l, 0
 }
 
@@ -167,5 +168,6 @@ func poolCleanup() {}
 // Implemented in runtime. Keeping the dynamic TLS implementation behind these
 // hooks lets the patched standard package retain its original dependency graph.
 func runtime_poolLocalAlloc(victim *unsafe.Pointer) unsafe.Pointer
+func runtime_poolLocalInit(local, victim *unsafe.Pointer) unsafe.Pointer
 func runtime_poolLocalGet(handle unsafe.Pointer) unsafe.Pointer
 func runtime_poolLocalSet(handle, local unsafe.Pointer)

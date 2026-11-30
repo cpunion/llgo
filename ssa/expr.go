@@ -958,6 +958,72 @@ func (b Builder) coroV2StringEqual(x, y Expr) Expr {
 	return Expr{phi, tret}
 }
 
+// IndexByteMemchr lowers internal/bytealg.IndexByte and IndexByteString to a
+// length-guarded C memchr call, avoiding slow translated SIMD shuffles on arm64
+// while preserving exact Go -1 / byte-offset semantics.
+func (b Builder) IndexByteMemchr(seq, ch Expr) Expr {
+	prog := b.Prog
+	tret := prog.Int()
+	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
+
+	dataPtr := b.impl.CreateExtractValue(seq.impl, 0, "")
+	seqLen := b.impl.CreateExtractValue(seq.impl, 1, "")
+	zeroLen := b.impl.CreateICmp(llvm.IntEQ, seqLen, llvm.ConstInt(seqLen.Type(), 0, false), "")
+
+	blks := b.Func.MakeBlocks(2)
+	callBlk, doneBlk := blks[0], blks[1]
+	b.If(Expr{zeroLen, prog.Bool()}, doneBlk, callBlk)
+
+	b.SetBlockEx(callBlk, AtEnd, false)
+	memchrSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(
+			types.NewParam(token.NoPos, nil, "", types.Typ[types.UnsafePointer]),
+			types.NewParam(token.NoPos, nil, "", types.Typ[types.Int32]),
+			types.NewParam(token.NoPos, nil, "", types.Typ[types.Uintptr]),
+		),
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.UnsafePointer])),
+		false,
+	)
+	memchrExpr := b.Pkg.cFunc("memchr", memchrSig)
+	memchrFn := memchrExpr.impl
+	memchrTy := memchrFn.GlobalValueType()
+	cArg := b.impl.CreateZExt(ch.impl, memchrTy.ParamTypes()[1], "")
+	lenArg := seqLen
+	if paramLenTy := memchrTy.ParamTypes()[2]; paramLenTy != lenArg.Type() {
+		lenArg = b.impl.CreateIntCast(lenArg, paramLenTy, "")
+	}
+	found := b.impl.CreateCall(memchrTy, memchrFn, []llvm.Value{dataPtr, cArg, lenArg}, "")
+	isNil := b.impl.CreateICmp(llvm.IntEQ, found, llvm.ConstNull(found.Type()), "")
+	uptrTy := prog.Uintptr().ll
+	diff := b.impl.CreateSub(
+		b.impl.CreatePtrToInt(found, uptrTy, ""),
+		b.impl.CreatePtrToInt(dataPtr, uptrTy, ""),
+		"",
+	)
+	if diff.Type() != tret.ll {
+		diff = b.impl.CreateIntCast(diff, tret.ll, "")
+	}
+	negOne := llvm.ConstInt(tret.ll, ^uint64(0), true)
+	res := b.impl.CreateSelect(isNil, negOne, diff, "")
+	callEnd := b.impl.GetInsertBlock()
+	b.Jump(doneBlk)
+
+	b.SetBlockEx(doneBlk, AtEnd, false)
+	phi := b.impl.CreatePHI(tret.ll, "")
+	phi.AddIncoming([]llvm.Value{negOne, res}, []llvm.BasicBlock{orig, callEnd})
+	if updateTail {
+		b.blk.last = doneBlk.last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
+	return Expr{phi, tret}
+}
+
 // coroV2FaceEqual fast-paths interface equality inline for nil operands,
 // concrete type mismatches, and pointer concrete types (which are always
 // comparable and direct-iface), falling back to runtime.EfaceEqual only for

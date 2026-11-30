@@ -60,6 +60,10 @@ type Hooks struct {
 	// right after, allowing the host runtime to maintain a TLS current-G slot
 	// for Plain functions calling runtime.Panic, go, or NumGoroutine.
 	OnBindG func(g *G)
+	// OnBindP is invoked with p.id when a worker M acquires exclusive ownership
+	// of a P, and with -1 before releasing it (on worker exit or EnterSyscall).
+	// Guarantees single-M mutual exclusion for per-P TLS-indexed runtime caches.
+	OnBindP func(pid int32)
 }
 
 // P holds per-processor local scheduling state (LIFO runnext + circular runq).
@@ -879,6 +883,9 @@ func (s *Scheduler) EnterSyscall(g *G) {
 		return
 	}
 	g.inSyscall = 1
+	if s.hooks.OnBindP != nil {
+		s.hooks.OnBindP(-1)
+	}
 	atomicStoreU32(&p.syscallTick, p.syscallTick+1)
 	atomicStoreU32(&p.inSyscall, 1)
 }
@@ -896,9 +903,15 @@ func (s *Scheduler) ExitSyscall(g *G) {
 		return
 	}
 	if atomicCasU32(&p.inSyscall, 1, 0) {
+		if s.hooks.OnBindP != nil {
+			s.hooks.OnBindP(p.id)
+		}
 		return
 	}
 	if atomicLoadU32(&p.inSyscall) == 0 {
+		if s.hooks.OnBindP != nil {
+			s.hooks.OnBindP(p.id)
+		}
 		return
 	}
 	p.retakeMu.lock()
@@ -908,6 +921,9 @@ func (s *Scheduler) ExitSyscall(g *G) {
 		p.retakeCond.wait(&p.retakeMu)
 	}
 	p.retakeMu.unlock()
+	if s.hooks.OnBindP != nil {
+		s.hooks.OnBindP(p.id)
+	}
 }
 
 func (s *Scheduler) wakeAllWorkers() {
@@ -1075,9 +1091,15 @@ func (s *Scheduler) isDone() bool {
 }
 
 func (s *Scheduler) workerLoop(p *P, isComp bool) {
+	if s.hooks.OnBindP != nil {
+		s.hooks.OnBindP(p.id)
+	}
 	for {
 		g := s.findRunnable(p, isComp)
 		if g == nil {
+			if s.hooks.OnBindP != nil {
+				s.hooks.OnBindP(-1)
+			}
 			return
 		}
 		s.execG(p, g)

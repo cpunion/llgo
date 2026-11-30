@@ -1702,7 +1702,7 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 		return false
 	}
 	fn := v.Parent()
-	if fn == nil || len(fn.Blocks) == 0 || isBlockInLoop(v.Block()) {
+	if fn == nil || len(fn.Blocks) == 0 {
 		return false
 	}
 	if sz := p.prog.SizeOf(elem); sz == 0 || sz > 512 {
@@ -1713,12 +1713,13 @@ func (p *context) isCoroV2NonEscapingAlloc(v *ssa.Alloc, elem llssa.Type) bool {
 			return false
 		}
 	}
+	inLoop := isBlockInLoop(v.Block())
 	// Only a split coroutine can keep an address stable while a child
 	// suspends. Lazy/fast wrappers may forward ownership from their
 	// native stack to a continuation, so keep their existing restriction.
 	st := p.coroV2
 	frameLocal := st != nil && st.coro != nil && (st.fastBlks == nil || !st.fastBlks[v.Block().Index])
-	return p.coroV2ValueDoesNotEscape(v, 0, frameLocal)
+	return p.coroV2ValueDoesNotEscapeEx(v, 0, frameLocal, inLoop, nil)
 }
 
 // planCoroV2ReadonlyCapture defers heap boxing of a read-only parameter or
@@ -1957,6 +1958,10 @@ func (p *context) tryCoroV2StackMakeSlice(b llssa.Builder, v *ssa.MakeSlice, t l
 }
 
 func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal bool) bool {
+	return p.coroV2ValueDoesNotEscapeEx(root, depth, frameLocal, false, nil)
+}
+
+func (p *context) coroV2ValueDoesNotEscapeEx(root ssa.Value, depth int, frameLocal bool, loopLocal bool, visiting map[*ssa.Parameter]bool) bool {
 	work := []ssa.Value{root}
 	seen := map[ssa.Value]bool{root: true}
 	for len(work) > 0 {
@@ -1993,6 +1998,9 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 					work = append(work, r)
 				}
 			case *ssa.Phi:
+				if loopLocal && depth == 0 {
+					return false
+				}
 				if !seen[r] {
 					seen[r] = true
 					work = append(work, r)
@@ -2005,6 +2013,30 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 				}
 			case *ssa.ChangeType:
 				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.ChangeInterface:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.TypeAssert:
+				if r.X != cur {
+					return false
+				}
+				if !seen[r] {
+					seen[r] = true
+					work = append(work, r)
+				}
+			case *ssa.Extract:
+				if r.Tuple != cur {
 					return false
 				}
 				if !seen[r] {
@@ -2046,7 +2078,7 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 					return false
 				}
 			case *ssa.BinOp:
-				if r.Op != token.EQL && r.Op != token.NEQ {
+				if loopLocal || (r.Op != token.EQL && r.Op != token.NEQ) {
 					return false
 				}
 			case *ssa.Call:
@@ -2072,7 +2104,7 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 				if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
 					return false
 				}
-				pkgPath := callee.Pkg.Pkg.Path()
+				pkgPath := strings.TrimPrefix(callee.Pkg.Pkg.Path(), "github.com/xgo-dev/llgo/runtime/internal/lib/")
 				name := callee.Name()
 				switch {
 				case pkgPath == llssa.PkgRuntime && (name == "noescape" || name == "stringStructOf"):
@@ -2083,10 +2115,12 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 					}
 				case pkgPath == llssa.PkgRuntime && (name == "memhash" || name == "memhash32" || name == "memhash64" || name == "strhash" || name == "memequal" || name == "memequal32" || name == "memequal64" || name == "strequal" || name == "readUnaligned32" || name == "readUnaligned64"):
 					// Pure leaf readers: pointer never escapes.
+				case pkgPath == "internal/bytealg" && (name == "IndexByte" || name == "IndexByteString" || name == "Equal" || name == "Compare" || name == "Count" || name == "Index" || name == "LastIndexByte" || name == "IndexRabinKarp"):
+					// Pure leaf bytealg readers: slice/string never escapes.
 				case pkgPath == "github.com/xgo-dev/llgo/runtime/internal/clite" && (name == "Memcmp" || name == "Memset" || name == "Memcpy" || name == "Memmove"):
 					// Pure C memory leaf ops: pointer never escapes.
 				default:
-					if depth >= 4 {
+					if depth >= 5 {
 						return false
 					}
 					callee = p.resolveNonRedirectedGoCallee(callee)
@@ -2116,7 +2150,17 @@ func (p *context) coroV2ValueDoesNotEscape(root ssa.Value, depth int, frameLocal
 						if idx >= len(callee.Params) {
 							return false
 						}
-						if !p.coroV2ValueDoesNotEscape(callee.Params[idx], depth+1, frameLocal) {
+						param := callee.Params[idx]
+						if visiting != nil && visiting[param] {
+							continue
+						}
+						if visiting == nil {
+							visiting = make(map[*ssa.Parameter]bool, 8)
+						}
+						visiting[param] = true
+						ok := p.coroV2ValueDoesNotEscapeEx(param, depth+1, frameLocal, loopLocal, visiting)
+						delete(visiting, param)
+						if !ok {
 							return false
 						}
 					}
@@ -2690,10 +2734,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			return
 		}
 		elem := p.type_(t.Elem(), llssa.InGo)
-		if p.isNonEscapingAppendVarargsAlloc(v, elem) || p.isCoroV2BorrowedScalarAlloc(v, elem) {
+		if p.isNonEscapingAppendVarargsAlloc(v, elem) || p.isCoroV2BorrowedScalarAlloc(v, elem) || p.isCoroV2NonEscapingAlloc(v, elem) {
 			ret = b.AllocEntry(elem)
 		} else {
-			heap := v.Heap && !isNoEscapeSyscallVarargs(v) && !p.isCoroV2NonEscapingAlloc(v, elem)
+			heap := v.Heap && !isNoEscapeSyscallVarargs(v)
 			if heap && p.planCoroV2ReadonlyCapture(v, elem) {
 				if p.coroV2.tailOnly {
 					return

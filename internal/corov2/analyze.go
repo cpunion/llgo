@@ -264,6 +264,96 @@ func (a *Analyzer) IsProvenAcyclicCall(caller, callee *ssa.Function) bool {
 	return dfs(callee)
 }
 
+// IsProvenStaticAcyclicCall reports whether callee cannot reach caller or form
+// a static recursion cycle along direct calls, treating interface invokes and
+// indirect closure calls as external boundaries. Used for bounded stdlib I/O
+// wrappers (e.g. bufio, io, net/textproto, net/http) where user callbacks still
+// retain coroutine-frame trampoline protection.
+func (a *Analyzer) IsProvenStaticAcyclicCall(caller, callee *ssa.Function) bool {
+	if caller == nil || callee == nil {
+		return false
+	}
+	caller = a.resolveFn(caller)
+	callee = a.resolveFn(callee)
+	if caller == nil || callee == nil || callee == caller {
+		return false
+	}
+
+	const maxVisited = 128
+	visited := make(map[*ssa.Function]bool, 16)
+	onStack := make(map[*ssa.Function]bool, 16)
+
+	var dfs func(cur *ssa.Function) bool
+	dfs = func(cur *ssa.Function) bool {
+		if cur == nil {
+			return false
+		}
+		cur = a.resolveFn(cur)
+		if cur == nil || cur == caller {
+			return false
+		}
+		// Internal cycles strictly inside callee that do not pass through
+		// caller already execute inside coroutine frames with trampoline
+		// overflow protection and cannot re-enter caller.
+		if visited[cur] || onStack[cur] {
+			return true
+		}
+		if len(visited) >= maxVisited {
+			return false
+		}
+		if !a.MaySuspend(cur) || isLeafRuntimeSuspendFunc(cur) {
+			visited[cur] = true
+			return true
+		}
+		if len(cur.Blocks) == 0 {
+			visited[cur] = true
+			return true
+		}
+
+		onStack[cur] = true
+		defer delete(onStack, cur)
+
+		reachable := LiveBlocks(cur)
+		for _, blk := range cur.Blocks {
+			if !reachable[blk.Index] {
+				continue
+			}
+			for _, instr := range blk.Instrs {
+				var call *ssa.CallCommon
+				switch ins := instr.(type) {
+				case *ssa.Call:
+					call = &ins.Call
+				case *ssa.Defer:
+					call = &ins.Call
+				default:
+					continue
+				}
+				if call.IsInvoke() {
+					continue
+				}
+				if _, isBuiltin := call.Value.(*ssa.Builtin); isBuiltin {
+					continue
+				}
+				sub, ok := call.Value.(*ssa.Function)
+				if !ok || sub == nil {
+					continue
+				}
+				sub = a.resolveFn(sub)
+				if a.callSpecializedPlain(sub, call) {
+					continue
+				}
+				if !dfs(sub) {
+					return false
+				}
+			}
+		}
+		visited[cur] = true
+		return true
+	}
+
+	return dfs(callee)
+}
+
 func (a *Analyzer) callSpecializedPlain(sub *ssa.Function, call *ssa.CallCommon) bool {
 	if sub == nil || len(sub.Params) == 0 || len(call.Args) != len(sub.Params) {
 		return false
@@ -774,9 +864,28 @@ func isNeverSuspendFunc(fn *ssa.Function) bool {
 		return true
 	}
 	// Bounded finite-depth type-graph equality in reflect never suspends.
-	if strings.TrimPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/lib/") == "reflect" {
+	trimmed := strings.TrimPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/lib/")
+	switch trimmed {
+	case "reflect":
 		switch fn.Name() {
 		case "haveIdenticalType", "haveIdenticalUnderlyingType":
+			return true
+		}
+	case "sync":
+		switch fn.Name() {
+		case "runtime_poolLocalAlloc", "runtime_poolLocalInit", "runtime_poolLocalGet", "runtime_poolLocalSet":
+			return true
+		}
+	case "runtime":
+		switch fn.Name() {
+		case "syncRuntimePoolLocalAlloc", "syncRuntimePoolLocalInit", "syncRuntimePoolLocalGet", "syncRuntimePoolLocalSet":
+			return true
+		}
+	case "encoding/json/internal/jsonopts":
+		// Internal stdlib option joining only invokes unexported internal
+		// option helpers (ExperimentalSupportFormatTag / JoinUnknownOption)
+		// that never suspend or invoke user callbacks.
+		if fn.Name() == "Join" {
 			return true
 		}
 	}

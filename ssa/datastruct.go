@@ -1022,7 +1022,12 @@ func (b Builder) mapKeyPtr(m, x Expr) Expr {
 		typ = x.Type
 	}
 	vtyp := b.Prog.VoidPtr()
-	vptr := b.AllocU(typ)
+	var vptr Expr
+	if b.Prog.SizeOf(typ) <= 4096 {
+		vptr = b.EntryAllocaT(typ)
+	} else {
+		vptr = b.AllocU(typ)
+	}
 	if !types.Identical(typ.RawType(), x.RawType()) {
 		x = b.ChangeType(typ, x)
 	}
