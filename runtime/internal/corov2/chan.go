@@ -159,6 +159,19 @@ func finishWaiter(w *Waiter, status WaitStatus, caller *G) {
 	}
 }
 
+func finishClosedWaiter(w *Waiter, status WaitStatus, caller *G, local *P, wakes *wakeBatch) {
+	g := w.G
+	if local == nil || g == nil || g.Sched != caller.Sched {
+		finishWaiter(w, status, caller)
+		return
+	}
+	if w.Sel != nil {
+		w.Sel.Status = status
+	}
+	w.Status = status
+	wakes.add(g)
+}
+
 func (c *Chan) trySendLocked(v unsafe.Pointer, caller *G) (ok, closed bool) {
 	if c.closed {
 		return false, true
@@ -388,6 +401,12 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 		return false, "close of closed channel"
 	}
 	c.closed = true
+	var local *P
+	if caller != nil && caller.Sched != nil && len(caller.Sched.ps) > 1 &&
+		(c.recvq.first != c.recvq.last || c.sendq.first != c.sendq.last) {
+		local = caller.curP
+	}
+	var wakes wakeBatch
 	for {
 		w := c.recvq.dequeue()
 		if w == nil {
@@ -395,7 +414,7 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 		}
 		if claimWaiter(w) {
 			zeroElem(w.Elem, c.elemsize)
-			finishWaiter(w, WaitRecvClosed, caller)
+			finishClosedWaiter(w, WaitRecvClosed, caller, local, &wakes)
 		}
 	}
 	for {
@@ -404,10 +423,13 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 			break
 		}
 		if claimWaiter(w) {
-			finishWaiter(w, WaitSendClosed, caller)
+			finishClosedWaiter(w, WaitSendClosed, caller, local, &wakes)
 		}
 	}
 	c.mu.unlock()
+	if wakes.count != 0 {
+		caller.Sched.enqueueWakeBatch(local, wakes.head, wakes.tail, wakes.count)
+	}
 	return true, ""
 }
 

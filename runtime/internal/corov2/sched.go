@@ -541,10 +541,30 @@ func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wakeAlways bool) {
 	s.wakeWorker(true)
 }
 
-// enqueueTimerBatch publishes a burst of already-woken sleepers. The runner
-// keeps its runnext handoff; the sleepers enter its FIFO and any excess is
+type wakeBatch struct {
+	head, tail *G
+	count      int
+}
+
+func (b *wakeBatch) add(g *G) {
+	if atomicSwapU32(&g.parkState, parkWoken) != parked {
+		return
+	}
+	g.Status = GRunnable
+	g.next = nil
+	if b.tail == nil {
+		b.head = g
+	} else {
+		b.tail.next = g
+	}
+	b.tail = g
+	b.count++
+}
+
+// enqueueWakeBatch publishes a burst of already-woken goroutines. The runner
+// keeps its runnext handoff; the burst enters its FIFO and any excess is
 // available to the other Ps through one global queue insertion.
-func (s *Scheduler) enqueueTimerBatch(p *P, head, tail *G, count int) {
+func (s *Scheduler) enqueueWakeBatch(p *P, head, tail *G, count int) {
 	if count == 0 {
 		return
 	}

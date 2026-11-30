@@ -439,35 +439,26 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 
 func (s *Scheduler) deliverTimers(runner *P, fired []firedTimer) {
 	batch := len(fired) > 1 && len(s.ps) > 1
-	var head, tail *G
-	count := 0
+	var wakes wakeBatch
 	for _, ft := range fired {
 		if g := ft.waitG; g != nil {
 			if !batch {
 				s.readyOnP(g, runner)
-			} else if atomicSwapU32(&g.parkState, parkWoken) == parked {
-				g.Status = GRunnable
-				g.next = nil
-				if tail == nil {
-					head = g
-				} else {
-					tail.next = g
-				}
-				tail = g
-				count++
+			} else {
+				wakes.add(g)
 			}
 		}
 		if ft.fnArg == nil && ft.fn == nil {
 			continue
 		}
 		// Publish preceding wakes before running the next callback.
-		s.enqueueTimerBatch(runner, head, tail, count)
-		head, tail, count = nil, nil, 0
+		s.enqueueWakeBatch(runner, wakes.head, wakes.tail, wakes.count)
+		wakes = wakeBatch{}
 		if ft.fnArg != nil {
 			ft.fnArg(ft.arg, ft.seq)
 		} else {
 			ft.fn()
 		}
 	}
-	s.enqueueTimerBatch(runner, head, tail, count)
+	s.enqueueWakeBatch(runner, wakes.head, wakes.tail, wakes.count)
 }
