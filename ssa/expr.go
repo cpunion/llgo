@@ -876,8 +876,20 @@ func (b Builder) coroV2StringEqual(x, y Expr) Expr {
 	}
 
 	lenEq := b.impl.CreateICmp(llvm.IntEQ, xLen, yLen, "")
-	blks := b.Func.MakeBlocks(3) // 0: ptr/zero check, 1: memcmp, 2: done
-	b.If(Expr{lenEq, tret}, blks[0], blks[2])
+	// For dynamic-length strings, check byte 0 inline before calling libc memcmp:
+	// most same-length mismatches (e.g. JSON field names) differ on the first byte,
+	// and len == 1 finishes without ever entering memcmp.
+	// Keep small compile-time constant lengths direct to memcmp so LLVM's
+	// SimplifyLibCalls folds `s == "GET"` into direct loads without extra branches.
+	dynLen := xLen.IsAConstantInt().IsNil() && yLen.IsAConstantInt().IsNil()
+	numBlks := 3
+	if dynLen {
+		numBlks = 4 // 0: ptr/zero check, 1: byte-0 check, 2: memcmp, 3: done
+	}
+	blks := b.Func.MakeBlocks(numBlks)
+	doneBlk := blks[numBlks-1]
+	cmpIdx := numBlks - 2
+	b.If(Expr{lenEq, tret}, blks[0], doneBlk)
 
 	b.SetBlockEx(blks[0], AtEnd, false)
 	xPtr := b.impl.CreateExtractValue(x.impl, 0, "")
@@ -886,9 +898,24 @@ func (b Builder) coroV2StringEqual(x, y Expr) Expr {
 	samePtr := b.impl.CreateICmp(llvm.IntEQ, xPtr, yPtr, "")
 	trivialEq := b.impl.CreateOr(zeroLen, samePtr, "")
 	checkBlk := b.impl.GetInsertBlock()
-	b.If(Expr{trivialEq, tret}, blks[2], blks[1])
+	b.If(Expr{trivialEq, tret}, doneBlk, blks[1])
 
-	b.SetBlockEx(blks[1], AtEnd, false)
+	var b0Blk llvm.BasicBlock
+	var b0Res llvm.Value
+	if dynLen {
+		b.SetBlockEx(blks[1], AtEnd, false)
+		i8Ty := prog.tyInt8()
+		bx := b.impl.CreateLoad(i8Ty, xPtr, "")
+		by := b.impl.CreateLoad(i8Ty, yPtr, "")
+		b0Eq := b.impl.CreateICmp(llvm.IntEQ, bx, by, "")
+		isLen1 := b.impl.CreateICmp(llvm.IntEQ, xLen, llvm.ConstInt(xLen.Type(), 1, false), "")
+		b0Done := b.impl.CreateOr(b.impl.CreateNot(b0Eq, ""), isLen1, "")
+		b0Res = b0Eq
+		b0Blk = b.impl.GetInsertBlock()
+		b.If(Expr{b0Done, tret}, doneBlk, blks[cmpIdx])
+	}
+
+	b.SetBlockEx(blks[cmpIdx], AtEnd, false)
 	memcmpSig := types.NewSignatureType(nil, nil, nil,
 		types.NewTuple(
 			types.NewParam(token.NoPos, nil, "", types.Typ[types.UnsafePointer]),
@@ -908,16 +935,23 @@ func (b Builder) coroV2StringEqual(x, y Expr) Expr {
 	cmpRes := b.impl.CreateCall(memcmpTy, memcmpFn, []llvm.Value{xPtr, yPtr, lenArg}, "")
 	memEq := b.impl.CreateICmp(llvm.IntEQ, cmpRes, llvm.ConstInt(cmpRes.Type(), 0, false), "")
 	cmpBlk := b.impl.GetInsertBlock()
-	b.Jump(blks[2])
+	b.Jump(doneBlk)
 
-	b.SetBlockEx(blks[2], AtEnd, false)
+	b.SetBlockEx(doneBlk, AtEnd, false)
 	phi := b.impl.CreatePHI(tret.ll, "")
-	phi.AddIncoming(
-		[]llvm.Value{llvm.ConstInt(tret.ll, 0, false), llvm.ConstInt(tret.ll, 1, false), memEq},
-		[]llvm.BasicBlock{orig, checkBlk, cmpBlk},
-	)
+	if dynLen {
+		phi.AddIncoming(
+			[]llvm.Value{llvm.ConstInt(tret.ll, 0, false), llvm.ConstInt(tret.ll, 1, false), b0Res, memEq},
+			[]llvm.BasicBlock{orig, checkBlk, b0Blk, cmpBlk},
+		)
+	} else {
+		phi.AddIncoming(
+			[]llvm.Value{llvm.ConstInt(tret.ll, 0, false), llvm.ConstInt(tret.ll, 1, false), memEq},
+			[]llvm.BasicBlock{orig, checkBlk, cmpBlk},
+		)
+	}
 	if updateTail {
-		b.blk.last = blks[2].last
+		b.blk.last = doneBlk.last
 	} else if b.blk != nil {
 		b.blk.last = savedLast
 	}

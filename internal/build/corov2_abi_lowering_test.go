@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,5 +167,81 @@ func main() {
 			}
 			t.Logf("%s/%s verified in %s", tg.goos, tg.goarch, time.Since(t0).Round(time.Millisecond))
 		})
+	}
+}
+
+func TestLowerASCIISetStructReturn(t *testing.T) {
+	llvm.InitializeAllTargets()
+	llvm.InitializeAllTargetMCs()
+	llvm.InitializeAllTargetInfos()
+	llvm.InitializeAllAsmPrinters()
+
+	const src = `package bytes
+type asciiSet [256]bool
+func makeASCIISet(chars string) (as asciiSet, ok bool) {
+	for i := 0; i < len(chars); i++ {
+		c := chars[i]
+		if c >= 128 {
+			return as, false
+		}
+		as[c] = true
+	}
+	return as, true
+}
+func trimLeft(s []byte, cutset string) []byte {
+	if as, ok := makeASCIISet(cutset); ok {
+		if len(s) > 0 && as[s[0]] {
+			return s[1:]
+		}
+	}
+	return s
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "bytes.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, _, err := ssautil.BuildPackage(&types.Config{Importer: importer.Default()}, fset, types.NewPackage("bytes", "bytes"), []*ast.File{f}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	llssa.Initialize(llssa.InitAll)
+	prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", "arm64"))
+	prog.EnableCoroV2(true)
+	prog.SetRuntime(rtPkg)
+	ret, _, err := cl.NewPackageExWithEmbedMetaOptions(prog, nil, nil, nil, pkg, []*ast.File{f}, nil, false, cl.Options{CoroV2: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := ret.Module()
+	llabi.LowerLargeAggregates(prog.TargetData(), mod)
+	if err := llssa.LowerCoroV2Module(prog, mod); err != nil {
+		t.Fatalf("LowerCoroV2Module: %v", err)
+	}
+	tr := cabi.NewTransformer(prog, prog.Target().Spec().Triple, "", true)
+	tr.TransformModule("bytes", mod)
+	t.Log("AFTER CABI:\n" + mod.NamedFunction("bytes.makeASCIISet").String())
+	llabi.LowerLargeAggregateCopies(prog.TargetData(), mod)
+	after := mod.NamedFunction("bytes.makeASCIISet").String()
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	pbo := llvm.NewPassBuilderOptions()
+	defer pbo.Dispose()
+	if err := mod.RunPasses("default<Os>", prog.TargetMachine(), pbo); err != nil {
+		t.Fatalf("Os: %v", err)
+	}
+	afterOs := mod.NamedFunction("bytes.makeASCIISet").String()
+	t.Log("AFTER LOWER:\n" + after)
+	t.Log("AFTER Os:\n" + afterOs)
+	if strings.Contains(afterOs, "load [256 x i1]") || strings.Contains(afterOs, ".repack") {
+		t.Fatalf("scalarized [256 x i1] copy survived -Os!")
 	}
 }

@@ -882,6 +882,26 @@ func (b Builder) EmitCoroV2TailForward(fn, slowFn Function) {
 	b.impl.CreateRet(hdl)
 }
 
+// EmitCoroV2OSRCall tail-calls an OSR slow coroutine companion from a plain
+// fast-wrapper, forwarding (g, res), entryID, all original Go params, and the
+// live OSR values/Phis.
+func (b Builder) EmitCoroV2OSRCall(fn, osrFn Function, entryID int, extraArgs []llvm.Value) {
+	prefix := fn.coroV2ParamOffset
+	fnCount := fn.impl.ParamsCount()
+	args := make([]llvm.Value, 0, fnCount+1+len(extraArgs))
+	for i := 0; i < prefix; i++ {
+		args = append(args, fn.impl.Param(i))
+	}
+	args = append(args, llvm.ConstInt(b.Prog.Int32().ll, uint64(entryID), false))
+	for i := prefix; i < fnCount; i++ {
+		args = append(args, fn.impl.Param(i))
+	}
+	args = append(args, extraArgs...)
+	hdl := b.impl.CreateCall(osrFn.Type.ll, osrFn.impl, args, "corov2.osr")
+	hdl.SetTailCall(true)
+	b.impl.CreateRet(hdl)
+}
+
 // EmitCoroV2TailCallClosure tail-calls a Go closure/funcval from a tail-async
 // function, forwarding (g, res) directly.
 func (b Builder) EmitCoroV2TailCallClosure(

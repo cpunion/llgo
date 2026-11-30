@@ -758,6 +758,8 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			var slowFn llssa.Function
 			var syncPlan *coroV2SyncFastCallPlan
 			var suspFn llssa.Function
+			var osrPlan *coroV2OSRPlan
+			var osrFn llssa.Function
 			if isCoroAsync && !isCgo && !hasCtx && !disableInline && !noInlineDirective && !runtimeStackNoInline && !usesRecover {
 				p.fn = fn
 				p.goFn = f
@@ -774,7 +776,19 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 						pkg.EmitFuncInfo(suspFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
 					}
 				} else if !pcLineNoInline {
-					if fb := p.coroV2FastWrapperPlan(f); fb != nil {
+					if op := p.coroV2OSRFastWrapperPlan(f); op != nil {
+						osrPlan = op
+						osrFn = pkg.NewCoroV2SlowFunc(declName+".osr", op.osrSig, p.needsLinkOnce(f))
+						osrFn.MakeBlocks(nblk)
+						if p.prog.FuncInfoMetadataEnabled() {
+							goName := fn.Name()
+							if pkgTypes != nil {
+								goName = funcName(pkgTypes, f, false)
+							}
+							pos := p.funcInfoPosition(f)
+							pkg.EmitFuncInfo(osrFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
+						}
+					} else if fb := p.coroV2FastWrapperPlan(f); fb != nil {
 						fastWrapBlks = fb
 						slowFn = pkg.NewCoroV2SlowFunc(declName+".slow", sig, p.needsLinkOnce(f))
 						slowFn.MakeBlocks(nblk)
@@ -808,7 +822,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}()
 
 			compileBody := func(targetFn llssa.Function, mode int) {
-				// mode: 0 = normal, 1 = fast-wrapper, 2 = slow-companion, 3 = sync-susp, 4 = sync-fast
+				// mode: 0 = normal, 1 = fast-wrapper, 2 = slow-companion, 3 = sync-susp, 4 = sync-fast, 5 = osr-fast, 6 = osr-slow
 				p.fn = targetFn
 				p.goFn = f
 				p.coroV2 = nil
@@ -831,6 +845,14 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 					p.coroV2LiveBlocks = syncPlan.fnLive
 					p.options.Debug = oldDebug
 					p.options.DebugSymbols = oldDebugSyms
+				case 5:
+					p.coroV2LiveBlocks = osrPlan.fastBlks
+					p.options.Debug = false
+					p.options.DebugSymbols = false
+				case 6:
+					p.coroV2LiveBlocks = osrPlan.slowReach
+					p.options.Debug = false
+					p.options.DebugSymbols = false
 				default:
 					p.options.Debug = oldDebug
 					p.options.DebugSymbols = oldDebugSyms
@@ -841,7 +863,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.callerFrameMark = llssa.Nil
 				p.locality.function = localityFunction{}
 				p.state = state // restore pkgState when compiling funcBody
-				if f.Recover != nil && mode != 1 && mode != 3 && mode != 4 && (!p.coroV2Enabled() || isCoroAsync) {
+				if f.Recover != nil && mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && (!p.coroV2Enabled() || isCoroAsync) {
 					p.recoverSlots = make(map[*ssa.Alloc]none)
 				} else {
 					p.recoverSlots = nil
@@ -856,7 +878,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 					p.debugDIVars = nil
 					p.debugAllocVars = nil
 				}
-				if mode != 2 && mode != 3 {
+				if mode != 2 && mode != 3 && mode != 6 {
 					dbgGoSSADump(f)
 					dbgInstrln("==> FuncBody", name)
 				}
@@ -881,6 +903,10 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 						p.beginCoroV2SyncSusp(b, targetFn, f, sig, syncPlan)
 					case 4:
 						p.beginCoroV2SyncFast(b, targetFn, suspFn, f, sig, syncPlan)
+					case 5:
+						p.beginCoroV2OSRFastWrapper(b, targetFn, osrFn, f, sig, osrPlan)
+					case 6:
+						p.beginCoroV2OSRSlow(b, targetFn, f, sig, osrPlan)
 					default:
 						p.beginCoroV2Func(b, targetFn, f, sig)
 					}
@@ -895,6 +921,18 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				} else if mode == 3 {
 					for i, block := range f.Blocks {
 						if syncPlan.postBlks[i] {
+							off[i] = p.compilePhis(b, block)
+						}
+					}
+				} else if mode == 5 {
+					for i, block := range f.Blocks {
+						if osrPlan.fastBlks[i] {
+							off[i] = p.compilePhis(b, block)
+						}
+					}
+				} else if mode == 6 {
+					for i, block := range f.Blocks {
+						if osrPlan.slowReach[i] {
 							off[i] = p.compilePhis(b, block)
 						}
 					}
@@ -929,6 +967,15 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 							b.Unreachable()
 						}
 					}
+				} else if mode == 6 {
+					for i := 0; i >= 0; i = p.blkInfos[i].Next {
+						if osrPlan.slowReach[i] {
+							p.compileBlock(b, f.Blocks[i], off[i], false)
+						} else if i != 0 {
+							b.SetBlock(targetFn.Block(i))
+							b.Unreachable()
+						}
+					}
 				} else {
 					i := 0
 					for {
@@ -956,6 +1003,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			if syncPlan != nil {
 				compileBody(suspFn, 3)
 				compileBody(fn, 4)
+			} else if osrPlan != nil {
+				compileBody(osrFn, 6)
+				compileBody(fn, 5)
 			} else if fastWrapBlks != nil {
 				compileBody(slowFn, 2)
 				compileBody(fn, 1)
@@ -2297,6 +2347,7 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 				iv := block.Instrs[i].(*ssa.Phi)
 				p.bvals[iv] = rets[i]
 				p.publishGCRoot(b, iv, rets[i])
+				p.coroV2PublishOSRSlot(b, iv, rets[i])
 			}
 			return n
 		}
@@ -2314,9 +2365,17 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 	if st != nil && st.fastBlks != nil {
 		_, isLazySlow = st.lazySlowIdx[v.Block()]
 	}
+	isOSRSlow := false
+	if st != nil && st.osrSlowPlan != nil {
+		_, isOSRSlow = st.osrSlowPlan.sePhiIdx[v]
+	}
 	p.phis = append(p.phis, func() {
 		if isLazySlow {
 			p.coroV2WireLazySlowPhi(b, st, v, phi, phiTy, live)
+			return
+		}
+		if isOSRSlow {
+			p.coroV2WireOSRSlowPhi(b, st, v, phi, live)
 			return
 		}
 		preds := v.Block().Preds
@@ -2364,6 +2423,9 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 
 func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue bool) (ret llssa.Expr) {
 	if asValue {
+		if v, ok := p.coroV2LoadOSRSlot(b, iv); ok {
+			return v
+		}
 		if v, ok := p.bvals[iv]; ok {
 			if st := p.coroV2; st != nil && len(st.lazySlowEntries) > 1 {
 				return p.coroV2LazyCrossValue(st, iv, v)
@@ -2819,6 +2881,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		panic(fmt.Sprintf("compileInstrAndValue: unknown instr - %T\n", iv))
 	}
 	p.bvals[iv] = ret
+	p.coroV2PublishOSRSlot(b, iv, ret)
 	return ret
 }
 

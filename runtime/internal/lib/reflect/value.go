@@ -1592,7 +1592,10 @@ func (v Value) stringNonString() string {
 	}
 	// If you call String on a reflect.Value of other type, it's better to
 	// print something than to panic. Useful in debugging.
-	return "<" + v.Type().String() + " Value>"
+	if v.flag != 0 && v.flag&flagMethod == 0 && !v.typ_.IsClosure() {
+		return "<" + v.typ_.String() + " Value>"
+	}
+	return "<" + v.typeSlowRType().String() + " Value>"
 }
 
 // TryRecv attempts to receive a value from the channel v but will not block.
@@ -1625,6 +1628,10 @@ func (v Value) Type() Type {
 }
 
 func (v Value) typeSlow() Type {
+	return v.typeSlowRType()
+}
+
+func (v Value) typeSlowRType() *rtype {
 	if v.flag == 0 {
 		panic(&ValueError{"reflect.Value.Type", Invalid})
 	}
