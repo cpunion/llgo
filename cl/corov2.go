@@ -30,7 +30,9 @@ type coroV2FuncState struct {
 
 	// Frame-local defer stack (lazily created when the function contains Defer
 	// or RunDefers).
-	deferHead       llvm.Value // alloca ptr (*deferNode)
+	deferHead       llvm.Value // alloca ptr (*deferNode) for linked defers
+	deferActive     llvm.Value // alloca i1 for a single nonrepeating defer
+	deferCapture    llvm.Value // capture storage for the single defer
 	deferInUnw      llvm.Value // alloca i1
 	deferRetIdx     llvm.Value // alloca i32
 	runDefersBlk    llvm.BasicBlock
@@ -2916,8 +2918,32 @@ func funcHasDefer(f *ssa.Function) bool {
 	return false
 }
 
+// hasSingleCoroV2Defer checks every syntactic site, including dead blocks
+// that lowering may still visit. An explicit defer stack can receive calls
+// from another function, so it always requires the linked representation.
+func hasSingleCoroV2Defer(f *ssa.Function) bool {
+	live := corov2.LiveBlocks(f)
+	var site *ssa.Defer
+	for _, blk := range f.Blocks {
+		for _, instr := range blk.Instrs {
+			switch x := instr.(type) {
+			case *ssa.Defer:
+				if site != nil || x.DeferStack != nil || !live[blk.Index] {
+					return false
+				}
+				site = x
+			case *ssa.Call:
+				if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "ssa:deferstack" {
+					return false
+				}
+			}
+		}
+	}
+	return site != nil && !coroV2BlockInLoop(site.Block())
+}
+
 func (st *coroV2FuncState) initDeferSlots(b llssa.Builder) {
-	if !st.deferHead.IsNil() {
+	if !st.runDefersBlk.IsNil() {
 		return
 	}
 	prog := b.Prog
@@ -2926,7 +2952,11 @@ func (st *coroV2FuncState) initDeferSlots(b llssa.Builder) {
 	i1Ty := prog.Bool().LLVMType()
 	i32Ty := prog.Int32().LLVMType()
 
-	st.deferHead = st.coro.EntryAlloca(ptrTy, "corov2.defer.head")
+	if hasSingleCoroV2Defer(st.goFn) {
+		st.deferActive = st.coro.EntryAlloca(i1Ty, "corov2.defer.active")
+	} else {
+		st.deferHead = st.coro.EntryAlloca(ptrTy, "corov2.defer.head")
+	}
 	st.deferInUnw = st.coro.EntryAlloca(i1Ty, "corov2.defer.inunwind")
 	st.deferRetIdx = st.coro.EntryAlloca(i32Ty, "corov2.defer.retidx")
 	st.runDefersBlk = ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.rundefers")
@@ -2948,7 +2978,11 @@ func (st *coroV2FuncState) initDeferSlots(b llssa.Builder) {
 	} else {
 		initB.SetInsertPointAtEnd(bodyStart)
 	}
-	initB.CreateStore(llvm.ConstNull(ptrTy), st.deferHead)
+	if !st.deferActive.IsNil() {
+		initB.CreateStore(llvm.ConstInt(i1Ty, 0, false), st.deferActive)
+	} else {
+		initB.CreateStore(llvm.ConstNull(ptrTy), st.deferHead)
+	}
 	initB.CreateStore(llvm.ConstInt(i1Ty, 0, false), st.deferInUnw)
 	initB.CreateStore(llvm.ConstInt(i32Ty, 0, false), st.deferRetIdx)
 }
@@ -3020,57 +3054,73 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 	deferAfterBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.after")
 	deferLpadBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.lpad")
 
-	// Loop header: check if deferHead == nil.
+	i1Ty := prog.Bool().LLVMType()
+	single := !st.deferActive.IsNil()
+	var nodePtr, siteID llvm.Value
 	ib.SetInsertPointAtEnd(st.runDefersBlk)
-	nodePtr := ib.CreateLoad(ptrTy, st.deferHead, "defer.node")
-	isEmpty := ib.CreateICmp(llvm.IntEQ, nodePtr, nullPtr, "defer.empty")
-	ib.CreateCondBr(isEmpty, deferDoneBlk, deferPopBlk)
+	if single {
+		active := ib.CreateLoad(i1Ty, st.deferActive, "defer.active")
+		ib.CreateCondBr(active, deferPopBlk, deferDoneBlk)
+		ib.SetInsertPointAtEnd(deferPopBlk)
+		ib.CreateStore(llvm.ConstInt(i1Ty, 0, false), st.deferActive)
+		nodePtr = st.deferCapture
+	} else {
+		nodePtr = ib.CreateLoad(ptrTy, st.deferHead, "defer.node")
+		isEmpty := ib.CreateICmp(llvm.IntEQ, nodePtr, nullPtr, "defer.empty")
+		ib.CreateCondBr(isEmpty, deferDoneBlk, deferPopBlk)
 
-	// Pop node: prev is at field 0 (ptr), siteID is at field 1 (i32).
-	hdrTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
-	ib.SetInsertPointAtEnd(deferPopBlk)
-	prevPtr := ib.CreateStructGEP(hdrTy, nodePtr, 0, "defer.prev.ptr")
-	prevVal := ib.CreateLoad(ptrTy, prevPtr, "defer.prev")
-	ib.CreateStore(prevVal, st.deferHead)
-
-	idPtr := ib.CreateStructGEP(hdrTy, nodePtr, 1, "defer.id.ptr")
-	siteID := ib.CreateLoad(i32Ty, idPtr, "defer.id")
+		// The linked header holds the previous node and the site ID.
+		hdrTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
+		ib.SetInsertPointAtEnd(deferPopBlk)
+		prevPtr := ib.CreateStructGEP(hdrTy, nodePtr, 0, "defer.prev.ptr")
+		prev := ib.CreateLoad(ptrTy, prevPtr, "defer.prev")
+		ib.CreateStore(prev, st.deferHead)
+		idPtr := ib.CreateStructGEP(hdrTy, nodePtr, 1, "defer.id.ptr")
+		siteID = ib.CreateLoad(i32Ty, idPtr, "defer.id")
+	}
 	savedTok := st.coro.EmitArmRecover()
-
-	sw := ib.CreateSwitch(siteID, deferAfterBlk, len(st.deferSites)+1)
-	savedLpad := st.lpadBlk
+	deferPos := p.deferRunPos(token.NoPos)
 	st.fn.SetCoroV2Lpad(deferLpadBlk)
 
-	// siteID == 0: external closure defer node pushed via ssa:deferstack
-	// (Go 1.23+ range-over-func loop-body defers).
-	extCaseBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.ext")
-	sw.AddCase(llvm.ConstInt(i32Ty, 0, false), extCaseBlk)
-	b.SetCoroV2ScratchBlock(extCaseBlk)
-	extClosTy := prog.Type(llssa.NoArgsNoRet, llssa.InGo)
-	extNodeTy := prog.Struct(prog.VoidPtr(), prog.Uint32(), extClosTy)
-	extNode := llssa.MakeRawExpr(nodePtr, prog.Pointer(extNodeTy))
-	extFn := b.Load(b.FieldAddr(extNode, 2))
-	deferPos := p.deferRunPos(token.NoPos)
-	p.lastPCLineFile = ""
-	p.lastPCLineLine = 0
-	p.emitPCLineLabel(b, deferPos)
-	st.coro.EmitCallClosure(extFn, llssa.NoArgsNoRet, nil, endLine, deferAfterBlk)
-	ib.CreateBr(deferAfterBlk)
+	var sw llvm.Value
+	if !single {
+		sw = ib.CreateSwitch(siteID, deferAfterBlk, len(st.deferSites)+1)
+		// Site 0 is a closure registered through ssa:deferstack.
+		extCaseBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.ext")
+		sw.AddCase(llvm.ConstInt(i32Ty, 0, false), extCaseBlk)
+		b.SetCoroV2ScratchBlock(extCaseBlk)
+		extClosTy := prog.Type(llssa.NoArgsNoRet, llssa.InGo)
+		extNodeTy := prog.Struct(prog.VoidPtr(), prog.Uint32(), extClosTy)
+		extNode := llssa.MakeRawExpr(nodePtr, prog.Pointer(extNodeTy))
+		extFn := b.Load(b.FieldAddr(extNode, 2))
+		p.lastPCLineFile = ""
+		p.lastPCLineLine = 0
+		p.emitPCLineLabel(b, deferPos)
+		st.coro.EmitCallClosure(extFn, llssa.NoArgsNoRet, nil, endLine, deferAfterBlk)
+		ib.CreateBr(deferAfterBlk)
+	} else if len(st.deferSites) == 0 {
+		// The compiler may ignore a deferred call to a marker function.
+		ib.CreateBr(deferAfterBlk)
+	}
 
 	for _, site := range st.deferSites {
-		caseBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.case."+strconv.Itoa(int(site.id)))
-		sw.AddCase(llvm.ConstInt(i32Ty, uint64(site.id), false), caseBlk)
-		b.SetCoroV2ScratchBlock(caseBlk)
-
+		argOff := 0
+		if !single {
+			caseBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.defer.case."+strconv.Itoa(int(site.id)))
+			sw.AddCase(llvm.ConstInt(i32Ty, uint64(site.id), false), caseBlk)
+			b.SetCoroV2ScratchBlock(caseBlk)
+			argOff = 2
+		} else {
+			b.SetCoroV2ScratchBlock(deferPopBlk)
+		}
 		nodeExpr := llssa.MakeRawExpr(nodePtr, prog.Pointer(site.nodeTy))
 		// Load the captured values separately. Extracting one field from a
 		// whole-node load can leave a large aggregate live across the nil
 		// check of the deferred function and expand it into many registers.
-		argOff := 2
 		var dynFn llssa.Expr
 		if site.hasDynFn {
-			dynFn = b.Load(b.FieldAddr(nodeExpr, 2))
-			argOff = 3
+			dynFn = b.Load(b.FieldAddr(nodeExpr, argOff))
+			argOff++
 		}
 		args := make([]llssa.Expr, len(site.argTypes))
 		for i := range site.argTypes {
@@ -3107,7 +3157,7 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 			ib.CreateBr(deferAfterBlk)
 		}
 	}
-	st.fn.SetCoroV2Lpad(savedLpad)
+	st.fn.SetCoroV2Lpad(st.lpadBlk)
 
 	// Catch any Plain panic raised inside a deferred function so we still disarm
 	// recover and run all remaining defers in LIFO order.
@@ -3117,10 +3167,13 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 	lp.SetCleanup(true)
 	ib.CreateBr(deferAfterBlk)
 
-	// Disarm recover token and loop back for the next deferred call.
 	ib.SetInsertPointAtEnd(deferAfterBlk)
 	st.coro.EmitDisarmRecover(savedTok)
-	ib.CreateBr(st.runDefersBlk)
+	if single {
+		ib.CreateBr(deferDoneBlk)
+	} else {
+		ib.CreateBr(st.runDefersBlk)
+	}
 
 	// All defers completed. Check if still panicking/Goexiting or recovered.
 	ib.SetInsertPointAtEnd(deferDoneBlk)
@@ -3235,9 +3288,13 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 		}
 	}
 
-	// Build defer node struct type: { prev ptr, siteID uint32, [dynFn,] arg0, ... }
+	// Single-site defers need only the captures. A linked defer also stores
+	// the previous node and the site ID for the dispatcher.
+	single := !st.deferActive.IsNil()
 	fieldTypes := make([]llssa.Type, 0, 3+len(args))
-	fieldTypes = append(fieldTypes, p.prog.VoidPtr(), p.prog.Uint32())
+	if !single {
+		fieldTypes = append(fieldTypes, p.prog.VoidPtr(), p.prog.Uint32())
+	}
 	if hasDynFn {
 		fieldTypes = append(fieldTypes, dynFn.Type)
 	}
@@ -3270,21 +3327,29 @@ func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 		nodePtr = b.AllocU(nodeTy).LLVMValue()
 	}
 	ib := b.LLVMBuilder()
-	ptrTy := p.prog.VoidPtr().LLVMType()
-	oldHead := ib.CreateLoad(ptrTy, st.deferHead, "defer.old_head")
-
 	nodeLLTy := nodeTy.LLVMType()
-	ib.CreateStore(oldHead, ib.CreateStructGEP(nodeLLTy, nodePtr, 0, ""))
-	ib.CreateStore(llvm.ConstInt(p.prog.Uint32().LLVMType(), uint64(siteID), false), ib.CreateStructGEP(nodeLLTy, nodePtr, 1, ""))
-	off := 2
+	off := 0
+	if !single {
+		ptrTy := p.prog.VoidPtr().LLVMType()
+		oldHead := ib.CreateLoad(ptrTy, st.deferHead, "defer.old_head")
+		ib.CreateStore(oldHead, ib.CreateStructGEP(nodeLLTy, nodePtr, 0, ""))
+		ib.CreateStore(llvm.ConstInt(p.prog.Uint32().LLVMType(), uint64(siteID), false), ib.CreateStructGEP(nodeLLTy, nodePtr, 1, ""))
+		off = 2
+	}
 	if hasDynFn {
-		ib.CreateStore(dynFn.LLVMValue(), ib.CreateStructGEP(nodeLLTy, nodePtr, 2, ""))
-		off = 3
+		ib.CreateStore(dynFn.LLVMValue(), ib.CreateStructGEP(nodeLLTy, nodePtr, off, ""))
+		off++
 	}
 	for i, a := range args {
 		ib.CreateStore(a.LLVMValue(), ib.CreateStructGEP(nodeLLTy, nodePtr, off+i, ""))
 	}
-	ib.CreateStore(nodePtr, st.deferHead)
+	if single {
+		st.deferCapture = nodePtr
+		ib.CreateStore(llvm.ConstInt(p.prog.Bool().LLVMType(), 1, false), st.deferActive)
+	} else {
+		ib.CreateStore(nodePtr, st.deferHead)
+	}
+
 	if st.goFn.Recover != nil && !st.faultJmpEmitted && v.Block() == st.goFn.Blocks[0] {
 		st.faultJmpEmitted = true
 		st.coro.EmitArmFaultJmp(st.unwindBlk)
