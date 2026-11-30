@@ -2,6 +2,29 @@ package corov2
 
 import "testing"
 
+func TestSchedulerOnlyInterruptsBlockingNetpoll(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	s.exitOnMain = true
+	ready := new(G)
+	wakes := 0
+	s.SetNetpollHooks(func(delay int64) *G {
+		s.wakeWorker(true)
+		if delay == 0 {
+			if wakes != 0 {
+				t.Fatal("nonblocking netpoll received an unnecessary wakeup")
+			}
+			return nil
+		}
+		if wakes != 1 {
+			t.Fatal("blocking netpoll was not interrupted")
+		}
+		return ready
+	}, func() { wakes++ }, nil)
+	if got := s.findRunnable(&s.ps[0], false); got != ready {
+		t.Fatalf("findRunnable returned %p, want %p", got, ready)
+	}
+}
+
 func TestNetpollBatchCountsWakesBeforeParkCommit(t *testing.T) {
 	np := &Netpoller{waiters: 4}
 	beforePark := &G{parkState: parkArmed}
