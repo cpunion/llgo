@@ -5,6 +5,8 @@ import (
 	"maps"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -270,5 +272,69 @@ func TestCoroV2Small4LongStringMiddleDiffAndLazySymtab(t *testing.T) {
 	fr, _ := frames.Next()
 	if fr.Line <= 0 || !strings.HasSuffix(fr.File, "corov2_opt_runtime_test.go") {
 		t.Fatalf("CallersFrames frame = %+v", fr)
+	}
+}
+
+func TestCoroV2SyncPoolPeerStealAndColdPCLineTransition(t *testing.T) {
+	// Verify sync.Pool cross-P stealing reuses pooled objects under GOMAXPROCS=4.
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	var created atomic.Int64
+	pool := sync.Pool{
+		New: func() any {
+			created.Add(1)
+			b := make([]byte, 64)
+			return &b
+		},
+	}
+	const workers = 8
+	const iters = 200
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				p := pool.Get().(*[]byte)
+				(*p)[0] = byte(id + i)
+				runtime.Gosched()
+				pool.Put(p)
+			}
+		}(w)
+	}
+	wg.Wait()
+	if got := created.Load(); got <= 0 || got > workers*iters/2 {
+		t.Fatalf("sync.Pool created %d objects across %d gets (expected strong reuse)", got, workers*iters)
+	}
+
+	// Exercise >32 runtime.Caller calls to verify seamless coldPCLineScan -> full table transition.
+	var wantFile string
+	var wantLine int
+	for i := 0; i < 40; i++ {
+		pc, file, line, ok := runtime.Caller(0)
+		if !ok || pc == 0 || line <= 0 || !strings.HasSuffix(file, "corov2_opt_runtime_test.go") {
+			t.Fatalf("iter %d runtime.Caller(0) = (%#x, %q, %d, %v)", i, pc, file, line, ok)
+		}
+		if i == 0 {
+			wantFile, wantLine = file, line
+		} else if file != wantFile || line != wantLine {
+			t.Fatalf("iter %d Caller(0) = (%q, %d), want (%q, %d)", i, file, line, wantFile, wantLine)
+		}
+	}
+
+	// Verify hint=4 map (8-slot contiguous fast path) handles 5+ string keys without data loss.
+	hm := make(map[string][]string, 4)
+	keys := []string{"Content-Type", "Content-Length", "User-Agent", "Accept-Encoding", "Host", "X-Req-Id"}
+	for i, k := range keys {
+		hm[k] = []string{fmt.Sprintf("v-%d", i)}
+	}
+	if len(hm) != len(keys) {
+		t.Fatalf("len(hm) = %d, want %d", len(hm), len(keys))
+	}
+	for i, k := range keys {
+		if got := hm[k]; len(got) != 1 || got[0] != fmt.Sprintf("v-%d", i) {
+			t.Fatalf("hm[%q] = %v, want [v-%d]", k, got, i)
+		}
 	}
 }

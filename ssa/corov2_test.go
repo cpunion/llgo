@@ -601,3 +601,32 @@ suspend:
 		})
 	}
 }
+
+func TestCoroV2TimerSlotReusesWaiterSlot(t *testing.T) {
+	prog := NewProgram(nil)
+	defer prog.Dispose()
+	pkg := prog.NewPackage("timerslot", "timerslot")
+
+	sig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	fn := pkg.NewCoroV2Func("chanAndSleep$async", sig, nil, false)
+	fn.MakeBlocks(1)
+	b := fn.NewBuilder()
+	b.SetBlock(fn.Block(0))
+	cb := b.BeginCoroV2(fn, fn.CoroV2GParam(), fn.CoroV2ResParam(), llvm.Value{}, false)
+	_ = cb.sharedWaiterSlot()
+	cb.EmitSleep(prog.IntVal(1000, prog.Int64()), 11)
+	cb.EmitReturn(llvm.Value{})
+	cb.Finish()
+	b.EndBuild()
+
+	ir := pkg.String()
+	if !strings.Contains(ir, "corov2.waiter.buf") {
+		t.Fatalf("expected merged corov2.waiter.buf in IR:\n%s", ir)
+	}
+	if strings.Contains(ir, "corov2.call.res.buf") || strings.Contains(ir, "corov2.timer.buf") {
+		t.Fatalf("expected EmitSleep to reuse waiterSlot instead of allocating separate call.res/timer buffer:\n%s", ir)
+	}
+	if err := LowerCoroV2Module(prog, pkg.Module()); err != nil {
+		t.Fatalf("LowerCoroV2Module failed: %v", err)
+	}
+}

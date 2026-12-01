@@ -312,13 +312,18 @@ func TestAdaptiveOverflowSlabSize(t *testing.T) {
 		t.Fatalf("top-level overflow slab cap = %v, want 384", g1.ovfCur)
 	}
 
-	// Nested multi-frame overflow (inlineBuf already holds caller frames) gets 8192 B slab.
+	// Nested multi-frame overflow (inlineBuf already holds caller frames) gets 4096 B slab,
+	// and a second overflow doubles to 8192 B.
 	var g2 G
 	g2.InitInlineArena()
 	g2.SlabCur = unsafe.Add(g2.SlabCur, 64)
 	p2 := g2.AllocFrameSlow(272, 16, nil)
-	if p2 == nil || g2.ovfCur == nil || g2.ovfCur.cap != 8192 {
-		t.Fatalf("nested overflow slab cap = %v, want 8192", g2.ovfCur)
+	if p2 == nil || g2.ovfCur == nil || g2.ovfCur.cap != 4096 {
+		t.Fatalf("nested overflow slab cap = %v, want 4096", g2.ovfCur.cap)
+	}
+	p3 := g2.AllocFrameSlow(4096, 16, nil)
+	if p3 == nil || g2.ovfCur == nil || g2.ovfCur.cap != 8192 {
+		t.Fatalf("second overflow slab cap = %v, want 8192", g2.ovfCur.cap)
 	}
 }
 
@@ -355,5 +360,105 @@ func TestFireDueTimersPeerTryLockAndSinglePBatch(t *testing.T) {
 	atomicStoreI64(&np.waiters, 2)
 	if !np.HasWaiters() || !np.HasMultiWaiters() {
 		t.Fatal("two waiters should report HasWaiters=true, HasMultiWaiters=true")
+	}
+}
+
+func TestFreeSuspFrameNilSavedCurRewindsDirectly(t *testing.T) {
+	var g G
+	g.InitInlineArena()
+	g.SlabCur = unsafe.Add(g.SlabCur, 64)
+	p := g.AllocFrameSlow(256, 16, nil)
+	if p == nil || g.ovfCur == nil {
+		t.Fatal("expected overflow slab")
+	}
+	b := unsafe.Slice((*byte)(p), 256)
+	for i := range b {
+		b[i] = 0x5a
+	}
+	g.FreeSuspFrame(p, 256, nil, nil)
+	if g.SlabCur != p {
+		t.Fatalf("g.SlabCur = %p, want %p", g.SlabCur, p)
+	}
+	if g.ovfCur.top != uintptr(p)-uintptr(g.ovfCur.base) {
+		t.Fatalf("ovfCur.top = %d, want %d", g.ovfCur.top, uintptr(p)-uintptr(g.ovfCur.base))
+	}
+	for i, v := range b {
+		if v != 0 {
+			t.Fatalf("byte %d not zeroed after FreeSuspFrame: got %#x", i, v)
+		}
+	}
+}
+
+func TestCompactTimerAfterFuncAndScheduleInline(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	var afterFired, inlineFired atomic.Int32
+	s.AfterFunc(int64(2*time.Millisecond), 0, func() {
+		afterFired.Add(1)
+	})
+	var inlineTmr Timer
+	s.ScheduleInlineTimer(&inlineTmr, s.NowNs()+int64(3*time.Millisecond), 0, func() {
+		inlineFired.Add(1)
+	})
+	done := make(chan struct{})
+	s.Spawn(nil, runMockCoro(s, func(g *G, _ *mockFrame) bool {
+		var sleepTmr Timer
+		if !s.StartSleep(g, int64(25*time.Millisecond), &sleepTmr) {
+			return true
+		}
+		return false
+	}, func(_ *G, _ *mockFrame) bool {
+		close(done)
+		return false
+	}))
+	s.RunUntilIdle()
+	<-done
+	if afterFired.Load() != 1 || inlineFired.Load() != 1 {
+		t.Fatalf("fired counts = (%d, %d), want (1, 1)", afterFired.Load(), inlineFired.Load())
+	}
+	if atomicLoadPtr(&inlineTmr.ownerP) != nil || inlineTmr.waitG != nil {
+		t.Fatal("one-shot timer retained ownerP or waitG after firing")
+	}
+}
+
+func TestEnqueueWakeBatchBroadcastsMultiP(t *testing.T) {
+	s := newTestScheduler(t, 4)
+	const n = 32
+	var started, finished atomic.Int32
+	ch := NewChan(0, 0, nil)
+	for i := 0; i < n; i++ {
+		s.Spawn(nil, runMockCoro(s, func(g *G, f *mockFrame) bool {
+			started.Add(1)
+			var w Waiter
+			if _, done := ch.RecvStart(g, nil, &w); !done {
+				return true
+			}
+			return false
+		}, func(_ *G, _ *mockFrame) bool {
+			finished.Add(1)
+			return false
+		}))
+	}
+	s.Spawn(nil, runMockCoro(s, func(g *G, _ *mockFrame) bool {
+		if started.Load() < n {
+			var tmr Timer
+			if !s.StartSleep(g, int64(2*time.Millisecond), &tmr) {
+				return true
+			}
+		}
+		ch.Close(g)
+		return false
+	}, func(g *G, _ *mockFrame) bool {
+		if started.Load() < n {
+			var tmr Timer
+			if !s.StartSleep(g, int64(2*time.Millisecond), &tmr) {
+				return true
+			}
+		}
+		ch.Close(g)
+		return false
+	}))
+	s.RunUntilIdle()
+	if got := finished.Load(); got != n {
+		t.Fatalf("finished = %d, want %d", got, n)
 	}
 }

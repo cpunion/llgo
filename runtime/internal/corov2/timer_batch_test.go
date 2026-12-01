@@ -1,6 +1,9 @@
 package corov2
 
-import "testing"
+import (
+	"testing"
+	"unsafe"
+)
 
 func TestFireDueSleepBurstBeforeCallback(t *testing.T) {
 	s := NewScheduler(2, Hooks{NowNs: func() int64 { return 100 }})
@@ -18,7 +21,7 @@ func TestFireDueSleepBurstBeforeCallback(t *testing.T) {
 	s.StartSleep(later, 43, new(Timer))
 	s.commitPark(later)
 	callbackRan := false
-	s.addTimer(later, &Timer{deadline: 142, heapIdx: -1, fn: func() {
+	s.addTimer(later, &Timer{deadline: 142, heapIdx: -1, fnArg: func(unsafe.Pointer, uintptr, int64) {
 		callbackRan = true
 		if p.ringCount != 40 || arming.parkState != parkWoken || later.parkState != parked {
 			t.Fatal("the callback observed a missed or out-of-order sleep wake")
@@ -64,7 +67,7 @@ func TestTimerWakeBatchPreservesHandoff(t *testing.T) {
 	callbackRan := false
 	s.deliverTimers(p, []firedTimer{
 		{waitG: first}, {waitG: arming}, {waitG: second}, {waitG: overflow},
-		{fn: func() {
+		{fnArg: func(unsafe.Pointer, uintptr, int64) {
 			callbackRan = true
 			if p.runnext != runnext || p.ring[localRunqCap-2] != first || p.ring[localRunqCap-1] != second {
 				t.Fatal("callback observed an incomplete or reordered local wake batch")
