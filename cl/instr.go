@@ -448,9 +448,12 @@ var errnoSig = types.NewSignatureType(nil, nil, nil, nil,
 // intrinsic lowering.
 func (p *context) syscallErrno(b llssa.Builder, r1 llssa.Expr) llssa.Expr {
 	uptr := p.type_(types.Typ[types.Uintptr], llssa.InGo)
+	errnoFn := b.Pkg.NewFunc("cliteErrno", errnoSig, llssa.InC)
+	if p.coroV2Enabled() {
+		return b.SyscallErrnoLazy(r1, errnoFn.Expr, uptr)
+	}
 	minus1 := p.prog.IntVal(^uint64(0), uptr)
 	cond := b.BinOp(token.EQL, r1, minus1)
-	errnoFn := b.Pkg.NewFunc("cliteErrno", errnoSig, llssa.InC)
 	errno := b.Call(errnoFn.Expr)
 	errno = b.Convert(uptr, errno)
 	zero := p.prog.Zero(uptr)
@@ -2639,6 +2642,28 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 			// The growth edge's PC anchor does not cover the merged block.
 			p.lastPCLineFile = ""
 			return ret
+		}
+		if cv, ok := call.Value.(*ssa.Function); ok && cv.Pkg != nil && cv.Pkg.Pkg != nil &&
+			cv.Name() == "KeepAlive" && len(call.Args) == 1 &&
+			(cv.Pkg.Pkg.Path() == "runtime" || cv.Pkg.Pkg.Path() == "github.com/xgo-dev/llgo/runtime/internal/lib/runtime") {
+			arg := call.Args[0]
+			if mi, ok := arg.(*ssa.MakeInterface); ok && isPointerGoType(mi.X.Type()) {
+				ptr := p.compileValue(b, mi.X)
+				b.InlineAsmFull("", "r", p.prog.Void(), []llssa.Expr{ptr})
+				return llssa.Nil
+			}
+		}
+		if cv, ok := call.Value.(*ssa.Function); ok && (p.pkg == nil || (p.pkg.Path() != "sync" && p.pkg.Path() != "internal/sync")) {
+			if isLock, ok := p.coroV2IsSyncMutexOp(cv, call); ok && !isLock && !p.coroV2FuncIsAsync(cv) {
+				aFn, _, ftype := p.compileFunction(cv)
+				if ftype == goFunc {
+					muPtr := p.compileValue(b, call.Args[0])
+					b.EmitCoroV2MutexUnlockGuard(muPtr, func() {
+						b.Call(aFn.Expr, muPtr)
+					})
+					return llssa.Nil
+				}
+			}
 		}
 	}
 	p.recordCallerLocationForCall(b, call)

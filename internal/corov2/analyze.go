@@ -624,6 +624,7 @@ func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 	// branches such as `if race.Enabled { defer race.Enable() }` in stdlib
 	// sync primitives so dead branches never poison leaf functions as Async).
 	reachable := LiveBlocks(fn)
+	inlineDefer := InlinePlainDefer(fn)
 	for _, blk := range fn.Blocks {
 		if !reachable[blk.Index] {
 			continue
@@ -633,6 +634,14 @@ func inspectLocal(fn *ssa.Function) (maySuspend bool, callees []*ssa.Function) {
 			case *ssa.Send, *ssa.Select:
 				return true, nil
 			case *ssa.Defer:
+				if ins == inlineDefer {
+					if susp, callee := inspectCall(&ins.Call); susp {
+						return true, nil
+					} else if callee != nil {
+						callees = append(callees, callee)
+					}
+					continue
+				}
 				// Keeping defer/recover exclusively in Async preserves the
 				// strict Async* -> Plain* two-layer unwind invariant. A lone
 				// reachable RunDefers left behind by a dead branch such as
@@ -676,7 +685,7 @@ func IsLeafLoopPlainPkg(pkgPath string) bool {
 		"bytes", "strings", "internal/stringslite", "internal/bytealg",
 		"encoding/binary", "encoding/json", "encoding/base64", "encoding/hex",
 		"bufio", "math", "math/bits", "sort", "slices", "maps", "cmp",
-		"hash", "time", "net/netip", "net/textproto", "net/url",
+		"hash", "time", "net", "net/netip", "net/textproto", "net/url",
 		"net/http", "net/http/internal", "net/http/internal/ascii", "net/http/httptrace",
 		"mime", "path", "reflect", "errors", "context",
 		"internal/reflectlite", "internal/godebug",
@@ -888,6 +897,13 @@ func isNeverSuspendFunc(fn *ssa.Function) bool {
 		if fn.Name() == "Join" {
 			return true
 		}
+	case "encoding/json/jsontext":
+		// Unexported error-wrapping helper whose anonymous interface parameter
+		// is only ever satisfied by *decoderState and *encoderState in this
+		// package; all methods (options, offsetAt, AppendStackPointer) are Plain.
+		if fn.Name() == "wrapSyntacticError" {
+			return true
+		}
 	}
 	return false
 }
@@ -903,4 +919,335 @@ func hasFuncDirective(fn *ssa.Function, name string) bool {
 		}
 	}
 	return false
+}
+
+// InlinePlainDefer checks whether fn (in IsLeafLoopPlainPkg) has a single
+// non-loop static *ssa.Defer whose body after the defer is provably
+// non-panicking and whose RunDefers sites are either dominated by the defer
+// block or unreachable from it. Such defers can be lowered directly as inline
+// calls at RunDefers, keeping fn Plain with zero coroutine/defer overhead.
+func InlinePlainDefer(fn *ssa.Function) *ssa.Defer {
+	if fn == nil || len(fn.Blocks) == 0 || !IsLeafLoopPlainPkg(funcPkgPath(fn)) {
+		return nil
+	}
+	if funcUsesRecoverBuiltin(fn) {
+		return nil
+	}
+	reachable := LiveBlocks(fn)
+	var def *ssa.Defer
+	for _, blk := range fn.Blocks {
+		if !reachable[blk.Index] {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			d, ok := ins.(*ssa.Defer)
+			if !ok {
+				continue
+			}
+			if def != nil || d.DeferStack != nil || d.Call.IsInvoke() {
+				return nil
+			}
+			cv, ok := d.Call.Value.(*ssa.Function)
+			if !ok || cv == nil || isAlwaysSuspendFunc(cv) {
+				return nil
+			}
+			def = d
+		}
+	}
+	if def == nil {
+		return nil
+	}
+	dBlk := def.Block()
+	if blockCanReachSelf(dBlk, reachable) {
+		return nil
+	}
+	afterDefer := reachableFromBlock(fn, dBlk, reachable)
+	for _, blk := range fn.Blocks {
+		if !reachable[blk.Index] {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			if _, ok := ins.(*ssa.RunDefers); ok {
+				if afterDefer[blk.Index] && !dBlk.Dominates(blk) {
+					return nil
+				}
+			}
+		}
+	}
+	nonNil := CollectNonNilPtrsBeforeDefer(fn, def, reachable)
+	for _, blk := range fn.Blocks {
+		if !afterDefer[blk.Index] {
+			continue
+		}
+		seenDef := blk != dBlk
+		for _, ins := range blk.Instrs {
+			if ins == def {
+				seenDef = true
+				continue
+			}
+			if !seenDef {
+				continue
+			}
+			if !IsProvablyNonPanickingInstr(ins, nonNil, 0) {
+				return nil
+			}
+		}
+	}
+	return def
+}
+
+func funcUsesRecoverBuiltin(fn *ssa.Function) bool {
+	for _, blk := range fn.Blocks {
+		for _, ins := range blk.Instrs {
+			c, ok := ins.(*ssa.Call)
+			if !ok || c.Call.IsInvoke() {
+				continue
+			}
+			if bi, ok := c.Call.Value.(*ssa.Builtin); ok && bi.Name() == "recover" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func blockCanReachSelf(target *ssa.BasicBlock, reachable []bool) bool {
+	fn := target.Parent()
+	vis := make([]bool, len(fn.Blocks))
+	work := make([]*ssa.BasicBlock, 0, 8)
+	for _, s := range liveSuccs(target) {
+		if !reachable[s.Index] {
+			continue
+		}
+		if s == target {
+			return true
+		}
+		if !vis[s.Index] {
+			vis[s.Index] = true
+			work = append(work, s)
+		}
+	}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, s := range liveSuccs(cur) {
+			if !reachable[s.Index] {
+				continue
+			}
+			if s == target {
+				return true
+			}
+			if !vis[s.Index] {
+				vis[s.Index] = true
+				work = append(work, s)
+			}
+		}
+	}
+	return false
+}
+
+func reachableFromBlock(fn *ssa.Function, start *ssa.BasicBlock, reachable []bool) []bool {
+	out := make([]bool, len(fn.Blocks))
+	out[start.Index] = true
+	work := []*ssa.BasicBlock{start}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, s := range liveSuccs(cur) {
+			if reachable[s.Index] && !out[s.Index] {
+				out[s.Index] = true
+				work = append(work, s)
+			}
+		}
+	}
+	return out
+}
+
+// funcEntryDerefsParam0 reports whether fn's entry block unconditionally
+// dereferences fn.Params[0] (e.g. (*FD).incref, (*FD).readLock, (*FD).writeLock).
+func funcEntryDerefsParam0(fn *ssa.Function, depth int) bool {
+	if fn == nil || len(fn.Blocks) == 0 || len(fn.Params) == 0 || depth > 2 {
+		return false
+	}
+	p0 := fn.Params[0]
+	for _, ins := range fn.Blocks[0].Instrs {
+		switch iv := ins.(type) {
+		case *ssa.FieldAddr:
+			if iv.X == p0 {
+				return true
+			}
+		case *ssa.UnOp:
+			if iv.Op == token.MUL && iv.X == p0 {
+				return true
+			}
+		case *ssa.Store:
+			if iv.Addr == p0 {
+				return true
+			}
+		case *ssa.Call:
+			if !iv.Call.IsInvoke() && len(iv.Call.Args) > 0 && iv.Call.Args[0] == p0 {
+				if cv, ok := iv.Call.Value.(*ssa.Function); ok && funcEntryDerefsParam0(cv, depth+1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// CollectNonNilPtrsBeforeDefer returns the set of pointer SSA values guaranteed
+// non-nil by the time def executes (via dominating dereferences or method calls
+// whose entry block unconditionally dereferences its receiver).
+func CollectNonNilPtrsBeforeDefer(fn *ssa.Function, def *ssa.Defer, reachable []bool) map[ssa.Value]bool {
+	nonNil := make(map[ssa.Value]bool, 4)
+	dBlk := def.Block()
+	recordInstr := func(ins ssa.Instruction) {
+		switch iv := ins.(type) {
+		case *ssa.FieldAddr:
+			nonNil[iv.X] = true
+		case *ssa.UnOp:
+			if iv.Op == token.MUL {
+				nonNil[iv.X] = true
+			}
+		case *ssa.Store:
+			nonNil[iv.Addr] = true
+		case *ssa.Call:
+			if !iv.Call.IsInvoke() && len(iv.Call.Args) > 0 {
+				if cv, ok := iv.Call.Value.(*ssa.Function); ok && funcEntryDerefsParam0(cv, 0) {
+					nonNil[iv.Call.Args[0]] = true
+				}
+			}
+		}
+	}
+	for _, blk := range fn.Blocks {
+		if !reachable[blk.Index] || !blk.Dominates(dBlk) {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			if ins == def {
+				break
+			}
+			recordInstr(ins)
+		}
+	}
+	return nonNil
+}
+
+func isKnownNonNilPtr(v ssa.Value, nonNil map[ssa.Value]bool) bool {
+	for v != nil {
+		if nonNil[v] {
+			return true
+		}
+		switch x := v.(type) {
+		case *ssa.Alloc, *ssa.Global:
+			return true
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isKnownNonPanickingCall(call *ssa.CallCommon, nonNil map[ssa.Value]bool, depth int) bool {
+	if call.IsInvoke() {
+		return false
+	}
+	if bi, ok := call.Value.(*ssa.Builtin); ok {
+		switch bi.Name() {
+		case "len", "cap", "min", "max", "real", "imag", "complex":
+			return true
+		}
+		return false
+	}
+	cv, ok := call.Value.(*ssa.Function)
+	if !ok || cv == nil || isAlwaysSuspendFunc(cv) {
+		return false
+	}
+	pkg := strings.TrimPrefix(funcPkgPath(cv), "github.com/xgo-dev/llgo/runtime/internal/lib/")
+	switch pkg {
+	case "internal/poll":
+		switch cv.Name() {
+		case "runtime_pollReset", "runtime_pollSetDeadline", "runtime_pollUnblock",
+			"runtime_pollClose", "runtime_isPollServerDescriptor",
+			"prepare", "prepareWrite", "pollable":
+			return true
+		case "ignoringEINTRIO":
+			if len(call.Args) >= 1 {
+				if fnArg, ok := call.Args[0].(*ssa.Function); ok {
+					fpkg := strings.TrimPrefix(funcPkgPath(fnArg), "github.com/xgo-dev/llgo/runtime/internal/lib/")
+					if fpkg == "syscall" && fnArg.Name() == "Write" {
+						return true
+					}
+				}
+			}
+		}
+	case "syscall":
+		switch cv.Name() {
+		case "Read", "Write", "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
+			return true
+		}
+	case "runtime":
+		switch cv.Name() {
+		case "KeepAlive":
+			return true
+		}
+	}
+	if len(cv.Blocks) == 0 || depth >= 3 {
+		return false
+	}
+	if !IsLeafLoopPlainPkg(funcPkgPath(cv)) {
+		return false
+	}
+	subNonNil := make(map[ssa.Value]bool, len(cv.Params))
+	for i, prm := range cv.Params {
+		if i < len(call.Args) && isKnownNonNilPtr(call.Args[i], nonNil) {
+			subNonNil[prm] = true
+		}
+	}
+	subReach := LiveBlocks(cv)
+	for _, blk := range cv.Blocks {
+		if !subReach[blk.Index] {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			if !IsProvablyNonPanickingInstr(ins, subNonNil, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// IsProvablyNonPanickingInstr reports whether ins cannot trigger a Go runtime
+// panic given the set of pointer values guaranteed non-nil.
+func IsProvablyNonPanickingInstr(ins ssa.Instruction, nonNil map[ssa.Value]bool, depth int) bool {
+	switch iv := ins.(type) {
+	case *ssa.DebugRef, *ssa.Phi, *ssa.Extract, *ssa.Convert, *ssa.ChangeType,
+		*ssa.MakeInterface, *ssa.Jump, *ssa.If, *ssa.Return, *ssa.RunDefers, *ssa.Alloc:
+		return true
+	case *ssa.BinOp:
+		return iv.Op != token.QUO && iv.Op != token.REM
+	case *ssa.UnOp:
+		if iv.Op == token.ARROW {
+			return false
+		}
+		if iv.Op == token.MUL {
+			return isKnownNonNilPtr(iv.X, nonNil)
+		}
+		return true
+	case *ssa.FieldAddr:
+		return isKnownNonNilPtr(iv.X, nonNil)
+	case *ssa.Store:
+		return isKnownNonNilPtr(iv.Addr, nonNil)
+	case *ssa.Call:
+		return isKnownNonPanickingCall(&iv.Call, nonNil, depth)
+	default:
+		return false
+	}
 }

@@ -707,11 +707,11 @@ func (b Builder) AppendSlice(dst, src Expr, onGrow func(Builder)) Expr {
 	b.SetBlockEx(blocks[2], AtEnd, false)
 	phi := b.Phi(dst.Type)
 	phi.AddIncoming(b, blocks[:2], func(i int, block BasicBlock) Expr {
-		b.SetBlockEx(block, AtEnd, false)
+		b := b.SetBlock(block)
 		if i == 1 {
 			// Give a possible invoke its own continuation without changing
 			// the original SSA block's tail before the edges are complete.
-			result := grow(b.SetBlock(block))
+			result := grow(b)
 			b.Jump(blocks[2])
 			return result
 		}
@@ -733,12 +733,126 @@ func (b Builder) AppendSlice(dst, src Expr, onGrow func(Builder)) Expr {
 // A zero-length llvm.memmove also permits nil pointers.
 func (b Builder) moveSliceElements(dst, src, count Expr, size uint64) {
 	prog := b.Prog
+	if size == 1 && prog.CoroV2Enabled() && prog.Target().Target == "" && prog.PointerSize() == 8 &&
+		count.impl.IsAConstantInt().IsNil() && b.Func != nil {
+		b.moveBytesSmallFast(dst.impl, src.impl, count.impl)
+		return
+	}
 	if size != 1 {
 		count = b.BinOp(token.MUL, count, prog.IntVal(size, prog.Int()))
 	}
 	b.impl.CreateIntrinsic(prog.Void().ll, llvm.LookupIntrinsicID("llvm.memmove"), []llvm.Value{
 		dst.impl, src.impl, count.impl, prog.BoolVal(false).impl,
 	}, "")
+}
+
+// moveBytesSmallFast copies dynamic byte slices of length 0..16 inline using
+// overlap-safe load-all-then-store-all sequences (avoiding dylib _memmove calls
+// on short appends/copies such as strconv.AppendUint and JSON field names),
+// falling back to llvm.memmove for length > 16.
+func (b Builder) moveBytesSmallFast(dst, src, n llvm.Value) {
+	prog := b.Prog
+	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
+	i8Ty := prog.tyInt8()
+	i16Ty := prog.tyInt16()
+	i32Ty := prog.tyInt32()
+	i64Ty := prog.tyInt64()
+	nTy := n.Type()
+	c0 := llvm.ConstInt(nTy, 0, false)
+	c1 := llvm.ConstInt(nTy, 1, false)
+	c4 := llvm.ConstInt(nTy, 4, false)
+	c8 := llvm.ConstInt(nTy, 8, false)
+	c16 := llvm.ConstInt(nTy, 16, false)
+
+	// 0: <=16 check (>=8 vs <8), 1: 8..16, 2: <8 (>=4 vs <4), 3: 4..7, 4: 1..3 (==1 vs 2..3), 5: 1, 6: 2..3, 7: >16 memmove, 8: done
+	blks := b.Func.MakeBlocks(9)
+	isLe16 := b.impl.CreateICmp(llvm.IntULE, n, c16, "")
+	b.If(Expr{isLe16, prog.Bool()}, blks[0], blks[7])
+
+	b.SetBlockEx(blks[0], AtEnd, false)
+	isGe8 := b.impl.CreateICmp(llvm.IntUGE, n, c8, "")
+	b.If(Expr{isGe8, prog.Bool()}, blks[1], blks[2])
+
+	// 8..16 bytes: two overlapping 64-bit loads then two 64-bit stores.
+	b.SetBlockEx(blks[1], AtEnd, false)
+	off8 := b.impl.CreateSub(n, c8, "")
+	srcEnd8 := b.impl.CreateInBoundsGEP(i8Ty, src, []llvm.Value{off8}, "")
+	dstEnd8 := b.impl.CreateInBoundsGEP(i8Ty, dst, []llvm.Value{off8}, "")
+	v8a := b.impl.CreateLoad(i64Ty, src, "")
+	v8a.SetAlignment(1)
+	v8b := b.impl.CreateLoad(i64Ty, srcEnd8, "")
+	v8b.SetAlignment(1)
+	s8a := b.impl.CreateStore(v8a, dst)
+	s8a.SetAlignment(1)
+	s8b := b.impl.CreateStore(v8b, dstEnd8)
+	s8b.SetAlignment(1)
+	b.Jump(blks[8])
+
+	b.SetBlockEx(blks[2], AtEnd, false)
+	isGe4 := b.impl.CreateICmp(llvm.IntUGE, n, c4, "")
+	b.If(Expr{isGe4, prog.Bool()}, blks[3], blks[4])
+
+	// 4..7 bytes: two overlapping 32-bit loads then two 32-bit stores.
+	b.SetBlockEx(blks[3], AtEnd, false)
+	off4 := b.impl.CreateSub(n, c4, "")
+	srcEnd4 := b.impl.CreateInBoundsGEP(i8Ty, src, []llvm.Value{off4}, "")
+	dstEnd4 := b.impl.CreateInBoundsGEP(i8Ty, dst, []llvm.Value{off4}, "")
+	v4a := b.impl.CreateLoad(i32Ty, src, "")
+	v4a.SetAlignment(1)
+	v4b := b.impl.CreateLoad(i32Ty, srcEnd4, "")
+	v4b.SetAlignment(1)
+	s4a := b.impl.CreateStore(v4a, dst)
+	s4a.SetAlignment(1)
+	s4b := b.impl.CreateStore(v4b, dstEnd4)
+	s4b.SetAlignment(1)
+	b.Jump(blks[8])
+
+	// 0..3 bytes.
+	b.SetBlockEx(blks[4], AtEnd, false)
+	isZero := b.impl.CreateICmp(llvm.IntEQ, n, c0, "")
+	isOne := b.impl.CreateICmp(llvm.IntEQ, n, c1, "")
+	nzBlk := b.Func.MakeBlocks(1)[0]
+	b.If(Expr{isZero, prog.Bool()}, blks[8], nzBlk)
+
+	b.SetBlockEx(nzBlk, AtEnd, false)
+	b.If(Expr{isOne, prog.Bool()}, blks[5], blks[6])
+
+	b.SetBlockEx(blks[5], AtEnd, false)
+	v1 := b.impl.CreateLoad(i8Ty, src, "")
+	b.impl.CreateStore(v1, dst)
+	b.Jump(blks[8])
+
+	// 2..3 bytes: i16 at 0 + i8 at n-1.
+	b.SetBlockEx(blks[6], AtEnd, false)
+	off1 := b.impl.CreateSub(n, c1, "")
+	srcEnd1 := b.impl.CreateInBoundsGEP(i8Ty, src, []llvm.Value{off1}, "")
+	dstEnd1 := b.impl.CreateInBoundsGEP(i8Ty, dst, []llvm.Value{off1}, "")
+	v2a := b.impl.CreateLoad(i16Ty, src, "")
+	v2a.SetAlignment(1)
+	v2b := b.impl.CreateLoad(i8Ty, srcEnd1, "")
+	s2a := b.impl.CreateStore(v2a, dst)
+	s2a.SetAlignment(1)
+	b.impl.CreateStore(v2b, dstEnd1)
+	b.Jump(blks[8])
+
+	// >16 bytes: standard llvm.memmove.
+	b.SetBlockEx(blks[7], AtEnd, false)
+	b.impl.CreateIntrinsic(prog.Void().ll, llvm.LookupIntrinsicID("llvm.memmove"), []llvm.Value{
+		dst, src, n, prog.BoolVal(false).impl,
+	}, "")
+	b.Jump(blks[8])
+
+	b.SetBlockEx(blks[8], AtEnd, false)
+	if updateTail {
+		b.blk.last = blks[8].last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
 }
 
 func (b Builder) copySlice(dst, srcData, srcLen Expr, size uint64) Expr {

@@ -325,12 +325,25 @@ func (b Builder) imethod(intf Expr, method *types.Func, recoverToken bool, local
 	if prog.CoroV2Enabled() {
 		itab = Expr{b.faceItab(impl), prog.VoidPtrPtr()}
 		b.AssertNilDeref(itab)
-		if localSlot && b.Func != nil && b.Func.coroV2 != nil {
+		if localSlot && b.Func != nil {
 			// Branchless inline IfacePtrDataLocal:
 			// Direct non-pointer values live directly in iface.data; value-method
 			// wrappers expect a pointer to that word, so store iface.data into the
 			// caller-owned 8-byte slot and select between slot and iface.data.
-			slot := b.Func.coroV2.IfaceDataSlot()
+			var slot llvm.Value
+			if b.Func.coroV2 != nil {
+				slot = b.Func.coroV2.IfaceDataSlot()
+			} else {
+				eb := prog.ctx.NewBuilder()
+				entryBB := b.Func.impl.EntryBasicBlock()
+				if first := entryBB.FirstInstruction(); !first.IsNil() {
+					eb.SetInsertPointBefore(first)
+				} else {
+					eb.SetInsertPointAtEnd(entryBB)
+				}
+				slot = eb.CreateAlloca(prog.VoidPtr().ll, "iface.local.slot")
+				eb.Dispose()
+			}
 			rawData := b.faceData(impl)
 			typeFieldPtr := b.impl.CreateInBoundsGEP(
 				prog.rtType("Itab").ll, itab.impl,

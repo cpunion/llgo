@@ -440,7 +440,11 @@ func (p Package) newFunc(
 		}
 	}
 	if instantiated {
-		p.setODRLinkage(fn, llvm.LinkOnceAnyLinkage)
+		linkage := llvm.LinkOnceAnyLinkage
+		if p.Prog.CoroV2Enabled() {
+			linkage = llvm.LinkOnceODRLinkage
+		}
+		p.setODRLinkage(fn, linkage)
 	}
 	if p.isPreservedName(name) {
 		p.markLLVMUsed(fn)

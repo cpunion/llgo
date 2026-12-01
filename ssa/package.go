@@ -1039,7 +1039,24 @@ func (p Package) rtFunc(fnName string) Expr {
 		name = p.fnlink(name)
 	}
 	sig := fn.Type().(*types.Signature)
-	return p.NewFunc(name, sig, InGo).Expr
+	res := p.NewFunc(name, sig, InGo)
+	if p.Prog.CoroV2Enabled() && isColdRuntimePanicFunc(fnName) {
+		res.impl.AddFunctionAttr(p.Prog.ctx.CreateEnumAttribute(llvm.AttributeKindID("cold"), 0))
+	}
+	return res.Expr
+}
+
+func isColdRuntimePanicFunc(fnName string) bool {
+	switch fnName {
+	case "AssertNilDeref", "Panic", "PanicIndex", "PanicIndexU",
+		"PanicSlice", "PanicSliceB", "PanicSliceAlen", "PanicSliceAlenU",
+		"PanicSliceAcap", "PanicSliceAcapU", "PanicSlice3Alen", "PanicSlice3AlenU",
+		"PanicSlice3Acap", "PanicSlice3AcapU", "PanicSlice3C", "PanicSlice3CU",
+		"PanicSliceConvert", "PanicDivideByZero", "PanicShift",
+		"SliceAppend", "SliceAppendAtomic":
+		return true
+	}
+	return false
 }
 
 // rtEnvFunc returns a runtime entry whose source-level signature excludes its

@@ -1048,8 +1048,8 @@ func (b Builder) coroV2FaceEqual(x, y Expr) Expr {
 	eitherNil := b.impl.CreateOr(xNil, yNil, "")
 	bothNil := b.impl.CreateAnd(xNil, yNil, "")
 
-	blks := b.Func.MakeBlocks(4) // 0: type check, 1: kind check, 2: slow EfaceEqual, 3: done
-	b.If(Expr{eitherNil, tret}, blks[3], blks[0])
+	blks := b.Func.MakeBlocks(5) // 0: type check, 1: kind check, 2: indirect int64, 3: slow EfaceEqual, 4: done
+	b.If(Expr{eitherNil, tret}, blks[4], blks[0])
 
 	b.SetBlockEx(blks[0], AtEnd, false)
 	xTyp := xHead
@@ -1070,7 +1070,7 @@ func (b Builder) coroV2FaceEqual(x, y Expr) Expr {
 	}
 	sameTyp := b.impl.CreateICmp(llvm.IntEQ, xTyp, yTyp, "")
 	typChkBlk := b.impl.GetInsertBlock()
-	b.If(Expr{sameTyp, tret}, blks[1], blks[3])
+	b.If(Expr{sameTyp, tret}, blks[1], blks[4])
 
 	b.SetBlockEx(blks[1], AtEnd, false)
 	kindPtr := b.impl.CreateInBoundsGEP(
@@ -1078,33 +1078,90 @@ func (b Builder) coroV2FaceEqual(x, y Expr) Expr {
 		[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(6, prog.Int32()).impl}, "",
 	)
 	i8Ty := prog.tyInt8()
+	i32Ty := prog.tyInt32()
 	kind := b.impl.CreateLoad(i8Ty, kindPtr, "")
-	isPtr := b.impl.CreateICmp(
-		llvm.IntEQ,
-		b.impl.CreateAnd(kind, llvm.ConstInt(i8Ty, uint64(rtabi.KindDirectIface|rtabi.KindMask), false), ""),
-		llvm.ConstInt(i8Ty, uint64(rtabi.KindDirectIface|rtabi.Pointer), false), "",
+	baseKind := b.impl.CreateZExt(b.impl.CreateAnd(kind, llvm.ConstInt(i8Ty, uint64(rtabi.KindMask), false), ""), i32Ty, "")
+	isDirect := b.impl.CreateICmp(
+		llvm.IntNE,
+		b.impl.CreateAnd(kind, llvm.ConstInt(i8Ty, uint64(rtabi.KindDirectIface), false), ""),
+		llvm.ConstInt(i8Ty, 0, false), "",
 	)
+	const directComparableMask = (1 << rtabi.Pointer) | (1 << rtabi.Chan) | (1 << rtabi.UnsafePointer)
+	directBit := b.impl.CreateAnd(
+		b.impl.CreateLShr(llvm.ConstInt(i32Ty, directComparableMask, false), baseKind, ""),
+		llvm.ConstInt(i32Ty, 1, false), "",
+	)
+	isDirectCmp := b.impl.CreateAnd(isDirect, b.impl.CreateICmp(llvm.IntNE, directBit, llvm.ConstInt(i32Ty, 0, false), ""), "")
 	xData := b.faceData(x.impl)
 	yData := b.faceData(y.impl)
 	ptrEq := b.impl.CreateICmp(llvm.IntEQ, xData, yData, "")
 	kindChkBlk := b.impl.GetInsertBlock()
-	b.If(Expr{isPtr, tret}, blks[3], blks[2])
+	if prog.PointerSize() == 8 {
+		b.If(Expr{isDirectCmp, tret}, blks[4], blks[2])
+
+		b.SetBlockEx(blks[2], AtEnd, false)
+		// Indirect 64-bit integer kinds (Int, Int64, Uint, Uint64, Uintptr — e.g. syscall.Errno)
+		// are always comparable by loading and comparing the 64-bit word at xData/yData.
+		const int64KindMask = (1 << rtabi.Int) | (1 << rtabi.Int64) | (1 << rtabi.Uint) | (1 << rtabi.Uint64) | (1 << rtabi.Uintptr)
+		int64Bit := b.impl.CreateAnd(
+			b.impl.CreateLShr(llvm.ConstInt(i32Ty, int64KindMask, false), baseKind, ""),
+			llvm.ConstInt(i32Ty, 1, false), "",
+		)
+		isIndirectInt64 := b.impl.CreateAnd(
+			b.impl.CreateNot(isDirect, ""),
+			b.impl.CreateICmp(llvm.IntNE, int64Bit, llvm.ConstInt(i32Ty, 0, false), ""), "",
+		)
+		int64LoadBlk := b.Func.MakeBlocks(1)[0]
+		b.If(Expr{isIndirectInt64, tret}, int64LoadBlk, blks[3])
+
+		b.SetBlockEx(int64LoadBlk, AtEnd, false)
+		i64Ty := prog.tyInt64()
+		xWord := b.impl.CreateLoad(i64Ty, xData, "")
+		yWord := b.impl.CreateLoad(i64Ty, yData, "")
+		wordEq := b.impl.CreateICmp(llvm.IntEQ, xWord, yWord, "")
+		int64EndBlk := b.impl.GetInsertBlock()
+		b.Jump(blks[4])
+
+		b.SetBlockEx(blks[3], AtEnd, false)
+		ex := Expr{b.unsafeEface(xTyp, xData), prog.rtType("Eface")}
+		ey := Expr{b.unsafeEface(yTyp, yData), prog.rtType("Eface")}
+		slowEq := b.InlineCall(b.Pkg.rtFunc("EfaceEqual"), ex, ey)
+		slowBlk := b.impl.GetInsertBlock()
+		b.Jump(blks[4])
+
+		b.SetBlockEx(blks[4], AtEnd, false)
+		phi := b.impl.CreatePHI(tret.ll, "")
+		phi.AddIncoming(
+			[]llvm.Value{bothNil, llvm.ConstInt(tret.ll, 0, false), ptrEq, wordEq, slowEq.impl},
+			[]llvm.BasicBlock{orig, typChkBlk, kindChkBlk, int64EndBlk, slowBlk},
+		)
+		if updateTail {
+			b.blk.last = blks[4].last
+		} else if b.blk != nil {
+			b.blk.last = savedLast
+		}
+		return Expr{phi, tret}
+	}
+	b.If(Expr{isDirectCmp, tret}, blks[4], blks[3])
 
 	b.SetBlockEx(blks[2], AtEnd, false)
+	b.Jump(blks[3])
+
+	b.SetBlockEx(blks[3], AtEnd, false)
 	ex := Expr{b.unsafeEface(xTyp, xData), prog.rtType("Eface")}
 	ey := Expr{b.unsafeEface(yTyp, yData), prog.rtType("Eface")}
 	slowEq := b.InlineCall(b.Pkg.rtFunc("EfaceEqual"), ex, ey)
 	slowBlk := b.impl.GetInsertBlock()
-	b.Jump(blks[3])
+	b.Jump(blks[4])
 
-	b.SetBlockEx(blks[3], AtEnd, false)
+	b.SetBlockEx(blks[4], AtEnd, false)
 	phi := b.impl.CreatePHI(tret.ll, "")
 	phi.AddIncoming(
 		[]llvm.Value{bothNil, llvm.ConstInt(tret.ll, 0, false), ptrEq, slowEq.impl},
 		[]llvm.BasicBlock{orig, typChkBlk, kindChkBlk, slowBlk},
 	)
 	if updateTail {
-		b.blk.last = blks[3].last
+		b.blk.last = blks[4].last
 	} else if b.blk != nil {
 		b.blk.last = savedLast
 	}
@@ -1762,6 +1819,78 @@ func (b Builder) MakeClosure(fn Expr, bindings []Expr) Expr {
 // entry-block stack/coroutine-frame slot instead of on the GC heap.
 func (b Builder) MakeClosureLocal(fn Expr, bindings []Expr) Expr {
 	return b.makeClosure(fn, bindings, true)
+}
+
+// MakeClosurePacked allocates a closure environment that packs read-only
+// captured values inline after the environment's binding pointer slots.
+// Each non-nil inlineVals[i] replaces bindings[i]: the value is stored in an
+// inline tail field of the same allocation and binding slot i is initialized
+// to point to that inline field, preserving the child closure's ABI.
+func (b Builder) MakeClosurePacked(fn Expr, bindings []Expr, inlineVals []Expr, localEnv bool) Expr {
+	hasInline := false
+	for _, iv := range inlineVals {
+		if !iv.IsNil() {
+			hasInline = true
+			break
+		}
+	}
+	if !hasInline {
+		return b.makeClosure(fn, bindings, localEnv)
+	}
+	dbgInstrf("MakeClosurePacked %v, %v\n", fn, bindings)
+	prog := b.Prog
+	sig := fn.raw.Type.(*types.Signature)
+	data := prog.Nil(prog.VoidPtr()).impl
+	if entry := b.Pkg.FuncOf(fn.impl.Name()); entry != nil {
+		if orig := entry.CoroV2OrigSig(); orig != nil {
+			sig = orig
+		}
+		if entry.NeedsEnv() {
+			tctx := prog.Elem(entry.EnvType())
+			rawCtx := tctx.raw.Type.Underlying().(*types.Struct)
+			nBase := rawCtx.NumFields()
+			if len(bindings) != nBase || len(inlineVals) != nBase {
+				panic("ssa: closure environment binding count mismatch")
+			}
+			packedFields := make([]*types.Var, 0, nBase+len(inlineVals))
+			for i := 0; i < nBase; i++ {
+				packedFields = append(packedFields, rawCtx.Field(i))
+			}
+			inlineFieldIdx := make([]int, nBase)
+			for i, iv := range inlineVals {
+				if iv.IsNil() {
+					inlineFieldIdx[i] = -1
+					continue
+				}
+				inlineFieldIdx[i] = len(packedFields)
+				packedFields = append(packedFields, types.NewField(token.NoPos, nil, fmt.Sprintf("$inline%d", i), iv.Type.RawType(), false))
+			}
+			tpacked := prog.rawType(types.NewStruct(packedFields, nil))
+			if localEnv {
+				data = b.AllocEntry(tpacked).impl
+			} else {
+				data = b.allocUninited(prog.IntVal(prog.SizeOf(tpacked), prog.Uintptr())).impl
+			}
+			for i, iv := range inlineVals {
+				if iv.IsNil() {
+					fld := checkExpr(bindings[i], rawCtx.Field(i).Type(), b)
+					ptr := b.impl.CreateStructGEP(tpacked.ll, data, i, "")
+					b.impl.CreateStore(b.wrapStructField(tpacked, i, fld.impl), ptr)
+					continue
+				}
+				fidx := inlineFieldIdx[i]
+				valPtr := b.impl.CreateStructGEP(tpacked.ll, data, fidx, "")
+				b.impl.CreateStore(b.wrapStructField(tpacked, fidx, iv.impl), valPtr)
+				slotPtr := b.impl.CreateStructGEP(tpacked.ll, data, i, "")
+				b.impl.CreateStore(valPtr, slotPtr)
+			}
+		} else if len(bindings) != 0 {
+			panic("ssa: closure bindings supplied to a no-env function")
+		}
+	} else if len(bindings) != 0 {
+		panic("ssa: closure bindings supplied to a no-env function")
+	}
+	return b.aggregateValue(prog.Closure(sig), fn.impl, data)
 }
 
 func (b Builder) makeClosure(fn Expr, bindings []Expr, localEnv bool) Expr {
@@ -2432,6 +2561,12 @@ func (b Builder) PrintEx(ln bool, args ...Expr) (ret Expr) {
 }
 
 // -----------------------------------------------------------------------------
+
+// CheckExpr coerces v to match the LLVM representation of t (for example
+// wrapping a bare function pointer into a Go closure pair {fn, nil}).
+func (b Builder) CheckExpr(v Expr, t Type) Expr {
+	return checkExpr(v, t.raw.Type, b)
+}
 
 func checkExpr(v Expr, t types.Type, b Builder) Expr {
 	if st, ok := t.Underlying().(*types.Struct); ok && IsClosure(st) {
