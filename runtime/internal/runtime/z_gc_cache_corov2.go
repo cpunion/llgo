@@ -153,53 +153,17 @@ func allocAtomicUSlow(size uintptr) unsafe.Pointer {
 	return ret
 }
 
-// AllocAtomicZ allocates zero-initialized pointer-free memory (not scanned by
-// BDWGC). Uses the lock-free per-P atomic slab directly and zeros the requested range.
+// AllocAtomicZ allocates zero-initialized pointer-free memory.
+// Small allocations (<= maxAllocCacheBytes) use AllocU's per-P BDWGC
+// GC_malloc_many cache so every object is an individual pre-zeroed BDWGC block
+// with its own GC_base (required by runtime.SetFinalizer / runtime.AddCleanup).
+// Larger allocations use GC_malloc_atomic + memset so big byte buffers remain
+// unscanned by BDWGC.
 func AllocAtomicZ(size uintptr) unsafe.Pointer {
-	if size == 0 {
-		return unsafe.Pointer(&zerobase)
+	if size <= maxAllocCacheBytes {
+		return AllocU(size)
 	}
-	var ret unsafe.Pointer
-	if size <= maxAtomicSlabBytes {
-		pid := currentCoroPIDPlus1 - 1
-		if uint32(pid) < maxAllocCacheP {
-			p := memProfileRatePtr
-			if p == nil || uint64(*p-1) >= maxAtomicSlabBytes || size < uintptr(*p) {
-				step := (size + 7) &^ 7
-				cache := (*coroPAllocCache)(unsafe.Add(unsafe.Pointer(&coroAllocCaches[0]), uintptr(pid)*unsafe.Sizeof(coroPAllocCache{})))
-				if rem := cache.atomicRem; step <= rem {
-					ret = cache.atomicCur
-					cache.atomicCur = unsafe.Add(ret, step)
-					cache.atomicRem = rem - step
-				} else {
-					ret = allocAtomicRefill(cache, step)
-				}
-			}
-		}
-	}
-	if ret == nil {
-		ret = allocAtomicUSlow(size)
-	}
-	if size <= 16 {
-		if size >= 8 {
-			*(*uint64)(ret) = 0
-			*(*uint64)(unsafe.Add(ret, size-8)) = 0
-		} else if size >= 4 {
-			*(*uint32)(ret) = 0
-			*(*uint32)(unsafe.Add(ret, size-4)) = 0
-		} else if size >= 2 {
-			*(*uint16)(ret) = 0
-			*(*uint16)(unsafe.Add(ret, size-2)) = 0
-		} else {
-			*(*byte)(ret) = 0
-		}
-	} else if size <= 32 {
-		*(*uint64)(ret) = 0
-		*(*uint64)(unsafe.Add(ret, 8)) = 0
-		*(*uint64)(unsafe.Add(ret, size-16)) = 0
-		*(*uint64)(unsafe.Add(ret, size-8)) = 0
-	} else {
-		c.Memset(ret, 0, size)
-	}
+	ret := allocAtomicUSlow(size)
+	c.Memset(ret, 0, size)
 	return ret
 }
