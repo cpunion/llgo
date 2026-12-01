@@ -260,3 +260,100 @@ func TestWakeForTimerDekkerEarlyDeadline(t *testing.T) {
 		t.Fatal("early timer failed to wake parked scheduler within 1s")
 	}
 }
+
+func TestClosedChanLockFreeRecvAndDrain(t *testing.T) {
+	// Unbuffered closed channel: TryRecv and RecvStart must return (false, true)
+	// and zero dst without blocking.
+	uc := NewChan(8, 0, nil)
+	if ok, msg := uc.Close(nil); !ok || msg != "" {
+		t.Fatalf("Close unbuffered = (%v, %q)", ok, msg)
+	}
+	v := uint64(0xdeadbeef)
+	if rOK, ok := uc.TryRecv(unsafe.Pointer(&v), nil); rOK || !ok || v != 0 {
+		t.Fatalf("TryRecv closed unbuffered = (%v, %v, %#x), want (false, true, 0)", rOK, ok, v)
+	}
+	v = 0xcafebabe
+	var w Waiter
+	if rOK, done := uc.RecvStart(nil, unsafe.Pointer(&v), &w); rOK || !done || v != 0 {
+		t.Fatalf("RecvStart closed unbuffered = (%v, %v, %#x), want (false, true, 0)", rOK, done, v)
+	}
+
+	// Buffered closed channel with queued elements must drain before returning closed-empty.
+	bc := NewChan(8, 2, nil)
+	s1, s2 := uint64(11), uint64(22)
+	if ok, closed := bc.TrySend(unsafe.Pointer(&s1), nil); !ok || closed {
+		t.Fatalf("TrySend 1 = (%v, %v)", ok, closed)
+	}
+	if ok, closed := bc.TrySend(unsafe.Pointer(&s2), nil); !ok || closed {
+		t.Fatalf("TrySend 2 = (%v, %v)", ok, closed)
+	}
+	if ok, msg := bc.Close(nil); !ok || msg != "" {
+		t.Fatalf("Close buffered = (%v, %q)", ok, msg)
+	}
+	var got uint64
+	if rOK, done := bc.RecvStart(nil, unsafe.Pointer(&got), &w); !rOK || !done || got != 11 {
+		t.Fatalf("RecvStart drain 1 = (%v, %v, %d), want (true, true, 11)", rOK, done, got)
+	}
+	if rOK, ok := bc.TryRecv(unsafe.Pointer(&got), nil); !rOK || !ok || got != 22 {
+		t.Fatalf("TryRecv drain 2 = (%v, %v, %d), want (true, true, 22)", rOK, ok, got)
+	}
+	got = 0x1234
+	if rOK, done := bc.RecvStart(nil, unsafe.Pointer(&got), &w); rOK || !done || got != 0 {
+		t.Fatalf("RecvStart after drain = (%v, %v, %#x), want (false, true, 0)", rOK, done, got)
+	}
+}
+
+func TestAdaptiveOverflowSlabSize(t *testing.T) {
+	// Top-level single-frame overflow (inlineTop <= 8, need <= 384) gets compact 384 B slab.
+	var g1 G
+	g1.InitInlineArena()
+	p1 := g1.AllocFrameSlow(272, 16, nil)
+	if p1 == nil || g1.ovfCur == nil || g1.ovfCur.cap != 384 {
+		t.Fatalf("top-level overflow slab cap = %v, want 384", g1.ovfCur)
+	}
+
+	// Nested multi-frame overflow (inlineBuf already holds caller frames) gets 8192 B slab.
+	var g2 G
+	g2.InitInlineArena()
+	g2.SlabCur = unsafe.Add(g2.SlabCur, 64)
+	p2 := g2.AllocFrameSlow(272, 16, nil)
+	if p2 == nil || g2.ovfCur == nil || g2.ovfCur.cap != 8192 {
+		t.Fatalf("nested overflow slab cap = %v, want 8192", g2.ovfCur)
+	}
+}
+
+func TestFireDueTimersPeerTryLockAndSinglePBatch(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	owner := &s.ps[1]
+	runner := &s.ps[0]
+
+	var tmr Timer
+	tmr.deadline = 1
+	tmr.heapIdx = -1
+	owner.timerMu.lock()
+	owner.timers.push(&tmr)
+	owner.syncNextTimerLocked()
+	// While owner holds timerMu, cross-P fireDueTimersOnP must skip non-blockingly.
+	if fired := s.fireDueTimersOnP(runner, owner, 100); fired != 0 {
+		owner.timerMu.unlock()
+		t.Fatalf("cross-P fireDueTimersOnP while locked = %d, want 0", fired)
+	}
+	owner.timerMu.unlock()
+	if fired := s.fireDueTimersOnP(runner, owner, 100); fired != 1 {
+		t.Fatalf("cross-P fireDueTimersOnP after unlock = %d, want 1", fired)
+	}
+
+	// Netpoller.HasMultiWaiters boundary check.
+	np := &Netpoller{inited: 2}
+	if np.HasWaiters() || np.HasMultiWaiters() {
+		t.Fatal("empty netpoller should report no waiters")
+	}
+	atomicStoreI64(&np.waiters, 1)
+	if !np.HasWaiters() || np.HasMultiWaiters() {
+		t.Fatal("single waiter should report HasWaiters=true, HasMultiWaiters=false")
+	}
+	atomicStoreI64(&np.waiters, 2)
+	if !np.HasWaiters() || !np.HasMultiWaiters() {
+		t.Fatal("two waiters should report HasWaiters=true, HasMultiWaiters=true")
+	}
+}

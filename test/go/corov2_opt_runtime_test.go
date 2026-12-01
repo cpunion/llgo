@@ -3,6 +3,8 @@ package gotest
 import (
 	"fmt"
 	"maps"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -235,5 +237,38 @@ func TestCoroV2CtorInlineConstVarargsAndAllocSizes(t *testing.T) {
 	}()
 	if fmt.Sprint(recVal) != "boom" || <-ch != 2 || <-ch != 1 {
 		t.Fatalf("defer/recover mismatch: recVal=%v", recVal)
+	}
+}
+
+func TestCoroV2Small4LongStringMiddleDiffAndLazySymtab(t *testing.T) {
+	// Long (>16B) string keys sharing identical 8-byte prefix and 8-byte suffix
+	// must NOT falsely match in small4 faststr lookup.
+	k1 := "01234567AAAA89abcdef"
+	k2 := "01234567BBBB89abcdef"
+	k3 := "01234567CCCC89abcdef"
+	m := map[string]int{k1: 11, k2: 22}
+	if got, ok := m[k1]; !ok || got != 11 {
+		t.Fatalf("m[k1] = (%d, %v), want (11, true)", got, ok)
+	}
+	if got, ok := m[k2]; !ok || got != 22 {
+		t.Fatalf("m[k2] = (%d, %v), want (22, true)", got, ok)
+	}
+	if got, ok := m[k3]; ok || got != 0 {
+		t.Fatalf("m[k3] = (%d, %v), want (0, false)", got, ok)
+	}
+
+	// Verify lazy compact PTRFREE runtimePCLineFrames resolves file, line, and function.
+	pc, file, line, ok := runtime.Caller(0)
+	if !ok || pc == 0 || line <= 0 || !strings.HasSuffix(file, "corov2_opt_runtime_test.go") {
+		t.Fatalf("runtime.Caller(0) = (%#x, %q, %d, %v)", pc, file, line, ok)
+	}
+	fn := runtime.FuncForPC(pc)
+	if fn == nil || !strings.Contains(fn.Name(), "TestCoroV2Small4LongStringMiddleDiffAndLazySymtab") {
+		t.Fatalf("FuncForPC(%#x) = %v", pc, fn)
+	}
+	frames := runtime.CallersFrames([]uintptr{pc})
+	fr, _ := frames.Next()
+	if fr.Line <= 0 || !strings.HasSuffix(fr.File, "corov2_opt_runtime_test.go") {
+		t.Fatalf("CallersFrames frame = %+v", fr)
 	}
 }
