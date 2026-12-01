@@ -1819,6 +1819,11 @@ func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool 
 			if st.syncFastPlan != nil && coroV2SyncFastHasLive(st.syncFastPlan, v) {
 				return false
 			}
+			if st.osrFastSlots != nil {
+				if _, ok := st.osrFastSlots[v]; ok {
+					return false
+				}
+			}
 		} else if st.coro == nil {
 			return false
 		} else if st.fastBlks != nil && st.fastBlks[v.Block().Index] {
