@@ -56,6 +56,10 @@ type Hooks struct {
 	// NetpollHasWaiters reports whether any goroutine is blocked on I/O so the
 	// scheduler can skip OS poll syscalls on pure CPU/channel workloads. Optional.
 	NetpollHasWaiters func() bool
+	// NetpollHasMultiWaiters reports whether more than one goroutine is blocked
+	// on I/O, letting non-blocking netpoll wake an idle M for remaining sockets
+	// without waking idle Ms on strict 2-goroutine ping-pong. Optional.
+	NetpollHasMultiWaiters func() bool
 	// OnBindG is invoked right before executing g on a worker M and with nil
 	// right after, allowing the host runtime to maintain a TLS current-G slot
 	// for Plain functions calling runtime.Panic, go, or NumGoroutine.
@@ -398,19 +402,20 @@ type Scheduler struct {
 	compQueue []*P
 	compIdle  int
 
-	goidGen      uint64 // atomic
-	liveGs       int64  // atomic
-	multiG       uint32 // atomic: 0 while only main goroutine exists, 1 after first Spawn
-	spinningMs       int64  // atomic: workers actively spinning in work-steal loop
-	idleMs           int64  // atomic: workers parked on cond/netpoll
-	parkedTimerUntil int64  // atomic: earliest deadline a parked worker will wake for (0=none, maxTimerUntil=indefinite)
-	netpollState     uint32 // atomic: an M owns the poller while non-idle
-	pendingWake  uint32 // atomic: remembers wake requests across idle checks
-	waking       uint32 // atomic: serializes wakeWorker to avoid thundering herd
-	shutdown      uint32 // atomic: shutdownRequested and shutdownMainExited
-	exitOnMain    bool   // if true, main returning stops all workers (Go semantics)
-	directHooks   bool   // inline native TLS OnBindG/OnBindP + direct Resume
-	useDefaultNow bool   // true when Hooks.NowNs was nil (avoids indirect call)
+	goidGen             uint64 // atomic
+	liveGs              int64  // atomic
+	multiG              uint32 // atomic: 0 while only main goroutine exists, 1 after first Spawn
+	spinningMs          int64  // atomic: workers actively spinning in work-steal loop
+	idleMs              int64  // atomic: workers parked on cond/netpoll
+	parkedTimerUntil    int64  // atomic: earliest deadline a parked worker will wake for (0=none, maxTimerUntil=indefinite)
+	netpollState        uint32 // atomic: an M owns the poller while non-idle
+	netpollWaiterMissed uint32 // atomic: a worker slept on cond while another held netpollNonblocking
+	pendingWake         uint32 // atomic: remembers wake requests across idle checks
+	waking              uint32 // atomic: serializes wakeWorker to avoid thundering herd
+	shutdown            uint32 // atomic: shutdownRequested and shutdownMainExited
+	exitOnMain          bool   // if true, main returning stops all workers (Go semantics)
+	directHooks         bool   // inline native TLS OnBindG/OnBindP + direct Resume
+	useDefaultNow       bool   // true when Hooks.NowNs was nil (avoids indirect call)
 }
 
 // NewScheduler creates a scheduler with maxProcs processors (minimum 1).
@@ -765,6 +770,11 @@ func (s *Scheduler) SetNetpollHooks(poll func(int64) *G, wake func(), hasWaiters
 	s.hooks.NetpollHasWaiters = hasWaiters
 }
 
+// SetNetpollMultiWaiters attaches the optional multi-waiter predicate.
+func (s *Scheduler) SetNetpollMultiWaiters(fn func() bool) {
+	s.hooks.NetpollHasMultiWaiters = fn
+}
+
 func (s *Scheduler) wakeBlockingNetpoll() {
 	if s.hooks.WakeNetpoll != nil && atomicLoadU32(&s.netpollState) == netpollBlocking {
 		s.hooks.WakeNetpoll()
@@ -1075,7 +1085,11 @@ func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
 		anyStuck = true
 		if i < len(sameCount) {
 			sameCount[i]++
-			if sameCount[i] < 3 {
+			// Wait ~500us (25 x 20us sysmon ticks) before spawning a
+			// compensation M: still 20x faster than Go's 10ms sysmon retake
+			// for genuinely blocked syscalls while avoiding false retakes on
+			// brief non-blocking socket read/write kernel stalls.
+			if sameCount[i] < 25 {
 				continue
 			}
 		}
@@ -1276,10 +1290,17 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 				readyList := s.hooks.Netpoll(0)
 				atomicStoreU32(&s.netpollState, netpollIdle)
 				if readyList != nil {
-					if atomicLoadI64(&s.idleMs) > 0 && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
-						s.wakeWorker(false)
+					if atomicLoadI64(&s.idleMs) > 0 {
+						missed := atomicSwapU32(&s.netpollWaiterMissed, 0) != 0
+						if (missed && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters())) ||
+							(s.hooks.NetpollHasMultiWaiters != nil && s.hooks.NetpollHasMultiWaiters()) {
+							s.wakeWorker(false)
+						}
 					}
 					return s.injectReadyList(p, readyList)
+				}
+				if atomicSwapU32(&s.netpollWaiterMissed, 0) != 0 && atomicLoadI64(&s.idleMs) > 0 && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
+					s.wakeWorker(false)
 				}
 			}
 		}
@@ -1391,15 +1412,35 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 		}
 		// Claim blocking poll ownership under mu, after rechecking queued
 		// work and timers. A concurrent wake can now interrupt this poll.
-		if s.hooks.Netpoll != nil && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) && atomicCasU32(&s.netpollState, netpollIdle, netpollBlocking) {
-			s.mu.unlock()
-			readyList := s.hooks.Netpoll(waitNs)
-			atomicStoreU32(&s.netpollState, netpollIdle)
-			s.updateParkedTimerOnWake()
-			if readyList != nil {
-				return s.injectReadyList(p, readyList)
+		if s.hooks.Netpoll != nil && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
+			if atomicCasU32(&s.netpollState, netpollIdle, netpollBlocking) {
+				atomicStoreU32(&s.netpollWaiterMissed, 0)
+				s.mu.unlock()
+				readyList := s.hooks.Netpoll(waitNs)
+				atomicStoreU32(&s.netpollState, netpollIdle)
+				s.updateParkedTimerOnWake()
+				if readyList != nil {
+					return s.injectReadyList(p, readyList)
+				}
+				continue
 			}
-			continue
+			// Another M currently owns netpollNonblocking. Publish that we
+			// missed blocking poll ownership (Dekker with netpollState->Idle)
+			// so the non-blocking poller wakes us if it returns while waiters remain.
+			if atomicLoadU32(&s.netpollState) == netpollNonblocking {
+				atomicStoreU32(&s.netpollWaiterMissed, 1)
+				if atomicCasU32(&s.netpollState, netpollIdle, netpollBlocking) {
+					atomicStoreU32(&s.netpollWaiterMissed, 0)
+					s.mu.unlock()
+					readyList := s.hooks.Netpoll(waitNs)
+					atomicStoreU32(&s.netpollState, netpollIdle)
+					s.updateParkedTimerOnWake()
+					if readyList != nil {
+						return s.injectReadyList(p, readyList)
+					}
+					continue
+				}
+			}
 		}
 		s.cond.waitTimeout(&s.mu, waitNs)
 		s.updateParkedTimerOnWake()

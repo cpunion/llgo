@@ -102,6 +102,12 @@ func (np *Netpoller) HasWaiters() bool {
 	return atomicLoadU32(&np.inited) == 2 && atomicLoadI64(&np.waiters) > 0
 }
 
+// HasMultiWaiters reports whether more than one goroutine is currently blocked
+// waiting for I/O readiness.
+func (np *Netpoller) HasMultiWaiters() bool {
+	return atomicLoadU32(&np.inited) == 2 && atomicLoadI64(&np.waiters) > 1
+}
+
 // IsPollServerDescriptor reports whether fd is the internal kqueue/epoll/wake fd.
 func (np *Netpoller) IsPollServerDescriptor(fd uintptr) bool {
 	if atomicLoadU32(&np.inited) != 2 {

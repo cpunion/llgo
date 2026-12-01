@@ -131,7 +131,7 @@ func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, 
 				continue
 			}
 			ks := k.str
-			if ks == kstr || (readUnaligned64(ks) == kw0 && readUnaligned64(add(ks, tailOff)) == kw1) {
+			if ks == kstr || (readUnaligned64(ks) == kw0 && readUnaligned64(add(ks, tailOff)) == kw1 && (n <= 16 || memequal(add(ks, 8), add(kstr, 8), n-16))) {
 				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
 			}
 		}

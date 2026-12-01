@@ -62,7 +62,7 @@ func (h *timerHeap) remove(t *Timer) bool {
 	t.heapIdx = -1
 	t.active = false
 	if idx < len(h.items) {
-		if idx > 0 && h.items[idx].deadline < h.items[(idx-1)/2].deadline {
+		if idx > 0 && h.items[idx].deadline < h.items[(idx-1)/4].deadline {
 			h.siftUp(idx)
 		} else {
 			h.siftDown(idx)
@@ -80,13 +80,15 @@ func (h *timerHeap) pop() *Timer {
 	return top
 }
 
+// 4-ary heap (matching Go runtime/time.go) halves tree depth and keeps all 4
+// children in a single cache line during siftDown.
 func (h *timerHeap) siftUp(i int) {
 	items := h.items
 	t := items[i]
 	deadline := t.deadline
 	start := i
 	for i > 0 {
-		p := (i - 1) / 2
+		p := (i - 1) / 4
 		parent := items[p]
 		if deadline >= parent.deadline {
 			break
@@ -103,20 +105,26 @@ func (h *timerHeap) siftUp(i int) {
 
 func (h *timerHeap) siftDown(i int) {
 	items := h.items
+	n := len(items)
 	t := items[i]
 	deadline := t.deadline
 	start := i
 	for {
-		l := 2*i + 1
-		if l >= len(items) {
+		c := 4*i + 1
+		if c >= n {
 			break
 		}
-		child := items[l]
-		smallest := l
-		if r := l + 1; r < len(items) {
-			right := items[r]
-			if right.deadline < child.deadline {
-				child, smallest = right, r
+		c3 := c + 3
+		if c3 >= n {
+			c3 = n - 1
+		}
+		smallest := c
+		child := items[c]
+		for j := c + 1; j <= c3; j++ {
+			cand := items[j]
+			if cand.deadline < child.deadline {
+				child = cand
+				smallest = j
 			}
 		}
 		if deadline <= child.deadline {
@@ -374,6 +382,9 @@ func (s *Scheduler) fireDueTimers(p *P, checkAll bool) int {
 		now = s.hooks.NowNs()
 		if now >= next {
 			fired += s.fireDueTimersOnP(p, p, now)
+			if fired > 0 {
+				return fired
+			}
 		}
 	}
 	if !checkAll || len(s.ps) <= 1 {
@@ -404,9 +415,15 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 	var firedOverflow []firedTimer
 	var sleepers wakeBatch
 	sleepCount := 0
-	batchSleepers := len(s.ps) > 1
+	batchSleepers := true
 
-	owner.timerMu.lock()
+	if runner != owner {
+		if !owner.timerMu.tryLock() {
+			return 0
+		}
+	} else {
+		owner.timerMu.lock()
+	}
 	for len(owner.timers.items) > 0 && owner.timers.items[0].deadline <= now {
 		t := owner.timers.pop()
 		delay := now - t.deadline

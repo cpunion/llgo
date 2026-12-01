@@ -363,8 +363,18 @@ func (c *Chan) TryRecv(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 	if c == nil {
 		return false, false
 	}
-	// Lock-free fast path for empty non-blocking receive (matches Go runtime).
-	if c.dataqsiz == 0 {
+	// Lock-free fast path for empty or closed-empty non-blocking receive (matches Go runtime).
+	if atomicLoadU32(&c.closed) != 0 {
+		if c.dataqsiz == 0 || atomicLoadUptr(&c.qcount) == 0 {
+			es := c.elemsize
+			if es == 8 {
+				*(*uint64)(dst) = 0
+			} else if es > 0 {
+				zeroElem(dst, es)
+			}
+			return false, true
+		}
+	} else if c.dataqsiz == 0 {
 		if atomicLoadPtr(&c.sendq.first) == nil && atomicLoadU32(&c.closed) == 0 {
 			return false, false
 		}
@@ -406,6 +416,18 @@ func (c *Chan) RecvStart(g *G, dst unsafe.Pointer, w *Waiter) (recvOK, done bool
 			c.qcount--
 			return true, true
 		}
+	}
+	// Lock-free fast path for closed empty channel (matches Go chanrecv).
+	// Read closed (acquire) before qcount (acquire): once closed==1, no new
+	// sends can occur, so observing qcount==0 afterward guarantees permanently empty.
+	if atomicLoadU32(&c.closed) != 0 && (c.dataqsiz == 0 || atomicLoadUptr(&c.qcount) == 0) {
+		es := c.elemsize
+		if es == 8 {
+			*(*uint64)(dst) = 0
+		} else if es > 0 {
+			zeroElem(dst, es)
+		}
+		return false, true
 	}
 	c.mu.lockChan()
 	if c.qcount > 0 && c.sendq.first == nil {
@@ -452,33 +474,43 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 	}
 	atomicStoreU32(&c.closed, 1)
 	var local *P
-	if caller != nil && caller.Sched != nil && len(caller.Sched.ps) > 1 &&
+	if caller != nil && caller.Sched != nil &&
 		((*Waiter)(c.recvq.first) != c.recvq.last || (*Waiter)(c.sendq.first) != c.sendq.last) {
 		local = caller.curP
 	}
 	var wakes wakeBatch
 	es := c.elemsize
-	for {
-		w := c.recvq.dequeue()
-		if w == nil {
-			break
-		}
-		if claimWaiter(w) {
-			if es == 8 {
-				*(*uint64)(w.Elem) = 0
-			} else if es > 0 {
-				zeroElem(w.Elem, es)
+	if r := (*Waiter)(c.recvq.first); r != nil {
+		atomicStorePtr(&c.recvq.first, nil)
+		c.recvq.last = nil
+		for w := r; w != nil; {
+			next := w.next
+			w.prev = nil
+			w.next = nil
+			w.queued = false
+			if claimWaiter(w) {
+				if es == 8 {
+					*(*uint64)(w.Elem) = 0
+				} else if es > 0 {
+					zeroElem(w.Elem, es)
+				}
+				finishClosedWaiter(w, WaitRecvClosed, caller, local, &wakes)
 			}
-			finishClosedWaiter(w, WaitRecvClosed, caller, local, &wakes)
+			w = next
 		}
 	}
-	for {
-		w := c.sendq.dequeue()
-		if w == nil {
-			break
-		}
-		if claimWaiter(w) {
-			finishClosedWaiter(w, WaitSendClosed, caller, local, &wakes)
+	if sq := (*Waiter)(c.sendq.first); sq != nil {
+		atomicStorePtr(&c.sendq.first, nil)
+		c.sendq.last = nil
+		for w := sq; w != nil; {
+			next := w.next
+			w.prev = nil
+			w.next = nil
+			w.queued = false
+			if claimWaiter(w) {
+				finishClosedWaiter(w, WaitSendClosed, caller, local, &wakes)
+			}
+			w = next
 		}
 	}
 	c.mu.unlock()

@@ -488,9 +488,6 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 		anySyscall := sched.RetakeSyscalls(lastTicks, sameCount)
 		maxSleep := c.Uint(2_000)
 		live := sched.LiveGoroutines()
-		if live > 1 {
-			maxSleep = 500
-		}
 		if anySyscall {
 			sleepUs = 20
 		} else if sleepUs < maxSleep {
@@ -574,6 +571,7 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 	coroSched = sched
 	coroNetpoller = corov2.NewNetpoller(sched)
 	sched.SetNetpollHooks(coroNetpoller.Poll, coroNetpoller.Wake, coroNetpoller.HasWaiters)
+	sched.SetNetpollMultiWaiters(coroNetpoller.HasMultiWaiters)
 	thread.CreateDetached(0, thread.RoutineFunc(coroV2SysmonLoop), c.Pointer(unsafe.Pointer(sched)))
 
 	entry := *(*coroV2MainFunc)(unsafe.Pointer(&mainEntry))

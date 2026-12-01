@@ -209,14 +209,14 @@ var runtimePCSiteStart *runtimePCSiteRecord
 //go:linkname runtimePCSiteEnd __llgo_pcsite_end
 var runtimePCSiteEnd *runtimePCSiteRecord
 
+// runtimePCLineFrame is intentionally pointer-free (16 B) so the sorted
+// statement table allocates in BDWGC's PTRFREE heap and never adds GC root/mark
+// pressure. Function/file strings are resolved lazily on demand per matched PC
+// (and memoized by frameSymbolResultCache).
 type runtimePCLineFrame struct {
-	pc        uintptr
-	sequence  uintptr
-	entry     uintptr
-	function  string
-	file      string
-	line      int
-	startLine int
+	pc       uintptr
+	recIdx   uint32
+	sequence uint32
 }
 
 var runtimePCLineInitState uint32
@@ -1179,6 +1179,7 @@ func runtimePCFindRange(index runtimePCFindIndex, n int, pc uintptr) (int, int, 
 // runtimeFuncPCFrameIndex mirrors runtime.findfunc: use the compact bucket
 // table to jump near the containing function, then scan the sorted frame table
 // inside that narrow range.
+//
 //llgo:nosuspend
 func runtimeFuncPCFrameIndex(pc uintptr) int {
 	if runtimeFuncPCFramesPrebuilt {
@@ -1245,6 +1246,7 @@ func runtimeFuncPCFrameIndexUnsafe(base *runtimeFuncPCFrame, n int, pc uintptr) 
 // prebuiltFrameIndex is runtimeFuncPCFrameIndex over the zero-copy ftab:
 // bucket narrowing via the shared find index, then binary search on
 // entryOff. Returns the index of the last entry with PC <= pc, or -1.
+//
 //llgo:nosuspend
 func prebuiltFrameIndex(pc uintptr) int {
 	n := prebuiltFrameCount()
@@ -1357,76 +1359,17 @@ func prebuiltFuncPCTablePresent() bool {
 	return m == runtimePrebuiltMagic
 }
 
-// runtimeFuncInfoWarmSink keeps the warm-up loads observable.
-var runtimeFuncInfoWarmSink byte
-
-// init pre-warms the prebuilt function table, mirroring Go: Go's pclntab
-// pages are touched by the runtime itself (traceback, GC) long before user
-// code queries it, so its "first" FuncForPC never pays page-in. Touching the
-// pages the lookup path reads — adopted blob, funcinfo records, string
-// offsets, strings — moves first-touch page-in (plus, on darwin,
-// code-signature validation) from the first user lookup to process startup
-// (tens of µs once, on binaries that carry funcinfo tables). Without a
-// prebuilt table everything stays lazy: first-use construction allocates,
-// which has no place in init, and programs that never introspect pay
-// nothing.
+// init adopts the prebuilt function PC table zero-copy (sub-µs, zero heap
+// allocations) so signal/fault unwinding can immediately check text bounds via
+// prebuiltTextContains without allocating. Statement pcline materialization and
+// page-in stay lazy until first Caller/CallersFrames/FuncForPC use so programs
+// that do not introspect stack frames avoid multi-megabyte startup RSS and
+// permanent BDWGC pointer-scanned heap overhead.
 func init() {
 	if !prebuiltFuncPCTablePresent() {
 		return
 	}
 	initRuntimeFuncPCFrames() // zero-copy adoption, sub-µs
-	if !runtimeFuncPCFramesPrebuilt {
-		return
-	}
-	touch := func(base unsafe.Pointer, n uintptr) {
-		if base == nil || n == 0 {
-			return
-		}
-		const pageStep = 4096
-		sink := runtimeFuncInfoWarmSink
-		p := uintptr(base)
-		for off := uintptr(0); off < n; off += pageStep {
-			sink += *(*byte)(unsafe.Pointer(p + off))
-		}
-		sink += *(*byte)(unsafe.Pointer(p + n - 1))
-		runtimeFuncInfoWarmSink = sink
-	}
-	// Derive the adopted blob's range from its zero-copy views.
-	if n := len(runtimePrebuiltFtab); n > 0 {
-		touch(unsafe.Pointer(&runtimePrebuiltFtab[0]), uintptr(n)*8)
-	}
-	if n := len(runtimeFuncPCIndex.buckets); n > 0 {
-		touch(unsafe.Pointer(&runtimeFuncPCIndex.buckets[0]),
-			uintptr(n)*unsafe.Sizeof(runtimePCFindBucket{}))
-	}
-	touch(unsafe.Pointer(runtimeFuncInfoTable),
-		runtimeFuncInfoCount*unsafe.Sizeof(runtimeFuncInfoRecord{}))
-	touch(unsafe.Pointer(runtimeFuncInfoStringOffsets),
-		runtimeFuncInfoStringCount*unsafe.Sizeof(uint32(0)))
-	if runtimeFuncInfoStrings != nil && runtimeFuncInfoStringCount > 0 {
-		last := uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(runtimeFuncInfoStringOffsets),
-			(runtimeFuncInfoStringCount-1)*unsafe.Sizeof(uint32(0)))))
-		lastStr := funcInfoCString(uint32(runtimeFuncInfoStringCount - 1))
-		touch(unsafe.Pointer(runtimeFuncInfoStrings), last+uintptr(cStringLen(lastStr))+1)
-	}
-	// The pcline table is on the Caller/CallersFrames path; building it
-	// here keeps the first user lookup at steady-state cost (the build cost
-	// scales with call-site count and showed up as a 200µs first Caller).
-	initRuntimePCLineFrames()
-	// One synthetic lookup warms the code paths themselves (allocator size
-	// classes, lookup caches), not just the data pages.
-	if prebuiltFrameCount() > 0 {
-		frame := prebuiltFrame(0)
-		if sym, ok := pcSymbolForFuncInfoIndex(frame.entry, frame.entry, frame.funcIndex); ok {
-			runtimeFuncInfoWarmSink += byte(len(sym.function))
-		}
-	}
-	// Write-warm the FuncForPC cache: its first stores otherwise take
-	// zero-fill write faults, one per page, on the first few lookups.
-	for i := 0; i < funcForPCCacheSets; i += 4096 / int(unsafe.Sizeof(funcForPCCache[0])) {
-		latomic.StorePointer(&funcForPCCache[i][0], nil)
-	}
-	latomic.StorePointer(&funcForPCCache[funcForPCCacheSets-1][0], nil)
 }
 
 func coldFuncInfoEntryLookup(pc uintptr) (pcSymbol, bool) {
@@ -1536,6 +1479,7 @@ func pcSymbolForFuncInfoIndex(pc, entry uintptr, funcIndex uint32) (pcSymbol, bo
 // pcLineFrameForPC's entry check, so exact-entry queries keep their
 // declaration line. This is the single place the pc/pc-1 statement rule
 // lives; FuncForPC and CallersFrames must agree on it.
+//
 //llgo:nosuspend
 func isWrapperPC(pc uintptr) bool {
 	if pc == 0 || !runtimeFuncPCFramesBuilt() {
@@ -1717,79 +1661,19 @@ func initRuntimePCLineFramesOnce() {
 	frameBase := unsafe.Pointer(&frames[0])
 	frameSize := unsafe.Sizeof(frames[0])
 	nframes := 0
-	symbolBuf := make([]byte, 0, maxFuncInfoSymbolLen()+1)
-	// Sites vastly outnumber distinct functions and files, so materialize the
-	// per-function strings and entry PCs once and the file strings once
-	// per file ID. Building them per site used to dominate first-use latency.
-	type pcLineFuncInfo struct {
-		entry    uintptr
-		function string
-		file     string
-		line     int
-		resolved bool
-	}
-	funcCache := make([]pcLineFuncInfo, runtimeFuncInfoCount+1)
-	funcCacheBase := unsafe.Pointer(&funcCache[0])
-	funcCacheSize := unsafe.Sizeof(funcCache[0])
-	fileCache := make(map[uint64]string)
 	for i := uintptr(0); i < nsite; i++ {
 		site := (*runtimePCSiteRecord)(unsafe.Pointer(start + i*size))
 		if site == nil || site.id == 0 || site.pc == 0 {
 			continue
 		}
-		rec := pcLineInfoForID(site.id)
+		recIdx, rec := pcLineInfoIndexForID(site.id)
 		if rec == nil || rec.funcIndex == 0 || uintptr(rec.funcIndex) > runtimeFuncInfoCount {
 			continue
 		}
-		pc := site.pc
-		fn := funcInfoAt(uintptr(rec.funcIndex) - 1)
-		fc := (*pcLineFuncInfo)(unsafe.Add(funcCacheBase, uintptr(rec.funcIndex)*funcCacheSize))
-		if !fc.resolved {
-			fc.entry = funcEntryForIndex(rec.funcIndex)
-			if fc.entry == 0 {
-				fc.entry = symbolPCFuncInfoName(symbolBuf, fn.symbolPkg, fn.symbolName)
-			}
-			fc.function = publicFunctionName(funcInfoJoinName(fn.namePkg, fn.nameName))
-			if fc.function == "" {
-				fc.function = publicFunctionName(funcInfoJoinName(fn.symbolPkg, fn.symbolName))
-			}
-			fc.file = funcInfoJoinFile(fn.fileRoot, fn.fileName)
-			fc.line = int(fn.line & runtimeFuncInfoLineMask)
-			fc.resolved = true
-		}
-		entry := fc.entry
-		if entry == 0 {
-			sym := addrInfoSymbol(pc)
-			entry = sym.entry
-		}
-		file := ""
-		fileID := uint64(rec.fileRoot)<<32 | uint64(rec.fileName)
-		if fileID != 0 {
-			var ok bool
-			if file, ok = fileCache[fileID]; !ok {
-				file = funcInfoJoinFile(rec.fileRoot, rec.fileName)
-				fileCache[fileID] = file
-			}
-		}
-		if file == "" {
-			file = fc.file
-		}
-		line := int(rec.line)
-		if line == 0 {
-			line = fc.line
-		}
-		startLine := fc.line
-		if GOOS == "windows" {
-			startLine = int(fn.line)
-		}
 		*(*runtimePCLineFrame)(unsafe.Add(frameBase, uintptr(nframes)*frameSize)) = runtimePCLineFrame{
-			pc:        pc,
-			sequence:  i,
-			entry:     entry,
-			function:  fc.function,
-			file:      file,
-			line:      line,
-			startLine: startLine,
+			pc:       site.pc,
+			recIdx:   recIdx,
+			sequence: uint32(i),
 		}
 		nframes++
 	}
@@ -1807,7 +1691,7 @@ func initRuntimePCLineFramesOnce() {
 	runtimePCLineIndex = buildRuntimePCLineIndex(frames)
 }
 
-func pcLineInfoForID(id uint64) *runtimePCLineRecord {
+func pcLineInfoIndexForID(id uint64) (uint32, *runtimePCLineRecord) {
 	lo, hi := uintptr(0), runtimePCLineCount
 	for lo < hi {
 		mid := (lo + hi) >> 1
@@ -1819,12 +1703,17 @@ func pcLineInfoForID(id uint64) *runtimePCLineRecord {
 		}
 	}
 	if lo >= runtimePCLineCount {
-		return nil
+		return 0, nil
 	}
 	rec := pcLineAt(lo)
 	if rec.id != id {
-		return nil
+		return 0, nil
 	}
+	return uint32(lo), rec
+}
+
+func pcLineInfoForID(id uint64) *runtimePCLineRecord {
+	_, rec := pcLineInfoIndexForID(id)
 	return rec
 }
 
@@ -2056,6 +1945,58 @@ func runtimePCLineFrameIndexInRange(frames []runtimePCLineFrame, pc uintptr, exa
 	return idx
 }
 
+func resolvePCLineFrame(frame runtimePCLineFrame, pc, filterEntry uintptr, filterFuncName string) (pcSymbol, bool) {
+	rec := pcLineAt(uintptr(frame.recIdx))
+	if rec == nil || rec.funcIndex == 0 || uintptr(rec.funcIndex) > runtimeFuncInfoCount {
+		return pcSymbol{}, false
+	}
+	fn := funcInfoAt(uintptr(rec.funcIndex) - 1)
+	entry := funcEntryForIndex(rec.funcIndex)
+	if entry == 0 {
+		symbolBuf := make([]byte, 0, maxFuncInfoSymbolLen()+1)
+		entry = symbolPCFuncInfoName(symbolBuf, fn.symbolPkg, fn.symbolName)
+	}
+	if entry == 0 {
+		sym := addrInfoSymbol(frame.pc)
+		entry = sym.entry
+	}
+	function := publicFunctionName(funcInfoJoinName(fn.namePkg, fn.nameName))
+	if function == "" {
+		function = publicFunctionName(funcInfoJoinName(fn.symbolPkg, fn.symbolName))
+	}
+	// When the caller knows the function entry, only accept a site from the
+	// same function. Split coroutine .resume entries share the logical Go
+	// function name with their ramp entry, so allow matching on funcName.
+	if filterEntry != 0 && entry != filterEntry && (filterFuncName == "" || function != filterFuncName) {
+		return pcSymbol{}, false
+	}
+	file := ""
+	if rec.fileRoot != 0 || rec.fileName != 0 {
+		file = funcInfoJoinFile(rec.fileRoot, rec.fileName)
+	}
+	if file == "" {
+		file = funcInfoJoinFile(fn.fileRoot, fn.fileName)
+	}
+	fnLine := int(fn.line & runtimeFuncInfoLineMask)
+	line := int(rec.line)
+	if line == 0 {
+		line = fnLine
+	}
+	startLine := fnLine
+	if GOOS == "windows" {
+		startLine = int(fn.line)
+	}
+	return pcSymbol{
+		pc:        pc,
+		entry:     entry,
+		function:  function,
+		file:      file,
+		line:      line,
+		startLine: startLine,
+		ok:        true,
+	}, true
+}
+
 func pcLineFrameForPC(pc, entry uintptr, funcName string) (pcSymbol, bool) {
 	if pc == 0 {
 		return pcSymbol{}, false
@@ -2066,22 +2007,7 @@ func pcLineFrameForPC(pc, entry uintptr, funcName string) (pcSymbol, bool) {
 	if idx < 0 {
 		return pcSymbol{}, false
 	}
-	frame := frames[idx]
-	// When the caller knows the function entry, only accept a site from the
-	// same function. Split coroutine .resume entries share the logical Go
-	// function name with their ramp entry, so allow matching on funcName.
-	if entry != 0 && frame.entry != entry && (funcName == "" || frame.function != funcName) {
-		return pcSymbol{}, false
-	}
-	return pcSymbol{
-		pc:        pc,
-		entry:     frame.entry,
-		function:  frame.function,
-		file:      frame.file,
-		line:      frame.line,
-		startLine: frame.startLine,
-		ok:        true,
-	}, true
+	return resolvePCLineFrame(frames[idx], pc, entry, funcName)
 }
 
 func pcLineFrameForExactPC(pc uintptr) (pcSymbol, bool) {
@@ -2094,16 +2020,7 @@ func pcLineFrameForExactPC(pc uintptr) (pcSymbol, bool) {
 	if idx < 0 {
 		return pcSymbol{}, false
 	}
-	frame := frames[idx]
-	return pcSymbol{
-		pc:        pc,
-		entry:     frame.entry,
-		function:  frame.function,
-		file:      frame.file,
-		line:      frame.line,
-		startLine: frame.startLine,
-		ok:        true,
-	}, true
+	return resolvePCLineFrame(frames[idx], pc, 0, "")
 }
 
 func mergePCLineSymbol(base, line pcSymbol) pcSymbol {

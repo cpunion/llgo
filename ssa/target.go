@@ -212,7 +212,9 @@ func (p *Target) Spec() (spec TargetSpec) {
 			features = append(features, "+"+archFeature)
 		}
 		features = append(features, "+neon")
-		if arm64.LSE {
+		// All darwin/arm64 hardware (Apple Silicon M1+ / A12Z+) guarantees ARMv8.1+
+		// LSE atomics (matching Apple clang and Go's Apple Silicon atomic codegen).
+		if arm64.LSE || (goos == "darwin" && p.Target == "") {
 			features = append(features, "+lse")
 		}
 		if arm64.Crypto {

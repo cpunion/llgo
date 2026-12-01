@@ -15,6 +15,10 @@ func (l *spinLock) lock() {
 	l.lockSlow()
 }
 
+func (l *spinLock) tryLock() bool {
+	return atomicCasU32(&l.state, 0, 1)
+}
+
 var spinSink uint32
 
 func (l *spinLock) lockSlow() {

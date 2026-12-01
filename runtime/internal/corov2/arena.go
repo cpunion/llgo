@@ -344,7 +344,7 @@ func (g *G) InitInlineArena() {
 	_, start, startOff, endAddr := g.inlineBounds()
 	g.ovfCur = nil
 	g.ovfDepth = 0
-	g.ovfNextCap = 2048
+	g.ovfNextCap = 384
 	g.inlineTop = uint8(startOff)
 	g.SlabCur = start
 	g.SlabEnd = endAddr
@@ -387,15 +387,19 @@ func (g *G) AllocFrameSlow(size, align uintptr, allocFn func(uintptr) unsafe.Poi
 		sp.prev = g.ovfCur
 		s = sp
 	} else {
+		minCap := uintptr(8192)
+		if g.ovfCur == nil && g.inlineTop <= 8 && need <= 384 {
+			minCap = 384
+		}
 		slabCap := uintptr(g.ovfNextCap)
-		if slabCap < 8192 {
-			slabCap = 8192
+		if slabCap < minCap {
+			slabCap = minCap
 		}
 		if need > slabCap {
 			slabCap = alignUp(need, 64)
 		}
-		next := slabCap * 2
-		if next > DefaultMaxSlab {
+		next := uintptr(8192)
+		if slabCap >= 8192 {
 			next = DefaultMaxSlab
 		}
 		g.ovfNextCap = uint16(next)
