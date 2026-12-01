@@ -1,6 +1,8 @@
 package gotest
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"runtime"
@@ -8,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type directKeyIface interface {
@@ -337,4 +340,151 @@ func TestCoroV2SyncPoolPeerStealAndColdPCLineTransition(t *testing.T) {
 			t.Fatalf("hm[%q] = %v, want [v-%d]", k, got, i)
 		}
 	}
+}
+
+type suspendJSONValue struct {
+	Val  int
+	Gate chan struct{}
+	Boom bool
+}
+
+func (s *suspendJSONValue) MarshalJSON() ([]byte, error) {
+	if s.Gate != nil {
+		<-s.Gate
+	}
+	if s.Boom {
+		panic("marshal-boom")
+	}
+	return fmt.Appendf(nil, "%d", s.Val), nil
+}
+
+func (s *suspendJSONValue) UnmarshalJSON(b []byte) error {
+	if s.Gate != nil {
+		<-s.Gate
+	}
+	if s.Boom {
+		panic("unmarshal-boom")
+	}
+	var n int
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	s.Val = n
+	return nil
+}
+
+func TestCoroV2MultiCallOSRJSONSuspendPanicAndTimers(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	// 1. JSON Marshal/Unmarshal OSR sync, cold suspend, and panic-with-defer paths.
+	gate := make(chan struct{})
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		close(gate)
+	}()
+	v := &suspendJSONValue{Val: 42, Gate: gate}
+	raw, err := json.Marshal(v)
+	if err != nil || string(raw) != "42" {
+		t.Fatalf("Marshal with suspend = (%q, %v), want (\"42\", nil)", raw, err)
+	}
+
+	gate2 := make(chan struct{})
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		close(gate2)
+	}()
+	dst := &suspendJSONValue{Gate: gate2}
+	if err := json.Unmarshal([]byte("99"), dst); err != nil || dst.Val != 99 {
+		t.Fatalf("Unmarshal with suspend = (%d, %v), want (99, nil)", dst.Val, err)
+	}
+
+	func() {
+		defer func() {
+			r := recover()
+			if r != "marshal-boom" {
+				t.Fatalf("Marshal panic recover = %v, want marshal-boom", r)
+			}
+		}()
+		_, _ = json.Marshal(&suspendJSONValue{Boom: true})
+	}()
+
+	func() {
+		defer func() {
+			r := recover()
+			if r != "unmarshal-boom" {
+				t.Fatalf("Unmarshal panic recover = %v, want unmarshal-boom", r)
+			}
+		}()
+		_ = json.Unmarshal([]byte("7"), &suspendJSONValue{Boom: true})
+	}()
+
+	// Verify pooled encoder/decoder remain healthy after panic unwind.
+	type frame struct {
+		Seq int    `json:"seq"`
+		Msg string `json:"msg"`
+	}
+	enc, err := json.Marshal(&frame{Seq: 7, Msg: "ok"})
+	if err != nil {
+		t.Fatalf("post-panic Marshal failed: %v", err)
+	}
+	var dec frame
+	if err := json.Unmarshal(enc, &dec); err != nil || dec.Seq != 7 || dec.Msg != "ok" {
+		t.Fatalf("post-panic Unmarshal = (%+v, %v), want ({7 ok}, nil)", dec, err)
+	}
+
+	// 2. Compact Go 1.23+ timeTimer: NewTimer / Reset / Stop / AfterFunc / WithTimeout under P=4.
+	var afterCount atomic.Int32
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tm := time.NewTimer(time.Hour)
+			for i := 0; i < 50; i++ {
+				tm.Reset(time.Hour)
+				if !tm.Stop() {
+					t.Errorf("worker %d iter %d: Stop() = false on 1h timer", id, i)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				cancel()
+				<-ctx.Done()
+			}
+			tm.Reset(time.Millisecond)
+			<-tm.C
+			af := time.AfterFunc(time.Millisecond, func() {
+				afterCount.Add(1)
+			})
+			time.Sleep(10 * time.Millisecond)
+			af.Stop()
+		}(w)
+	}
+	wg.Wait()
+	if got := afterCount.Load(); got != 8 {
+		t.Fatalf("AfterFunc count = %d, want 8", got)
+	}
+
+	// 3. Lock-free MakeSliceAtomic: zero-init and GC safety under P=4.
+	var swg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		swg.Add(1)
+		go func(id int) {
+			defer swg.Done()
+			for i := 0; i < 200; i++ {
+				sz := 16 + (i%8)*32
+				b := make([]byte, sz)
+				for j, v := range b {
+					if v != 0 {
+						t.Errorf("worker %d iter %d byte %d = %d, want 0", id, i, j, v)
+						return
+					}
+					b[j] = byte(id + j)
+				}
+				if i%50 == 0 {
+					runtime.GC()
+				}
+			}
+		}(w)
+	}
+	swg.Wait()
 }

@@ -335,3 +335,53 @@ func wrapperCallsClosureHelper(fn func() int) int {
 		}
 	}
 }
+
+func TestIsBoundedStdlibLoopPkg(t *testing.T) {
+	wantTrue := []string{
+		"encoding/json",
+		"encoding/json/v2",
+		"encoding/json/jsontext",
+		"encoding/json/internal/jsonwire",
+		"encoding/binary",
+		"encoding/base64",
+		"encoding/hex",
+		"strconv",
+		"bytes",
+		"strings",
+		"unicode/utf8",
+		"bufio",
+		"net/textproto",
+		"net/url",
+		"net/netip",
+		"mime",
+		"path",
+		"sort",
+		"slices",
+		"maps",
+		"cmp",
+		"hash/crc32",
+		"math/bits",
+	}
+	for _, pkg := range wantTrue {
+		if !IsBoundedStdlibLoopPkg(pkg) {
+			t.Errorf("IsBoundedStdlibLoopPkg(%q) = false, want true", pkg)
+		}
+	}
+	wantFalse := []string{
+		"net/http",
+		"sync",
+		"net",
+		"internal/poll",
+		"context",
+		"os",
+		"time",
+		"io",
+		"main",
+		"example.com/app",
+	}
+	for _, pkg := range wantFalse {
+		if IsBoundedStdlibLoopPkg(pkg) {
+			t.Errorf("IsBoundedStdlibLoopPkg(%q) = true, want false", pkg)
+		}
+	}
+}

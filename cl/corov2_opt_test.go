@@ -535,3 +535,110 @@ func PickAndCall(ch chan int, mode int, x int) int {
 		t.Fatalf("missing PickAndCall$async in IR")
 	}
 }
+
+func TestCoroV2MultiCallAndClosureOSR(t *testing.T) {
+	const src = `package v2
+
+type buf struct {
+	data []byte
+	flag bool
+}
+
+var sinkCh chan int
+
+//go:noinline
+func getBuf(wait bool) *buf {
+	if wait {
+		<-sinkCh
+	}
+	return &buf{data: []byte("ok")}
+}
+
+//go:noinline
+func putBuf(b *buf) {
+	b.flag = false
+}
+
+//go:noinline
+func encodeStep(b *buf, wait bool) error {
+	if wait {
+		<-sinkCh
+	}
+	return nil
+}
+
+//go:noinline
+func lookupFn(wait bool) func(*buf, bool) error {
+	if wait {
+		<-sinkCh
+	}
+	return encodeStep
+}
+
+//go:noinline
+func transformErr(e error) error {
+	<-sinkCh
+	return e
+}
+
+// MultiCallWithPlainDefer mirrors encoding/json/v2.Marshal: two sync calls in
+// Blocks[0] straddling a Plain defer, named return slots, and a cold slowEntry.
+func MultiCallWithPlainDefer(wait bool) (out []byte, err error) {
+	b := getBuf(wait)
+	defer putBuf(b)
+	b.flag = true
+	err = encodeStep(b, wait)
+	if err != nil && b.flag {
+		return nil, transformErr(err)
+	}
+	return append([]byte(nil), b.data...), err
+}
+
+// MultiCallWithClosure mirrors encoding/json/v2.marshalEncode: a direct lookup
+// sync call followed by a closure sync call with a Phi merge.
+func MultiCallWithClosure(b *buf, override func(*buf, bool) error, wait bool) error {
+	if b == nil {
+		return nil
+	}
+	fn := lookupFn(wait)
+	if override != nil {
+		fn = override
+	}
+	if err := fn(b, wait); err != nil {
+		return transformErr(err)
+	}
+	return nil
+}
+
+// ClosureFreeVarDominance exercises a closure with FreeVars and an OSR syncCall
+// to verify closure env loads are materialized in Blocks[0] before cold susp blocks.
+func ClosureFreeVarDominance(a, b int) func(bool) int {
+	return func(wait bool) int {
+		x := getBuf(wait)
+		if x == nil {
+			<-sinkCh
+			return a + b
+		}
+		return a + len(x.data) + b
+	}
+}
+`
+	ir := compileCoroV2OptIR(t, "encoding/json/v2", src, true)
+
+	for _, name := range []string{
+		"encoding/json/v2.MultiCallWithPlainDefer$async",
+		"encoding/json/v2.MultiCallWithClosure$async",
+	} {
+		fast := extractIRDef(t, ir, `@"`+name+`"(`)
+		if strings.Contains(fast, "@llvm.coro.begin") {
+			t.Fatalf("%s fast wrapper should not eagerly allocate coroutine frame:\n%s", name, fast)
+		}
+		if !strings.Contains(ir, `@"`+name+`.osr"(`) {
+			t.Fatalf("expected OSR companion %s.osr in IR", name)
+		}
+	}
+	deferFast := extractIRDef(t, ir, `@"encoding/json/v2.MultiCallWithPlainDefer$async"(`)
+	if !strings.Contains(deferFast, "corov2.osr.lpad.defer") || !strings.Contains(deferFast, "corov2.osr.dact") {
+		t.Fatalf("MultiCallWithPlainDefer fast wrapper missing osrDeferActive landingpad cleanup:\n%s", deferFast)
+	}
+}

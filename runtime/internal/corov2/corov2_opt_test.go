@@ -462,3 +462,18 @@ func TestEnqueueWakeBatchBroadcastsMultiP(t *testing.T) {
 		t.Fatalf("finished = %d, want %d", got, n)
 	}
 }
+
+func TestSchedulerHasIdleWorkers(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	if s.HasIdleWorkers() {
+		t.Fatal("fresh scheduler reported HasIdleWorkers() = true before workers parked")
+	}
+	atomicAddI64(&s.idleMs, 1)
+	if !s.HasIdleWorkers() {
+		t.Fatal("HasIdleWorkers() = false with idleMs = 1, want true")
+	}
+	atomicAddI64(&s.idleMs, -1)
+	if s.HasIdleWorkers() {
+		t.Fatal("HasIdleWorkers() = true after idleMs returned to 0")
+	}
+}
