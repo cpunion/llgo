@@ -5,15 +5,12 @@ package runtime
 import (
 	_ "unsafe"
 
-	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 	"github.com/xgo-dev/llgo/runtime/internal/runtime/math"
 )
 
-//go:linkname c_rand C.rand
-func c_rand() c.Int
-
 func fastrand() uint32 {
-	return uint32(c_rand())
+	return llruntime.Fastrand()
 }
 
 func rand() uint64 {

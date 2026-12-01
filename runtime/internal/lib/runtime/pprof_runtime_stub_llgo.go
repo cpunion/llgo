@@ -145,9 +145,11 @@ func funcForPCSlow(pc uintptr) *Func {
 			if sym, ok := pcSymbolForFuncInfoIndex(pc, pc, prebuiltFrame(idx).funcIndex); ok {
 				// amd64 entries are byte-dense: a ret-1 style query can
 				// coincide with another symbol's entry; statement records
-				// win via the shared refinement rule (entry queries are
-				// unaffected — sites never precede their function's entry).
-				sym = refinePCSymbolLine(sym, pc)
+				// win via the shared refinement rule. On fixed 4-byte ISAs
+				// (arm64), ret-1 never aliases an aligned function entry.
+				if GOARCH != "arm64" {
+					sym = refinePCSymbolLine(sym, pc)
+				}
 				fn := newFuncForPC(pc, sym)
 				prebuiltFuncCacheStore(idx, unsafe.Pointer(fn))
 				cacheFuncForPC(pc, fn)

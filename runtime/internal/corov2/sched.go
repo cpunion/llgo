@@ -630,6 +630,7 @@ func (s *Scheduler) enqueueWakeBatch(p *P, head, tail *G, count int) {
 		s.enqueue(head, p, true, wakeOnBacklog)
 		return
 	}
+	origCount := count
 
 	p.mu.lock()
 	for head != nil && p.tail-p.head < localRunqCap {
@@ -646,7 +647,11 @@ func (s *Scheduler) enqueueWakeBatch(p *P, head, tail *G, count int) {
 		s.pushGlobalBatch(head, tail, count)
 	}
 	atomicStoreU32(&s.pendingWake, 1)
-	s.wakeWorker(false)
+	if origCount >= len(s.ps) && len(s.ps) > 1 && atomicLoadI64(&s.idleMs) > 1 {
+		s.wakeAllWorkers()
+	} else {
+		s.wakeWorker(false)
+	}
 }
 
 func (s *Scheduler) pushGlobal(g *G) {

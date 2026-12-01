@@ -265,6 +265,7 @@ const (
 	runtimeFuncInfoInitBusy
 )
 
+//llgo:nosuspend
 func hasStringPrefix(s, prefix string) bool {
 	if len(s) < len(prefix) {
 		return false
@@ -1577,9 +1578,9 @@ func stackBoundaryForName(name string) uint8 {
 	if name == "runtime.goexit" {
 		return 1
 	}
-	if hasPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/corov2.") ||
+	if hasStringPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/corov2.") ||
 		name == "github.com/xgo-dev/llgo/runtime/internal/runtime.coroV2WorkerThreadStart" ||
-		hasPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/runtime.RunCoroV2Main") ||
+		hasStringPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/runtime.RunCoroV2Main") ||
 		name == "__llgo_coro_resume" || name == "_llgo_coro_resume" {
 		return 2
 	}
@@ -1997,9 +1998,93 @@ func resolvePCLineFrame(frame runtimePCLineFrame, pc, filterEntry uintptr, filte
 	}, true
 }
 
+// coldPCLineLookupBudget mirrors coldFuncPCLookupBudget for statement pcline
+// queries: programs that make only a handful of Caller() calls (e.g.
+// net/http.(*ServeMux).HandleFunc registering routes at startup) can resolve
+// each site directly from the read-only __llgo_pcsite section with zero heap
+// allocations instead of materializing and retaining the full sorted pcline
+// table (~430 KiB+ PTRFREE heap and page-in of all __llgo_pcline records).
+var coldPCLineLookupCount uint32
+
+func coldPCLineLookupBudget() bool {
+	return latomic.LoadUint32(&runtimePCLineInitState) == runtimeFuncInfoInitUninit &&
+		latomic.AddUint32(&coldPCLineLookupCount, 1) <= 32
+}
+
+// coldPCLineScan resolves pc against the raw __llgo_pcsite section without
+// allocating or initializing runtimePCLineFrames. Returns (sym, found, handled):
+// when handled is false the caller must fall back to initRuntimePCLineFrames.
+func coldPCLineScan(pc uintptr, exact bool, filterEntry uintptr, filterFuncName string) (pcSymbol, bool, bool) {
+	if runtimePCLineTable == nil ||
+		runtimePCLineCount == 0 ||
+		runtimePCSiteStart == nil ||
+		runtimePCSiteEnd == nil ||
+		runtimeFuncInfoTable == nil ||
+		runtimeFuncInfoCount == 0 ||
+		runtimeFuncInfoStrings == nil ||
+		runtimeFuncInfoStringOffsets == nil {
+		return pcSymbol{}, false, true
+	}
+	if runtimePCLineCount > 1<<20 || runtimePCLineCount > runtimeFuncInfoCount*1024 {
+		return pcSymbol{}, false, true
+	}
+	start := uintptr(unsafe.Pointer(runtimePCSiteStart))
+	end := uintptr(unsafe.Pointer(runtimePCSiteEnd))
+	size := unsafe.Sizeof(*runtimePCSiteStart)
+	if end <= start || size == 0 || (end-start)%size != 0 {
+		return pcSymbol{}, false, true
+	}
+	nsite := (end - start) / size
+	if nsite > runtimePCLineCount*1024 || nsite > 1<<22 {
+		return pcSymbol{}, false, true
+	}
+	var bestPC uintptr
+	var bestID uint64
+	found := false
+	if exact {
+		for i := uintptr(0); i < nsite; i++ {
+			site := (*runtimePCSiteRecord)(unsafe.Pointer(start + i*size))
+			if site.pc == pc && site.id != 0 {
+				// Keep scanning so the last emitted statement at pc wins,
+				// matching uniqueRuntimePCLineFrames.
+				bestPC = site.pc
+				bestID = site.id
+				found = true
+			}
+		}
+	} else {
+		for i := uintptr(0); i < nsite; i++ {
+			site := (*runtimePCSiteRecord)(unsafe.Pointer(start + i*size))
+			if site.id == 0 || site.pc == 0 || site.pc > pc {
+				continue
+			}
+			if !found || site.pc >= bestPC {
+				bestPC = site.pc
+				bestID = site.id
+				found = true
+			}
+		}
+	}
+	if !found {
+		return pcSymbol{}, false, true
+	}
+	recIdx, rec := pcLineInfoIndexForID(bestID)
+	if rec == nil || rec.funcIndex == 0 || uintptr(rec.funcIndex) > runtimeFuncInfoCount {
+		// Rare invalid site record; fall back to full filtered table build.
+		return pcSymbol{}, false, false
+	}
+	sym, ok := resolvePCLineFrame(runtimePCLineFrame{pc: bestPC, recIdx: recIdx}, pc, filterEntry, filterFuncName)
+	return sym, ok, true
+}
+
 func pcLineFrameForPC(pc, entry uintptr, funcName string) (pcSymbol, bool) {
 	if pc == 0 {
 		return pcSymbol{}, false
+	}
+	if coldPCLineLookupBudget() {
+		if sym, ok, handled := coldPCLineScan(pc, false, entry, funcName); handled {
+			return sym, ok
+		}
 	}
 	initRuntimePCLineFrames()
 	frames := runtimePCLineFrames
@@ -2013,6 +2098,11 @@ func pcLineFrameForPC(pc, entry uintptr, funcName string) (pcSymbol, bool) {
 func pcLineFrameForExactPC(pc uintptr) (pcSymbol, bool) {
 	if pc == 0 {
 		return pcSymbol{}, false
+	}
+	if coldPCLineLookupBudget() {
+		if sym, ok, handled := coldPCLineScan(pc, true, 0, ""); handled {
+			return sym, ok
+		}
 	}
 	initRuntimePCLineFrames()
 	frames := runtimePCLineFrames

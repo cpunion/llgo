@@ -496,7 +496,7 @@ func makemap(t *maptype, hint int, h *hmap) *hmap {
 	// the first mapassign skips a second heap allocation.
 	if h == nil && hint > 0 && B == 0 {
 		const hmapSize = unsafe.Sizeof(hmap{})
-		if hint <= small4BucketCnt && small4Eligible(t) {
+		if hint < small4BucketCnt && small4Eligible(t) {
 			raw := AllocU(hmapSize + small4BucketSize(t))
 			h = (*hmap)(raw)
 			h.flags = small4

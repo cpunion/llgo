@@ -54,7 +54,7 @@ func AllocU(size uintptr) unsafe.Pointer {
 		pid := currentCoroPIDPlus1 - 1
 		if uint32(pid) < maxAllocCacheP {
 			p := memProfileRatePtr
-			if p == nil || uint64(*p-1) >= maxAllocCacheBytes || size < uintptr(*p) {
+			if p == nil || uint64(*p-1) >= maxAllocCacheBytes {
 				cls := uintptr(allocClassLUT[size>>4])
 				base := unsafe.Pointer(&coroAllocCaches[0])
 				slot := (*unsafe.Pointer)(unsafe.Add(base, uintptr(pid)*unsafe.Sizeof(coroPAllocCache{})+cls*unsafe.Sizeof(uintptr(0))))
@@ -109,7 +109,7 @@ func AllocAtomicU(size uintptr) unsafe.Pointer {
 		pid := currentCoroPIDPlus1 - 1
 		if uint32(pid) < maxAllocCacheP {
 			p := memProfileRatePtr
-			if p == nil || uint64(*p-1) >= maxAtomicSlabBytes || size < uintptr(*p) {
+			if p == nil || uint64(*p-1) >= maxAtomicSlabBytes {
 				step := (size + 7) &^ 7
 				cache := (*coroPAllocCache)(unsafe.Add(unsafe.Pointer(&coroAllocCaches[0]), uintptr(pid)*unsafe.Sizeof(coroPAllocCache{})))
 				if rem := cache.atomicRem; step <= rem {

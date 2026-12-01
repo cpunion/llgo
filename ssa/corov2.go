@@ -179,7 +179,9 @@ func (p Program) coroV2SelectStateStorageType() llvm.Type {
 }
 
 func (p Program) coroV2TimerStorageType() llvm.Type {
-	return llvm.ArrayType(p.Uintptr().ll, 14)
+	// Matches runtime/internal/corov2.Timer: 6*ptrSize + 24 bytes (72 on 64-bit,
+	// 48 on 32-bit), 8-byte aligned.
+	return llvm.ArrayType(p.tyInt64(), int(p.PointerSize()+3)-int(p.PointerSize()/4))
 }
 
 // CoroV2Builder manages LLVM 22 presplitcoroutine IR construction for one
@@ -208,6 +210,7 @@ type CoroV2Builder struct {
 	callResMaxSize  uint64
 	callResMaxAlign int
 	waiterSlot      llvm.Value // shared alloca coroV2WaiterStorageType for ChanSend/ChanRecv
+	timerSlot       llvm.Value // placeholder alloca i8 for EmitSleep; merged into waiterSlot/callResSlot in Finish()
 	ifaceDataSlot   llvm.Value // shared alloca ptr for direct-iface method call receiver boxing
 
 	allocaBlk  llvm.BasicBlock // function entry block where static allocas live
@@ -1815,6 +1818,17 @@ func (c *CoroV2Builder) sharedWaiterSlot() llvm.Value {
 	return c.waiterSlot
 }
 
+// sharedTimerSlot returns a placeholder alloca for EmitSleep timer storage.
+// Finish() merges it into waiterSlot (when present, since channel wait and
+// time.Sleep are mutually exclusive within one coroutine), otherwise into
+// callResSlot (when present), otherwise upgrades it to coroV2TimerStorageType.
+func (c *CoroV2Builder) sharedTimerSlot() llvm.Value {
+	if c.timerSlot.IsNil() {
+		c.timerSlot = c.EntryAlloca(c.b.Prog.Byte().ll, "corov2.timer")
+	}
+	return c.timerSlot
+}
+
 func (c *CoroV2Builder) updateCurBlock(blk llvm.BasicBlock) {
 	if c.b.blk != nil {
 		c.b.blk.last = blk
@@ -2104,7 +2118,7 @@ func (c *CoroV2Builder) EmitYield(line uint32) {
 func (c *CoroV2Builder) EmitSleep(durNs Expr, line uint32) {
 	b := c.b
 	ctx := b.Prog.ctx
-	timerSlot := c.sharedCallResSlot(b.Prog.coroV2TimerStorageType())
+	timerSlot := c.sharedTimerSlot()
 	sleepFn, sleepFnTy := b.Pkg.coroV2SleepStartHook()
 	done := b.impl.CreateCall(sleepFnTy, sleepFn, []llvm.Value{c.gParam, durNs.impl, timerSlot}, "corov2.sleep_done")
 	suspBlk := ctx.AddBasicBlock(c.fn.impl, "corov2.sleep.susp")
@@ -2873,6 +2887,57 @@ func (c *CoroV2Builder) Finish() {
 	i8Ty := prog.Byte().ll
 	i1Ty := prog.Bool().ll
 	nullPtr := llvm.ConstNull(ptrTy)
+
+	// Resolve EmitSleep timer storage before upgrading callResSlot: channel
+	// waiters and EmitSleep are mutually exclusive, so reusing waiterSlot avoids
+	// allocating a separate callResSlot in channel+sleep coroutines (allowing
+	// them to fit inside G.inlineBuf with zero heap allocation).
+	if !c.timerSlot.IsNil() {
+		timerTy := prog.coroV2TimerStorageType()
+		timerSz := prog.td.TypeAllocSize(timerTy)
+		timerAlign := prog.td.ABITypeAlignment(timerTy)
+		if timerAlign < 1 {
+			timerAlign = 1
+		}
+		if !c.waiterSlot.IsNil() {
+			waiterTy := prog.coroV2WaiterStorageType()
+			waiterSz := prog.td.TypeAllocSize(waiterTy)
+			waiterAlign := prog.td.ABITypeAlignment(waiterTy)
+			sz := waiterSz
+			if timerSz > sz {
+				sz = timerSz
+			}
+			align := waiterAlign
+			if timerAlign > align {
+				align = timerAlign
+			}
+			realSlot := c.EntryAlloca(llvm.ArrayType(i8Ty, int(sz)), "corov2.waiter.buf")
+			if align > 1 {
+				realSlot.SetAlignment(align)
+			}
+			c.waiterSlot.ReplaceAllUsesWith(realSlot)
+			c.waiterSlot.EraseFromParentAsInstruction()
+			c.timerSlot.ReplaceAllUsesWith(realSlot)
+			c.timerSlot.EraseFromParentAsInstruction()
+			c.waiterSlot = realSlot
+			c.timerSlot = realSlot
+		} else if !c.callResSlot.IsNil() {
+			if timerSz > c.callResMaxSize {
+				c.callResMaxSize = timerSz
+			}
+			if timerAlign > c.callResMaxAlign {
+				c.callResMaxAlign = timerAlign
+			}
+			c.timerSlot.ReplaceAllUsesWith(c.callResSlot)
+			c.timerSlot.EraseFromParentAsInstruction()
+			c.timerSlot = c.callResSlot
+		} else {
+			realSlot := c.EntryAlloca(timerTy, "corov2.timer.buf")
+			c.timerSlot.ReplaceAllUsesWith(realSlot)
+			c.timerSlot.EraseFromParentAsInstruction()
+			c.timerSlot = realSlot
+		}
+	}
 
 	// Upgrade the shared scratch alloca placeholder to the maximum size and ABI
 	// alignment observed across all sequential async ops in this coroutine.

@@ -60,6 +60,7 @@ type CoroV2TimerHandle struct {
 	Payload  unsafe.Pointer
 	Delay    int64
 	FiredGen uintptr
+	Active   uint32
 	queued   bool
 	Periodic bool
 }
@@ -488,6 +489,9 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 		anySyscall := sched.RetakeSyscalls(lastTicks, sameCount)
 		maxSleep := c.Uint(2_000)
 		live := sched.LiveGoroutines()
+		if live > 1 {
+			maxSleep = 500
+		}
 		if anySyscall {
 			sleepUs = 20
 		} else if sleepUs < maxSleep {

@@ -15,7 +15,6 @@ const maxTimerWhen = int64(1<<63 - 1)
 
 type coroTimerEntry struct {
 	handle internalruntime.CoroV2TimerHandle
-	active uint32
 	gen    uintptr
 }
 
@@ -42,7 +41,7 @@ func coroV2TimerDispatchLoop() {
 			continue
 		}
 		entry := &r.coroExtra.entry
-		if latomic.LoadUint32(&entry.active) == 0 {
+		if latomic.LoadUint32(&entry.handle.Active) == 0 {
 			continue
 		}
 		if latomic.LoadUintptr(&entry.gen) != h.FiredGen {
@@ -53,7 +52,7 @@ func coroV2TimerDispatchLoop() {
 			continue
 		}
 		if !h.Periodic {
-			latomic.StoreUint32(&entry.active, 0)
+			latomic.StoreUint32(&entry.handle.Active, 0)
 		}
 		cb.run(h.Delay)
 	}
@@ -86,7 +85,7 @@ func startRuntimeTimer(r *runtimeTimer) {
 	deadline := computeCoroTimerDeadline(r.when)
 	entry := getOrAllocCoroTimerEntry(r)
 	gen := latomic.AddUintptr(&entry.gen, 1)
-	latomic.StoreUint32(&entry.active, 1)
+	latomic.StoreUint32(&entry.handle.Active, 1)
 	internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, r.period, gen)
 }
 
@@ -96,7 +95,7 @@ func stopRuntimeTimer(r *runtimeTimer) bool {
 	}
 	entry := &r.coroExtra.entry
 	latomic.AddUintptr(&entry.gen, 1)
-	if !latomic.CompareAndSwapUint32(&entry.active, 1, 0) {
+	if !latomic.CompareAndSwapUint32(&entry.handle.Active, 1, 0) {
 		return false
 	}
 	return internalruntime.CoroV2TimerStop(&entry.handle)
@@ -109,7 +108,7 @@ func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool 
 	ensureCoroTimerDispatcher()
 	deadline := computeCoroTimerDeadline(when)
 	entry := getOrAllocCoroTimerEntry(r)
-	wasActive := latomic.LoadUint32(&entry.active) != 0
+	wasActive := latomic.LoadUint32(&entry.handle.Active) != 0
 	if update != nil {
 		latomic.AddUintptr(&entry.gen, 1)
 		update()
@@ -117,7 +116,7 @@ func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool 
 	r.when = when
 	r.period = period
 	gen := latomic.AddUintptr(&entry.gen, 1)
-	latomic.StoreUint32(&entry.active, 1)
+	latomic.StoreUint32(&entry.handle.Active, 1)
 	schedWasActive := internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, period, gen)
 	return wasActive && schedWasActive
 }

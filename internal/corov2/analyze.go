@@ -882,12 +882,14 @@ func isNeverSuspendFunc(fn *ssa.Function) bool {
 		}
 	case "sync":
 		switch fn.Name() {
-		case "runtime_poolLocalAlloc", "runtime_poolLocalInit", "runtime_poolLocalGet", "runtime_poolLocalSet":
+		case "runtime_poolLocalAlloc", "runtime_poolLocalInit", "runtime_poolLocalGet", "runtime_poolLocalSet",
+			"runtime_poolLocalPin", "runtime_poolLocalLen", "runtime_poolLocalAt":
 			return true
 		}
 	case "runtime":
 		switch fn.Name() {
-		case "syncRuntimePoolLocalAlloc", "syncRuntimePoolLocalInit", "syncRuntimePoolLocalGet", "syncRuntimePoolLocalSet":
+		case "syncRuntimePoolLocalAlloc", "syncRuntimePoolLocalInit", "syncRuntimePoolLocalGet", "syncRuntimePoolLocalSet",
+			"syncRuntimePoolLocalPin", "syncRuntimePoolLocalLen", "syncRuntimePoolLocalAt":
 			return true
 		}
 	case "encoding/json/internal/jsonopts":

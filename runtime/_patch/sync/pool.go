@@ -101,13 +101,13 @@ func (p *Pool) Put(x any) {
 // If Get would otherwise return nil and p.New is non-nil, Get returns
 // the result of calling p.New.
 func (p *Pool) Get() any {
-	l, _ := p.pin()
+	l, pid := p.pin()
 	x := l.private
 	l.private = nil
 	if x == nil {
 		x, _ = l.shared.popHead()
 		if x == nil {
-			x = p.getSlow(0)
+			x = p.getSlow(pid)
 		}
 	}
 	if x == nil && p.New != nil {
@@ -116,9 +116,7 @@ func (p *Pool) Get() any {
 	return x
 }
 
-// pin returns the Pool cache for the current execution resource. LLGo's
-// current 1:1 P/M/thread binding lets the dynamic pthread TLS slot model the
-// per-P lifetime; the returned P id is therefore always zero.
+// pin returns the Pool cache and current P id (-1 outside a corov2 P).
 func (p *Pool) pin() (*poolLocal, int) {
 	// Check whether p is nil to get a panic.
 	// Otherwise the nil dereference happens while the m is pinned,
@@ -128,12 +126,13 @@ func (p *Pool) pin() (*poolLocal, int) {
 	}
 
 	if ptr := atomic.LoadPointer(&p.local); ptr != nil {
-		l := (*poolLocal)(runtime_poolLocalGet(ptr))
-		if l == nil {
-			l = &poolLocal{}
-			runtime_poolLocalSet(ptr, unsafe.Pointer(l))
+		lp, pid := runtime_poolLocalPin(ptr)
+		if lp != nil {
+			return (*poolLocal)(lp), pid
 		}
-		return l, 0
+		l := &poolLocal{}
+		runtime_poolLocalSet(ptr, unsafe.Pointer(l))
+		return l, pid
 	}
 
 	return p.pinSlow()
@@ -141,15 +140,35 @@ func (p *Pool) pin() (*poolLocal, int) {
 
 func (p *Pool) pinSlow() (*poolLocal, int) {
 	ptr := runtime_poolLocalInit(&p.local, &p.victim)
-	l := (*poolLocal)(runtime_poolLocalGet(ptr))
-	if l == nil {
-		l = &poolLocal{}
+	lp, pid := runtime_poolLocalPin(ptr)
+	if lp == nil {
+		l := &poolLocal{}
 		runtime_poolLocalSet(ptr, unsafe.Pointer(l))
+		return l, pid
 	}
-	return l, 0
+	return (*poolLocal)(lp), pid
 }
 
 func (p *Pool) getSlow(pid int) any {
+	// Steal from peer Ps' shared deques (matching Go's sync.Pool) so
+	// goroutines that migrate across Ps reuse pooled buffers instead of
+	// allocating fresh objects and inflating GC pressure.
+	if ptr := atomic.LoadPointer(&p.local); ptr != nil && pid >= 0 {
+		if n := runtime_poolLocalLen(ptr); n > 1 {
+			for i := 1; i < n; i++ {
+				idx := pid + i
+				if idx >= n {
+					idx -= n
+				}
+				if lp := runtime_poolLocalAt(ptr, idx); lp != nil {
+					l := (*poolLocal)(lp)
+					if x, _ := l.shared.popTail(); x != nil {
+						return x
+					}
+				}
+			}
+		}
+	}
 	if ptr := atomic.LoadPointer(&p.victim); ptr != nil {
 		l := (*poolLocal)(ptr)
 		if x, _ := l.shared.popTail(); x != nil {
@@ -171,3 +190,6 @@ func runtime_poolLocalAlloc(victim *unsafe.Pointer) unsafe.Pointer
 func runtime_poolLocalInit(local, victim *unsafe.Pointer) unsafe.Pointer
 func runtime_poolLocalGet(handle unsafe.Pointer) unsafe.Pointer
 func runtime_poolLocalSet(handle, local unsafe.Pointer)
+func runtime_poolLocalPin(handle unsafe.Pointer) (unsafe.Pointer, int)
+func runtime_poolLocalLen(handle unsafe.Pointer) int
+func runtime_poolLocalAt(handle unsafe.Pointer, idx int) unsafe.Pointer

@@ -3,17 +3,38 @@ package corov2
 import "unsafe"
 
 // Timer represents a one-shot or periodic timer scheduled on a Scheduler.
+// waitG and ownerP sit within the first 32 bytes so when a coroutine reuses
+// waiter/timer frame storage sequentially, subsequent Waiter writes overwrite
+// them and conservative GC never retains stale pointers.
 type Timer struct {
 	deadline int64
 	period   int64
-	fn       func()
+	waitG    *G
+	ownerP   unsafe.Pointer // atomic *P currently owning this timer in its heap
 	fnArg    func(arg unsafe.Pointer, seq uintptr, delay int64)
 	arg      unsafe.Pointer
 	seq      uintptr
-	waitG    *G
-	ownerP   unsafe.Pointer // atomic *P currently owning this timer in its heap
 	heapIdx  int32
 	active   bool
+}
+
+// Compile-time guard matching ssa.Program.coroV2TimerStorageType():
+// 6*ptrSize + 24 bytes (72 on 64-bit LLGO where func is 2 ptrs, 64 under host
+// Go where func is 1 ptr; 48 on 32-bit LLGO).
+const (
+	_ = uint(6*unsafe.Sizeof(uintptr(0)) + 24 - unsafe.Sizeof(Timer{}))
+)
+
+type plainTimerBox struct {
+	fn func()
+}
+
+func invokePlainTimerFn(arg unsafe.Pointer, _ uintptr, _ int64) {
+	if arg != nil {
+		if fn := (*plainTimerBox)(arg).fn; fn != nil {
+			fn()
+		}
+	}
 }
 
 type timerHeap struct {
@@ -163,10 +184,17 @@ func (s *Scheduler) AfterFunc(durationNs, periodNs int64, fn func()) *Timer {
 	if durationNs < 0 {
 		durationNs = 0
 	}
+	var fnArg func(unsafe.Pointer, uintptr, int64)
+	var arg unsafe.Pointer
+	if fn != nil {
+		fnArg = invokePlainTimerFn
+		arg = unsafe.Pointer(&plainTimerBox{fn: fn})
+	}
 	t := &Timer{
 		deadline: s.hooks.NowNs() + durationNs,
 		period:   periodNs,
-		fn:       fn,
+		fnArg:    fnArg,
+		arg:      arg,
 		heapIdx:  -1,
 	}
 	s.addTimer(nil, t)
@@ -264,7 +292,7 @@ func (s *Scheduler) ResetTimer(t *Timer, durationNs int64) bool {
 		durationNs = 0
 	}
 	deadline := s.hooks.NowNs() + durationNs
-	return s.scheduleTimer(nil, t, deadline, 0, nil, nil, nil, 0, false)
+	return s.scheduleTimer(nil, t, deadline, 0, nil, nil, 0, false)
 }
 
 // ScheduleInlineTimer inserts or reschedules a caller-owned Timer struct to
@@ -274,7 +302,13 @@ func (s *Scheduler) ScheduleInlineTimer(t *Timer, deadlineNs, periodNs int64, fn
 	if t == nil {
 		return false
 	}
-	return s.scheduleTimer(nil, t, deadlineNs, periodNs, fn, nil, nil, 0, true)
+	var fnArg func(unsafe.Pointer, uintptr, int64)
+	var arg unsafe.Pointer
+	if fn != nil {
+		fnArg = invokePlainTimerFn
+		arg = unsafe.Pointer(&plainTimerBox{fn: fn})
+	}
+	return s.scheduleTimer(nil, t, deadlineNs, periodNs, fnArg, arg, 0, true)
 }
 
 // ScheduleInlineTimerArg inserts or reschedules a caller-owned Timer struct
@@ -284,7 +318,7 @@ func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64,
 	if t == nil {
 		return false
 	}
-	return s.scheduleTimer(nil, t, deadlineNs, periodNs, nil, fn, arg, seq, true)
+	return s.scheduleTimer(nil, t, deadlineNs, periodNs, fn, arg, seq, true)
 }
 
 // ScheduleInlineTimerArgOn inserts or reschedules t on caller's local P when
@@ -293,14 +327,13 @@ func (s *Scheduler) ScheduleInlineTimerArgOn(caller *G, t *Timer, deadlineNs, pe
 	if t == nil {
 		return false
 	}
-	return s.scheduleTimer(caller, t, deadlineNs, periodNs, nil, fn, arg, seq, true)
+	return s.scheduleTimer(caller, t, deadlineNs, periodNs, fn, arg, seq, true)
 }
 
 func (s *Scheduler) scheduleTimer(
 	caller *G,
 	t *Timer,
 	deadlineNs, periodNs int64,
-	fn func(),
 	fnArg func(unsafe.Pointer, uintptr, int64),
 	arg unsafe.Pointer,
 	seq uintptr,
@@ -319,7 +352,6 @@ func (s *Scheduler) scheduleTimer(
 			prevEarliest, hadPrev := owner.timers.nextDeadline()
 			if overwriteCB {
 				t.period = periodNs
-				t.fn = fn
 				t.fnArg = fnArg
 				t.arg = arg
 				t.seq = seq
@@ -348,7 +380,6 @@ func (s *Scheduler) scheduleTimer(
 		prevEarliest, hadPrev := targetP.timers.nextDeadline()
 		if overwriteCB {
 			t.period = periodNs
-			t.fn = fn
 			t.fnArg = fnArg
 			t.arg = arg
 			t.seq = seq
@@ -368,7 +399,6 @@ func (s *Scheduler) scheduleTimer(
 
 type firedTimer struct {
 	waitG *G
-	fn    func()
 	fnArg func(unsafe.Pointer, uintptr, int64)
 	arg   unsafe.Pointer
 	seq   uintptr
@@ -432,7 +462,6 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 		}
 		ft := firedTimer{
 			waitG: t.waitG,
-			fn:    t.fn,
 			fnArg: t.fnArg,
 			arg:   t.arg,
 			seq:   t.seq,
@@ -446,12 +475,13 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 			t.deadline = nextDue
 			owner.timers.push(t)
 		} else {
+			t.waitG = nil
 			atomicStorePtr(&t.ownerP, nil)
 		}
 		// Sleepers ahead of the first callback can enter the runnable list
 		// directly. Once a callback is encountered, keep later notifications
 		// in order for delivery after the timer lock is released.
-		if batchSleepers && firedN == 0 && ft.waitG != nil && ft.fn == nil && ft.fnArg == nil {
+		if batchSleepers && firedN == 0 && ft.waitG != nil && ft.fnArg == nil {
 			sleepCount++
 			sleepers.add(ft.waitG)
 			continue
@@ -485,17 +515,13 @@ func (s *Scheduler) deliverTimers(runner *P, fired []firedTimer) {
 				wakes.add(g)
 			}
 		}
-		if ft.fnArg == nil && ft.fn == nil {
+		if ft.fnArg == nil {
 			continue
 		}
 		// Publish preceding wakes before running the next callback.
 		s.enqueueWakeBatch(runner, wakes.head, wakes.tail, wakes.count)
 		wakes = wakeBatch{}
-		if ft.fnArg != nil {
-			ft.fnArg(ft.arg, ft.seq, ft.delay)
-		} else {
-			ft.fn()
-		}
+		ft.fnArg(ft.arg, ft.seq, ft.delay)
 	}
 	s.enqueueWakeBatch(runner, wakes.head, wakes.tail, wakes.count)
 }
