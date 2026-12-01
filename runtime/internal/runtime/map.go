@@ -99,14 +99,190 @@ const (
 	minTopHash     = 5 // minimum tophash for a normal filled cell.
 
 	// flags
-	iterator     = 1 // there may be an iterator using buckets
-	oldIterator  = 2 // there may be an iterator using oldbuckets
-	hashWriting  = 4 // a goroutine is writing to the map
-	sameSizeGrow = 8 // the current map growth is to a new map of the same size
+	iterator     = 1  // there may be an iterator using buckets
+	oldIterator  = 2  // there may be an iterator using oldbuckets
+	hashWriting  = 4  // a goroutine is writing to the map
+	sameSizeGrow = 8  // the current map growth is to a new map of the same size
+	small4       = 16 // single 4-slot B==0 bucket (no overflow)
+
+	small4BucketCnt = 4
+	small4IterB     = 255
 
 	// sentinel bucket ID for iterator checks
 	noCheck = 1<<(8*goarch.PtrSize) - 1
 )
+
+func small4Eligible(t *maptype) bool {
+	if t.Flags&(1|2) != 0 || t.Bucket.Size_ < 128 || t.Bucket.Align_ > uint8(unsafe.Alignof(hmap{})) {
+		return false
+	}
+	k := abi.Kind(t.Key.Kind_ & abi.KindMask)
+	return k == abi.String || k == abi.Interface
+}
+
+func small4BucketSize(t *maptype) uintptr {
+	return dataOffset + small4BucketCnt*uintptr(t.KeySize) + small4BucketCnt*uintptr(t.ValueSize)
+}
+
+// promoteSmall4 upgrades a 4-slot small4 B==0 bucket to a standard 8-slot B==0 bucket,
+// computing real tophash values for occupied slots (small4 itself stores minTopHash
+// as an occupied sentinel to skip hashing on <=4-entry maps).
+// Caller must hold hashWriting.
+func promoteSmall4(t *maptype, h *hmap) {
+	oldb := (*bmap)(h.buckets)
+	newb := (*bmap)(newobject(t.Bucket))
+	keySize := uintptr(t.KeySize)
+	valSize := uintptr(t.ValueSize)
+	isStr := abi.Kind(t.Key.Kind_&abi.KindMask) == abi.String
+	for i := uintptr(0); i < small4BucketCnt; i++ {
+		top := oldb.tophash[i]
+		if isEmpty(top) {
+			newb.tophash[i] = top
+			continue
+		}
+		srcK := add(unsafe.Pointer(oldb), dataOffset+i*keySize)
+		dstK := add(unsafe.Pointer(newb), dataOffset+i*keySize)
+		typedmemmove(t.Key, dstK, srcK)
+		var hval uintptr
+		if isStr {
+			hval = strhash(srcK, uintptr(h.hash0))
+		} else {
+			hval = typehashImpl(t.Key, srcK, uintptr(h.hash0))
+		}
+		newb.tophash[i] = tophash(hval)
+		if valSize > 0 {
+			srcE := add(unsafe.Pointer(oldb), dataOffset+small4BucketCnt*keySize+i*valSize)
+			dstE := add(unsafe.Pointer(newb), dataOffset+bucketCnt*keySize+i*valSize)
+			typedmemmove(t.Elem, dstE, srcE)
+		}
+	}
+	h.buckets = unsafe.Pointer(newb)
+	h.flags &^= small4
+}
+
+func mapaccessSmall4(t *maptype, h *hmap, key unsafe.Pointer) (unsafe.Pointer, unsafe.Pointer) {
+	b := (*bmap)(h.buckets)
+	for i := uintptr(0); i < small4BucketCnt; i++ {
+		top := b.tophash[i]
+		if top < minTopHash {
+			if top == emptyRest {
+				break
+			}
+			continue
+		}
+		k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
+		if t.Key.Equal(key, k) {
+			e := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
+			return k, e
+		}
+	}
+	return nil, nil
+}
+
+// directIfaceKey checks whether a map with inline interface keys is being
+// accessed with a non-nil direct comparable dynamic value (pointer, chan, etc.).
+// For such keys, interequal/nilinterequal reduce to comparing the two interface
+// words directly, and when TFlagRegularMemory && Size_ == goarch.PtrSize the
+// hash matches interhash/nilinterhash via c1 * memhash64(&w1, hash0^c0).
+func directIfaceKey(t *maptype, key unsafe.Pointer) (w0, w1 uintptr, reg8 bool, ok bool) {
+	if abi.Kind(t.Key.Kind_&abi.KindMask) != abi.Interface || t.Flags&1 != 0 {
+		return 0, 0, false, false
+	}
+	w0 = *(*uintptr)(key)
+	if w0 == 0 {
+		return 0, 0, false, false
+	}
+	var dyn *_type
+	if len((*abi.InterfaceType)(unsafe.Pointer(t.Key)).Methods) == 0 {
+		dyn = (*_type)(unsafe.Pointer(w0))
+	} else {
+		dyn = (*itab)(unsafe.Pointer(w0))._type
+	}
+	if dyn == nil || dyn.Equal == nil || !isDirectIface(dyn) {
+		return 0, 0, false, false
+	}
+	w1 = *(*uintptr)(add(key, goarch.PtrSize))
+	reg8 = dyn.TFlag&abi.TFlagRegularMemory != 0 && dyn.Size_ == 8
+	return w0, w1, reg8, true
+}
+
+func mapaccessDirectIface(t *maptype, h *hmap, w0, w1 uintptr, reg8 bool) (unsafe.Pointer, bool, bool) {
+	const ifaceSize = 2 * goarch.PtrSize
+	if h.B == 0 && h.oldbuckets == nil {
+		if h.flags&small4 != 0 {
+			b := (*bmap)(h.buckets)
+			for i := uintptr(0); i < small4BucketCnt; i++ {
+				top := b.tophash[i]
+				if top < minTopHash {
+					if top == emptyRest {
+						break
+					}
+					continue
+				}
+				kp := (*[2]uintptr)(add(unsafe.Pointer(b), dataOffset+i*ifaceSize))
+				if kp[0] == w0 && kp[1] == w1 {
+					return add(unsafe.Pointer(b), dataOffset+small4BucketCnt*ifaceSize+i*uintptr(t.ValueSize)), true, true
+				}
+			}
+			return unsafe.Pointer(&zeroVal[0]), false, true
+		}
+		for b := (*bmap)(h.buckets); b != nil; b = b.overflow(t) {
+			for i := uintptr(0); i < bucketCnt; i++ {
+				top := b.tophash[i]
+				if top < minTopHash {
+					if top == emptyRest {
+						return unsafe.Pointer(&zeroVal[0]), false, true
+					}
+					continue
+				}
+				kp := (*[2]uintptr)(add(unsafe.Pointer(b), dataOffset+i*ifaceSize))
+				if kp[0] == w0 && kp[1] == w1 {
+					e := add(unsafe.Pointer(b), dataOffset+bucketCnt*ifaceSize+i*uintptr(t.ValueSize))
+					if t.Flags&2 != 0 {
+						e = *((*unsafe.Pointer)(e))
+					}
+					return e, true, true
+				}
+			}
+		}
+		return unsafe.Pointer(&zeroVal[0]), false, true
+	}
+	if !reg8 {
+		return nil, false, false
+	}
+	hash := c1 * memhash64(unsafe.Pointer(&w1), uintptr(h.hash0)^c0)
+	m := bucketMask(h.B)
+	b := (*bmap)(add(h.buckets, (hash&m)*uintptr(t.BucketSize)))
+	if c := h.oldbuckets; c != nil {
+		if !h.sameSizeGrow() {
+			m >>= 1
+		}
+		oldb := (*bmap)(add(c, (hash&m)*uintptr(t.BucketSize)))
+		if !evacuated(oldb) {
+			b = oldb
+		}
+	}
+	top := tophash(hash)
+	for ; b != nil; b = b.overflow(t) {
+		for i := uintptr(0); i < bucketCnt; i++ {
+			if b.tophash[i] != top {
+				if b.tophash[i] == emptyRest {
+					return unsafe.Pointer(&zeroVal[0]), false, true
+				}
+				continue
+			}
+			kp := (*[2]uintptr)(add(unsafe.Pointer(b), dataOffset+i*ifaceSize))
+			if kp[0] == w0 && kp[1] == w1 {
+				e := add(unsafe.Pointer(b), dataOffset+bucketCnt*ifaceSize+i*uintptr(t.ValueSize))
+				if t.Flags&2 != 0 {
+					e = *((*unsafe.Pointer)(e))
+				}
+				return e, true, true
+			}
+		}
+	}
+	return unsafe.Pointer(&zeroVal[0]), false, true
+}
 
 // isEmpty reports whether the given tophash array entry represents an empty bucket entry.
 func isEmpty(x uint8) bool {
@@ -308,18 +484,40 @@ func makemap(t *maptype, hint int, h *hmap) *hmap {
 		hint = 0
 	}
 
-	// initialize Hmap
-	if h == nil {
-		h = new(hmap)
-	}
-	h.hash0 = fastrand()
-
 	// Find the size parameter B which will hold the requested # of elements.
 	// For hint < 0 overLoadFactor returns false since hint < bucketCnt.
 	B := uint8(0)
 	for overLoadFactor(hint, B) {
 		B++
 	}
+
+	// Fast path for hinted small maps (B == 0, hint > 0, e.g. http.Header):
+	// allocate hmap and its single initial bucket in one contiguous block so
+	// the first mapassign skips a second heap allocation.
+	if h == nil && hint > 0 && B == 0 {
+		const hmapSize = unsafe.Sizeof(hmap{})
+		if hint <= small4BucketCnt && small4Eligible(t) {
+			raw := AllocU(hmapSize + small4BucketSize(t))
+			h = (*hmap)(raw)
+			h.flags = small4
+			h.hash0 = fastrand()
+			h.buckets = add(raw, hmapSize)
+			return h
+		}
+		if t.Bucket.Align_ <= uint8(unsafe.Alignof(hmap{})) && t.Bucket.Size_ <= 336 {
+			raw := AllocU(hmapSize + t.Bucket.Size_)
+			h = (*hmap)(raw)
+			h.hash0 = fastrand()
+			h.buckets = add(raw, hmapSize)
+			return h
+		}
+	}
+
+	// initialize Hmap
+	if h == nil {
+		h = new(hmap)
+	}
+	h.hash0 = fastrand()
 	h.B = B
 
 	// allocate initial hash table
@@ -407,13 +605,27 @@ func mapaccess1(t *maptype, h *hmap, key unsafe.Pointer) unsafe.Pointer {
 	// 	asanread(key, t.Key.Size_)
 	// }
 	if h == nil || h.count == 0 {
-		if t.HashMightPanic() {
+		if t.Flags&16 != 0 {
 			typehashImpl(t.Key, key, 0) // see issue 23734
 		}
 		return unsafe.Pointer(&zeroVal[0])
 	}
 	if h.flags&hashWriting != 0 {
 		fatal("concurrent map read and map write")
+	}
+	if w0, w1, reg8, ok := directIfaceKey(t, key); ok {
+		if e, _, handled := mapaccessDirectIface(t, h, w0, w1, reg8); handled {
+			return e
+		}
+	}
+	if h.flags&small4 != 0 {
+		if t.Flags&16 != 0 {
+			typehashImpl(t.Key, key, uintptr(h.hash0))
+		}
+		if _, e := mapaccessSmall4(t, h, key); e != nil {
+			return e
+		}
+		return unsafe.Pointer(&zeroVal[0])
 	}
 	hash := typehashImpl(t.Key, key, uintptr(h.hash0))
 	m := bucketMask(h.B)
@@ -439,12 +651,12 @@ bucketloop:
 				continue
 			}
 			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				k = *((*unsafe.Pointer)(k))
 			}
 			if t.Key.Equal(key, k) {
 				e := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
-				if t.IndirectElem() {
+				if t.Flags&2 != 0 {
 					e = *((*unsafe.Pointer)(e))
 				}
 				return e
@@ -468,13 +680,27 @@ func mapaccess2(t *maptype, h *hmap, key unsafe.Pointer) (unsafe.Pointer, bool) 
 	// 	asanread(key, t.Key.Size_)
 	// }
 	if h == nil || h.count == 0 {
-		if t.HashMightPanic() {
+		if t.Flags&16 != 0 {
 			typehashImpl(t.Key, key, 0) // see issue 23734
 		}
 		return unsafe.Pointer(&zeroVal[0]), false
 	}
 	if h.flags&hashWriting != 0 {
 		fatal("concurrent map read and map write")
+	}
+	if w0, w1, reg8, ok := directIfaceKey(t, key); ok {
+		if e, found, handled := mapaccessDirectIface(t, h, w0, w1, reg8); handled {
+			return e, found
+		}
+	}
+	if h.flags&small4 != 0 {
+		if t.Flags&16 != 0 {
+			typehashImpl(t.Key, key, uintptr(h.hash0))
+		}
+		if _, e := mapaccessSmall4(t, h, key); e != nil {
+			return e, true
+		}
+		return unsafe.Pointer(&zeroVal[0]), false
 	}
 	hash := typehashImpl(t.Key, key, uintptr(h.hash0))
 	m := bucketMask(h.B)
@@ -500,12 +726,12 @@ bucketloop:
 				continue
 			}
 			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				k = *((*unsafe.Pointer)(k))
 			}
 			if t.Key.Equal(key, k) {
 				e := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
-				if t.IndirectElem() {
+				if t.Flags&2 != 0 {
 					e = *((*unsafe.Pointer)(e))
 				}
 				return e, true
@@ -520,6 +746,9 @@ func mapaccessK(t *maptype, h *hmap, key unsafe.Pointer) (unsafe.Pointer, unsafe
 	if h == nil || h.count == 0 {
 		return nil, nil
 	}
+	if h.flags&small4 != 0 {
+		return mapaccessSmall4(t, h, key)
+	}
 	hash := typehashImpl(t.Key, key, uintptr(h.hash0))
 	m := bucketMask(h.B)
 	b := (*bmap)(add(h.buckets, (hash&m)*uintptr(t.BucketSize)))
@@ -544,12 +773,12 @@ bucketloop:
 				continue
 			}
 			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				k = *((*unsafe.Pointer)(k))
 			}
 			if t.Key.Equal(key, k) {
 				e := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
-				if t.IndirectElem() {
+				if t.Flags&2 != 0 {
 					e = *((*unsafe.Pointer)(e))
 				}
 				return k, e
@@ -596,14 +825,92 @@ func mapassign(t *maptype, h *hmap, key unsafe.Pointer) unsafe.Pointer {
 	if h.flags&hashWriting != 0 {
 		fatal("concurrent map writes")
 	}
-	hash := typehashImpl(t.Key, key, uintptr(h.hash0))
+	var hash uintptr
+	w0, w1, reg8, directIface := directIfaceKey(t, key)
+	if h.flags&small4 != 0 || (h.buckets == nil && small4Eligible(t)) {
+		if t.Flags&16 != 0 && !directIface {
+			typehashImpl(t.Key, key, uintptr(h.hash0))
+		}
+		h.flags ^= hashWriting
+		if h.buckets == nil {
+			b := (*bmap)(AllocU(small4BucketSize(t)))
+			h.buckets = unsafe.Pointer(b)
+			h.flags |= small4
+			b.tophash[0] = minTopHash
+			typedmemmove(t.Key, add(unsafe.Pointer(b), dataOffset), key)
+			h.count = 1
+			elem := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize))
+			if h.flags&hashWriting == 0 {
+				fatal("concurrent map writes")
+			}
+			h.flags &^= hashWriting
+			return elem
+		}
+		b := (*bmap)(h.buckets)
+		var inserti *uint8
+		var insertk unsafe.Pointer
+		var elem unsafe.Pointer
+		for i := uintptr(0); i < small4BucketCnt; i++ {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if inserti == nil {
+					inserti = &b.tophash[i]
+					insertk = add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
+					elem = add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
+				}
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
+			if directIface {
+				kp := (*[2]uintptr)(k)
+				if kp[0] != w0 || kp[1] != w1 {
+					continue
+				}
+			} else if !t.Key.Equal(key, k) {
+				continue
+			}
+			if t.Flags&8 != 0 {
+				typedmemmove(t.Key, k, key)
+			}
+			elem = add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
+			if h.flags&hashWriting == 0 {
+				fatal("concurrent map writes")
+			}
+			h.flags &^= hashWriting
+			return elem
+		}
+		if inserti != nil {
+			typedmemmove(t.Key, insertk, key)
+			*inserti = minTopHash
+			h.count++
+			if h.flags&hashWriting == 0 {
+				fatal("concurrent map writes")
+			}
+			h.flags &^= hashWriting
+			return elem
+		}
+		promoteSmall4(t, h)
+		if directIface && reg8 {
+			hash = c1 * memhash64(unsafe.Pointer(&w1), uintptr(h.hash0)^c0)
+		} else {
+			hash = typehashImpl(t.Key, key, uintptr(h.hash0))
+		}
+	} else {
+		if directIface && reg8 {
+			hash = c1 * memhash64(unsafe.Pointer(&w1), uintptr(h.hash0)^c0)
+		} else {
+			hash = typehashImpl(t.Key, key, uintptr(h.hash0))
+		}
+		// Set hashWriting after calling t.hasher, since t.hasher may panic,
+		// in which case we have not actually done a write.
+		h.flags ^= hashWriting
 
-	// Set hashWriting after calling t.hasher, since t.hasher may panic,
-	// in which case we have not actually done a write.
-	h.flags ^= hashWriting
-
-	if h.buckets == nil {
-		h.buckets = newobject(t.Bucket) // newarray(t.Bucket, 1)
+		if h.buckets == nil {
+			h.buckets = newobject(t.Bucket) // newarray(t.Bucket, 1)
+		}
 	}
 
 again:
@@ -632,14 +939,19 @@ bucketloop:
 				continue
 			}
 			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				k = *((*unsafe.Pointer)(k))
 			}
-			if !t.Key.Equal(key, k) {
+			if directIface {
+				kp := (*[2]uintptr)(k)
+				if kp[0] != w0 || kp[1] != w1 {
+					continue
+				}
+			} else if !t.Key.Equal(key, k) {
 				continue
 			}
 			// already have a mapping for key. Update it.
-			if t.NeedKeyUpdate() {
+			if t.Flags&8 != 0 {
 				typedmemmove(t.Key, k, key)
 			}
 			elem = add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
@@ -670,12 +982,12 @@ bucketloop:
 	}
 
 	// store new key/elem at insert position
-	if t.IndirectKey() {
+	if t.Flags&1 != 0 {
 		kmem := newobject(t.Key)
 		*(*unsafe.Pointer)(insertk) = kmem
 		insertk = kmem
 	}
-	if t.IndirectElem() {
+	if t.Flags&2 != 0 {
 		vmem := newobject(t.Elem)
 		*(*unsafe.Pointer)(elem) = vmem
 	}
@@ -688,7 +1000,7 @@ done:
 		fatal("concurrent map writes")
 	}
 	h.flags &^= hashWriting
-	if t.IndirectElem() {
+	if t.Flags&2 != 0 {
 		elem = *((*unsafe.Pointer)(elem))
 	}
 	return elem
@@ -708,7 +1020,7 @@ func mapdelete(t *maptype, h *hmap, key unsafe.Pointer) {
 	// 	asanread(key, t.Key.Size_)
 	// }
 	if h == nil || h.count == 0 {
-		if t.HashMightPanic() {
+		if t.Flags&16 != 0 {
 			typehashImpl(t.Key, key, 0) // see issue 23734
 		}
 		return
@@ -717,8 +1029,71 @@ func mapdelete(t *maptype, h *hmap, key unsafe.Pointer) {
 		fatal("concurrent map writes")
 	}
 
-	hash := typehashImpl(t.Key, key, uintptr(h.hash0))
+	w0, w1, reg8, directIface := directIfaceKey(t, key)
+	if h.flags&small4 != 0 {
+		if t.Flags&16 != 0 && !directIface {
+			typehashImpl(t.Key, key, uintptr(h.hash0))
+		}
+		h.flags ^= hashWriting
+		b := (*bmap)(h.buckets)
+		for i := uintptr(0); i < small4BucketCnt; i++ {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
+			if directIface {
+				kp := (*[2]uintptr)(k)
+				if kp[0] != w0 || kp[1] != w1 {
+					continue
+				}
+			} else if !t.Key.Equal(key, k) {
+				continue
+			}
+			if t.Key.PtrBytes != 0 {
+				memclrHasPointers(k, t.Key.Size_)
+			}
+			e := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
+			if t.Elem.PtrBytes != 0 {
+				memclrHasPointers(e, t.Elem.Size_)
+			} else {
+				memclrNoHeapPointers(e, t.Elem.Size_)
+			}
+			b.tophash[i] = emptyOne
+			if i == small4BucketCnt-1 || b.tophash[i+1] == emptyRest {
+				for {
+					b.tophash[i] = emptyRest
+					if i == 0 {
+						break
+					}
+					i--
+					if b.tophash[i] != emptyOne {
+						break
+					}
+				}
+			}
+			h.count--
+			if h.count == 0 {
+				h.hash0 = fastrand()
+			}
+			break
+		}
+		if h.flags&hashWriting == 0 {
+			fatal("concurrent map writes")
+		}
+		h.flags &^= hashWriting
+		return
+	}
 
+	var hash uintptr
+	if directIface && reg8 {
+		hash = c1 * memhash64(unsafe.Pointer(&w1), uintptr(h.hash0)^c0)
+	} else {
+		hash = typehashImpl(t.Key, key, uintptr(h.hash0))
+	}
 	// Set hashWriting after calling t.hasher, since t.hasher may panic,
 	// in which case we have not actually done a write (delete).
 	h.flags ^= hashWriting
@@ -741,20 +1116,25 @@ search:
 			}
 			k := add(unsafe.Pointer(b), dataOffset+i*uintptr(t.KeySize))
 			k2 := k
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				k2 = *((*unsafe.Pointer)(k2))
 			}
-			if !t.Key.Equal(key, k2) {
+			if directIface {
+				kp := (*[2]uintptr)(k2)
+				if kp[0] != w0 || kp[1] != w1 {
+					continue
+				}
+			} else if !t.Key.Equal(key, k2) {
 				continue
 			}
 			// Only clear key if there are pointers in it.
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				*(*unsafe.Pointer)(k) = nil
 			} else if t.Key.PtrBytes != 0 {
 				memclrHasPointers(k, t.Key.Size_)
 			}
 			e := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
-			if t.IndirectElem() {
+			if t.Flags&2 != 0 {
 				*(*unsafe.Pointer)(e) = nil
 			} else if t.Elem.PtrBytes != 0 {
 				memclrHasPointers(e, t.Elem.Size_)
@@ -831,6 +1211,18 @@ func mapiterinit(t *maptype, h *hmap, it *hiter) {
 	it.h = h
 
 	// grab snapshot of bucket state
+	if h.flags&small4 != 0 {
+		it.B = small4IterB
+		it.buckets = h.buckets
+		it.bptr = (*bmap)(h.buckets)
+		it.offset = uint8(fastrand()) & (small4BucketCnt - 1)
+		it.checkBucket = noCheck
+		if old := h.flags; old&(iterator|oldIterator) != iterator|oldIterator {
+			atomicOr8(&h.flags, iterator|oldIterator)
+		}
+		mapiternext(it)
+		return
+	}
 	it.B = h.B
 	it.buckets = h.buckets
 	if t.Bucket.PtrBytes == 0 {
@@ -875,6 +1267,36 @@ func mapiternext(it *hiter) {
 		fatal("concurrent map iteration and map write")
 	}
 	t := it.t
+	if it.B == small4IterB {
+		b := it.bptr
+		promoted := it.buckets != h.buckets
+		for i := it.i; i < small4BucketCnt; i++ {
+			offi := (i + it.offset) & (small4BucketCnt - 1)
+			if isEmpty(b.tophash[offi]) {
+				continue
+			}
+			k := add(unsafe.Pointer(b), dataOffset+uintptr(offi)*uintptr(t.KeySize))
+			if !promoted {
+				e := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+uintptr(offi)*uintptr(t.ValueSize))
+				it.i = i + 1
+				it.key = k
+				it.elem = e
+				return
+			}
+			k2, e2 := mapaccessK(t, h, k)
+			if k2 == nil {
+				continue
+			}
+			it.i = i + 1
+			it.key = k2
+			it.elem = e2
+			return
+		}
+		it.i = small4BucketCnt
+		it.key = nil
+		it.elem = nil
+		return
+	}
 	bucket := it.bucket
 	b := it.bptr
 	i := it.i
@@ -920,7 +1342,7 @@ next:
 			continue
 		}
 		k := add(unsafe.Pointer(b), dataOffset+uintptr(offi)*uintptr(t.KeySize))
-		if t.IndirectKey() {
+		if t.Flags&1 != 0 {
 			k = *((*unsafe.Pointer)(k))
 		}
 		e := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+uintptr(offi)*uintptr(t.ValueSize))
@@ -932,7 +1354,7 @@ next:
 			// through the oldbucket, skipping any keys that will go
 			// to the other new bucket (each oldbucket expands to two
 			// buckets during a grow).
-			if t.ReflexiveKey() || t.Key.Equal(k, k) {
+			if t.Flags&4 != 0 || t.Key.Equal(k, k) {
 				// If the item in the oldbucket is not destined for
 				// the current new bucket in the iteration, skip it.
 				hash := typehashImpl(t.Key, k, uintptr(h.hash0))
@@ -953,13 +1375,13 @@ next:
 			}
 		}
 		if (b.tophash[offi] != evacuatedX && b.tophash[offi] != evacuatedY) ||
-			!(t.ReflexiveKey() || t.Key.Equal(k, k)) {
+			!(t.Flags&4 != 0 || t.Key.Equal(k, k)) {
 			// This is the golden data, we can return it.
 			// OR
 			// key!=key, so the entry can't be deleted or updated, so we can just return it.
 			// That's lucky for us because when key!=key we can't look it up successfully.
 			it.key = k
-			if t.IndirectElem() {
+			if t.Flags&2 != 0 {
 				e = *((*unsafe.Pointer)(e))
 			}
 			it.elem = e
@@ -1008,6 +1430,22 @@ func mapclear(t *maptype, h *hmap) {
 	}
 
 	h.flags ^= hashWriting
+
+	if h.flags&small4 != 0 {
+		sz := small4BucketSize(t)
+		if t.Bucket.PtrBytes != 0 {
+			memclrHasPointers(h.buckets, sz)
+		} else {
+			memclrNoHeapPointers(h.buckets, sz)
+		}
+		h.count = 0
+		h.hash0 = fastrand()
+		if h.flags&hashWriting == 0 {
+			fatal("concurrent map writes")
+		}
+		h.flags &^= hashWriting
+		return
+	}
 
 	// Mark buckets empty, so existing iterators can be terminated, see issue #59411.
 	markBucketsEmpty := func(bucket unsafe.Pointer, mask uintptr) {
@@ -1203,7 +1641,7 @@ func evacuate(t *maptype, h *hmap, oldbucket uintptr) {
 					throw("bad map state")
 				}
 				k2 := k
-				if t.IndirectKey() {
+				if t.Flags&1 != 0 {
 					k2 = *((*unsafe.Pointer)(k2))
 				}
 				var useY uint8
@@ -1211,7 +1649,7 @@ func evacuate(t *maptype, h *hmap, oldbucket uintptr) {
 					// Compute hash to make our evacuation decision (whether we need
 					// to send this key/elem to bucket x or bucket y).
 					hash := typehashImpl(t.Key, k2, uintptr(h.hash0))
-					if h.flags&iterator != 0 && !t.ReflexiveKey() && !t.Key.Equal(k2, k2) {
+					if h.flags&iterator != 0 && t.Flags&4 == 0 && !t.Key.Equal(k2, k2) {
 						// If key != key (NaNs), then the hash could be (and probably
 						// will be) entirely different from the old hash. Moreover,
 						// it isn't reproducible. Reproducibility is required in the
@@ -1246,12 +1684,12 @@ func evacuate(t *maptype, h *hmap, oldbucket uintptr) {
 					dst.e = add(dst.k, bucketCnt*uintptr(t.KeySize))
 				}
 				dst.b.tophash[dst.i&(bucketCnt-1)] = top // mask dst.i as an optimization, to avoid a bounds check
-				if t.IndirectKey() {
+				if t.Flags&1 != 0 {
 					*(*unsafe.Pointer)(dst.k) = k2 // copy pointer
 				} else {
 					typedmemmove(t.Key, dst.k, k) // copy elem
 				}
-				if t.IndirectElem() {
+				if t.Flags&2 != 0 {
 					*(*unsafe.Pointer)(dst.e) = *(*unsafe.Pointer)(e)
 				} else {
 					typedmemmove(t.Elem, dst.e, e)
@@ -1314,12 +1752,12 @@ func reflect_makemap(t *maptype, cap int) *hmap {
 	if t.Key.Equal == nil {
 		throw("runtime.reflect_makemap: unsupported map key type")
 	}
-	if t.Key.Size_ > maxKeySize && (!t.IndirectKey() || t.KeySize != uint8(goarch.PtrSize)) ||
-		t.Key.Size_ <= maxKeySize && (t.IndirectKey() || t.KeySize != uint8(t.Key.Size_)) {
+	if t.Key.Size_ > maxKeySize && (t.Flags&1 == 0 || t.KeySize != uint8(goarch.PtrSize)) ||
+		t.Key.Size_ <= maxKeySize && (t.Flags&1 != 0 || t.KeySize != uint8(t.Key.Size_)) {
 		throw("key size wrong")
 	}
-	if t.Elem.Size_ > maxElemSize && (!t.IndirectElem() || t.ValueSize != uint8(goarch.PtrSize)) ||
-		t.Elem.Size_ <= maxElemSize && (t.IndirectElem() || t.ValueSize != uint8(t.Elem.Size_)) {
+	if t.Elem.Size_ > maxElemSize && (t.Flags&2 == 0 || t.ValueSize != uint8(goarch.PtrSize)) ||
+		t.Elem.Size_ <= maxElemSize && (t.Flags&2 != 0 || t.ValueSize != uint8(t.Elem.Size_)) {
 		throw("elem size wrong")
 	}
 	if t.Key.Align_ > bucketCnt {
@@ -1484,12 +1922,12 @@ func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int)
 		dstEle := add(unsafe.Pointer(dst), dataOffset+bucketCnt*uintptr(t.KeySize)+uintptr(pos)*uintptr(t.ValueSize))
 
 		dst.tophash[pos] = src.tophash[i]
-		if t.IndirectKey() {
+		if t.Flags&1 != 0 {
 			*(*unsafe.Pointer)(dstK) = *(*unsafe.Pointer)(srcK)
 		} else {
 			typedmemmove(t.Key, dstK, srcK)
 		}
-		if t.IndirectElem() {
+		if t.Flags&2 != 0 {
 			*(*unsafe.Pointer)(dstEle) = *(*unsafe.Pointer)(srcEle)
 		} else {
 			typedmemmove(t.Elem, dstEle, srcEle)
@@ -1515,7 +1953,18 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 	}
 
 	if src.B == 0 {
+		if src.flags&small4 != 0 {
+			sz := small4BucketSize(t)
+			if dst.flags&small4 == 0 {
+				dst.buckets = AllocU(sz)
+				dst.flags |= small4
+			}
+			dst.count = src.count
+			memmoveFast(dst.buckets, src.buckets, sz)
+			return dst
+		}
 		dst.buckets = newobject(t.Bucket)
+		dst.flags &^= small4
 		dst.count = src.count
 		typedmemmove(t.Bucket, dst.buckets, src.buckets)
 		return dst
@@ -1581,12 +2030,12 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 				}
 
 				srcK := add(unsafe.Pointer(srcBmap), dataOffset+i*uintptr(t.KeySize))
-				if t.IndirectKey() {
+				if t.Flags&1 != 0 {
 					srcK = *((*unsafe.Pointer)(srcK))
 				}
 
 				srcEle := add(unsafe.Pointer(srcBmap), dataOffset+bucketCnt*uintptr(t.KeySize)+i*uintptr(t.ValueSize))
-				if t.IndirectElem() {
+				if t.Flags&2 != 0 {
 					srcEle = *((*unsafe.Pointer)(srcEle))
 				}
 				dstEle := mapassign(t, dst, srcK)
@@ -1613,6 +2062,25 @@ func keys(m any, p unsafe.Pointer) {
 	r := int(fastrand())
 	offset := uint8(r >> h.B & (bucketCnt - 1))
 	if h.B == 0 {
+		if h.flags&small4 != 0 {
+			b := (*bmap)(h.buckets)
+			for i := uintptr(0); i < small4BucketCnt; i++ {
+				offi := (i + uintptr(offset)) & (small4BucketCnt - 1)
+				if isEmpty(b.tophash[offi]) {
+					continue
+				}
+				if h.flags&hashWriting != 0 {
+					fatal("concurrent map read and map write")
+				}
+				k := add(unsafe.Pointer(b), dataOffset+offi*uintptr(t.KeySize))
+				if s.len >= s.cap {
+					fatal("concurrent map read and map write")
+				}
+				typedmemmove(t.Key, add(s.array, uintptr(s.len)*uintptr(t.KeySize)), k)
+				s.len++
+			}
+			return
+		}
 		copyKeys(t, h, (*bmap)(h.buckets), s, offset)
 		return
 	}
@@ -1649,7 +2117,7 @@ func copyKeys(t *maptype, h *hmap, b *bmap, s *slice, offset uint8) {
 				fatal("concurrent map read and map write")
 			}
 			k := add(unsafe.Pointer(b), dataOffset+offi*uintptr(t.KeySize))
-			if t.IndirectKey() {
+			if t.Flags&1 != 0 {
 				k = *((*unsafe.Pointer)(k))
 			}
 			if s.len >= s.cap {
@@ -1676,6 +2144,25 @@ func values(m any, p unsafe.Pointer) {
 	r := int(fastrand())
 	offset := uint8(r >> h.B & (bucketCnt - 1))
 	if h.B == 0 {
+		if h.flags&small4 != 0 {
+			b := (*bmap)(h.buckets)
+			for i := uintptr(0); i < small4BucketCnt; i++ {
+				offi := (i + uintptr(offset)) & (small4BucketCnt - 1)
+				if isEmpty(b.tophash[offi]) {
+					continue
+				}
+				if h.flags&hashWriting != 0 {
+					fatal("concurrent map read and map write")
+				}
+				ele := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+offi*uintptr(t.ValueSize))
+				if s.len >= s.cap {
+					fatal("concurrent map read and map write")
+				}
+				typedmemmove(t.Elem, add(s.array, uintptr(s.len)*uintptr(t.ValueSize)), ele)
+				s.len++
+			}
+			return
+		}
 		copyValues(t, h, (*bmap)(h.buckets), s, offset)
 		return
 	}
@@ -1714,7 +2201,7 @@ func copyValues(t *maptype, h *hmap, b *bmap, s *slice, offset uint8) {
 			}
 
 			ele := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+offi*uintptr(t.ValueSize))
-			if t.IndirectElem() {
+			if t.Flags&2 != 0 {
 				ele = *((*unsafe.Pointer)(ele))
 			}
 			if s.len >= s.cap {

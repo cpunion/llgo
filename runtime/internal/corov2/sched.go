@@ -64,6 +64,10 @@ type Hooks struct {
 	// of a P, and with -1 before releasing it (on worker exit or EnterSyscall).
 	// Guarantees single-M mutual exclusion for per-P TLS-indexed runtime caches.
 	OnBindP func(pid int32)
+	// UseDirectHooks enables inline native TLS binding (DirectCurrentG /
+	// DirectCurrentPIDPlus1) and direct __llgo_coro_resume calls on LLGO builds,
+	// eliminating indirect closure calls in execG and EnterSyscall/ExitSyscall.
+	UseDirectHooks bool
 }
 
 // P holds per-processor local scheduling state (LIFO runnext + circular runq).
@@ -187,6 +191,7 @@ func (p *P) freeGToPool(s *Scheduler, g *G) {
 	g.fairYield = false
 	g.fairRoot = nil
 	g.panicState = nil
+	g.HasPanicState = 0
 	g.SuspendHead = nil
 	g.SuspendTail = nil
 	g.StartFn = nil
@@ -396,13 +401,16 @@ type Scheduler struct {
 	goidGen      uint64 // atomic
 	liveGs       int64  // atomic
 	multiG       uint32 // atomic: 0 while only main goroutine exists, 1 after first Spawn
-	spinningMs   int64  // atomic: workers actively spinning in work-steal loop
-	idleMs       int64  // atomic: workers parked on cond/netpoll
-	netpollState uint32 // atomic: an M owns the poller while non-idle
+	spinningMs       int64  // atomic: workers actively spinning in work-steal loop
+	idleMs           int64  // atomic: workers parked on cond/netpoll
+	parkedTimerUntil int64  // atomic: earliest deadline a parked worker will wake for (0=none, maxTimerUntil=indefinite)
+	netpollState     uint32 // atomic: an M owns the poller while non-idle
 	pendingWake  uint32 // atomic: remembers wake requests across idle checks
 	waking       uint32 // atomic: serializes wakeWorker to avoid thundering herd
-	shutdown     uint32 // atomic: shutdownRequested and shutdownMainExited
-	exitOnMain   bool   // if true, main returning stops all workers (Go semantics)
+	shutdown      uint32 // atomic: shutdownRequested and shutdownMainExited
+	exitOnMain    bool   // if true, main returning stops all workers (Go semantics)
+	directHooks   bool   // inline native TLS OnBindG/OnBindP + direct Resume
+	useDefaultNow bool   // true when Hooks.NowNs was nil (avoids indirect call)
 }
 
 // NewScheduler creates a scheduler with maxProcs processors (minimum 1).
@@ -410,15 +418,19 @@ func NewScheduler(maxProcs int, hooks Hooks) *Scheduler {
 	if maxProcs < 1 {
 		maxProcs = 1
 	}
+	useDefaultNow := false
 	if hooks.NowNs == nil {
 		hooks.NowNs = defaultNowNs
+		useDefaultNow = true
 	}
 	if hooks.StartThread == nil {
 		hooks.StartThread = defaultStartThread
 	}
 	s := &Scheduler{
-		hooks: hooks,
-		ps:    make([]P, maxProcs),
+		hooks:         hooks,
+		ps:            make([]P, maxProcs),
+		directHooks:   hooks.UseDirectHooks,
+		useDefaultNow: useDefaultNow,
 	}
 	s.mu.init()
 	s.cond.init(&s.mu)
@@ -450,6 +462,9 @@ func (s *Scheduler) LiveGoroutines() int64 {
 
 // NowNs returns the scheduler clock in nanoseconds.
 func (s *Scheduler) NowNs() int64 {
+	if s.useDefaultNow {
+		return defaultNowNs()
+	}
 	return s.hooks.NowNs()
 }
 
@@ -764,6 +779,33 @@ func (s *Scheduler) WakeForNetpoll() {
 	}
 }
 
+const maxTimerUntil = int64(1<<63 - 1)
+
+// wakeForTimer wakes a parked worker or blocking netpoller only when at least
+// one worker is sleeping past deadlineNs (or indefinitely).
+func (s *Scheduler) wakeForTimer(deadlineNs int64) {
+	if atomicLoadI64(&s.idleMs) == 0 && atomicLoadU32(&s.netpollState) != netpollBlocking {
+		return
+	}
+	until := atomicLoadI64(&s.parkedTimerUntil)
+	if until == 0 || (until != maxTimerUntil && deadlineNs >= until) {
+		return
+	}
+	s.wakeWorker(true)
+}
+
+func (s *Scheduler) updateParkedTimerOnWake() {
+	if atomicAddI64(&s.idleMs, -1) == 0 {
+		atomicStoreI64(&s.parkedTimerUntil, 0)
+		return
+	}
+	if d := s.earliestTimerNs(); d != 0 {
+		atomicStoreI64(&s.parkedTimerUntil, d)
+	} else {
+		atomicStoreI64(&s.parkedTimerUntil, maxTimerUntil)
+	}
+}
+
 func (s *Scheduler) wakeWorker(force bool) {
 	if !force {
 		if atomicLoadI64(&s.idleMs) == 0 || atomicLoadI64(&s.spinningMs) > 0 {
@@ -883,10 +925,12 @@ func (s *Scheduler) EnterSyscall(g *G) {
 		return
 	}
 	g.inSyscall = 1
-	if s.hooks.OnBindP != nil {
+	if s.directHooks {
+		directBindP(-1)
+	} else if s.hooks.OnBindP != nil {
 		s.hooks.OnBindP(-1)
 	}
-	atomicStoreU32(&p.syscallTick, p.syscallTick+1)
+	p.syscallTick++
 	atomicStoreU32(&p.inSyscall, 1)
 }
 
@@ -903,13 +947,17 @@ func (s *Scheduler) ExitSyscall(g *G) {
 		return
 	}
 	if atomicCasU32(&p.inSyscall, 1, 0) {
-		if s.hooks.OnBindP != nil {
+		if s.directHooks {
+			directBindP(p.id)
+		} else if s.hooks.OnBindP != nil {
 			s.hooks.OnBindP(p.id)
 		}
 		return
 	}
 	if atomicLoadU32(&p.inSyscall) == 0 {
-		if s.hooks.OnBindP != nil {
+		if s.directHooks {
+			directBindP(p.id)
+		} else if s.hooks.OnBindP != nil {
 			s.hooks.OnBindP(p.id)
 		}
 		return
@@ -921,9 +969,64 @@ func (s *Scheduler) ExitSyscall(g *G) {
 		p.retakeCond.wait(&p.retakeMu)
 	}
 	p.retakeMu.unlock()
-	if s.hooks.OnBindP != nil {
+	if s.directHooks {
+		directBindP(p.id)
+	} else if s.hooks.OnBindP != nil {
 		s.hooks.OnBindP(p.id)
 	}
+}
+
+// EnterSyscallDirect enters syscall state for the currently bound TLS G
+// without invoking __llgo_coro_bind_p, returning (g, entered) so runtime
+// syscall wrappers can update their own TLS PID slot directly.
+func (s *Scheduler) EnterSyscallDirect() (*G, bool) {
+	g := directCurrentGP()
+	if g == nil || g.curP == nil || g.inSyscall != 0 {
+		return nil, false
+	}
+	if atomicLoadU32(&s.multiG) == 0 {
+		return nil, false
+	}
+	p := g.curP
+	if atomicLoadU32(&p.inSyscall) != 0 {
+		return nil, false
+	}
+	g.inSyscall = 1
+	p.syscallTick++
+	atomicStoreU32(&p.inSyscall, 1)
+	return g, true
+}
+
+// ExitSyscallDirect clears syscall state for g without invoking
+// __llgo_coro_bind_p, returning the bound P's id (>=0) or -1 if none.
+func (s *Scheduler) ExitSyscallDirect(g *G) int32 {
+	if g == nil || g.inSyscall == 0 {
+		return -1
+	}
+	g.inSyscall = 0
+	p := g.curP
+	if p == nil {
+		return -1
+	}
+	if atomicCasU32(&p.inSyscall, 1, 0) {
+		return p.id
+	}
+	return s.exitSyscallRetakeWait(p)
+}
+
+//go:noinline
+func (s *Scheduler) exitSyscallRetakeWait(p *P) int32 {
+	if atomicLoadU32(&p.inSyscall) == 0 {
+		return p.id
+	}
+	p.retakeMu.lock()
+	atomicStoreU32(&p.wantReturn, 1)
+	s.wakeAllWorkers()
+	for atomicLoadU32(&p.inSyscall) != 0 {
+		p.retakeCond.wait(&p.retakeMu)
+	}
+	p.retakeMu.unlock()
+	return p.id
 }
 
 func (s *Scheduler) wakeAllWorkers() {
@@ -948,10 +1051,11 @@ func (s *Scheduler) hasRetakeReason(p *P) bool {
 
 // RetakeSyscalls inspects all Ps for blocking syscalls that have remained
 // inside the same EnterSyscall across multiple sysmon ticks and hands them off
-// to pooled compensation Ms. Returns true if any P is currently in a syscall so
-// sysmon can keep a short polling interval.
+// to pooled compensation Ms. Returns true only when a P appears stuck across
+// ticks (same syscallTick seen again) so rapid non-blocking I/O does not keep
+// sysmon pinned at its 20us minimum sleep interval.
 func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
-	anyInSyscall := false
+	anyStuck := false
 	for i := range s.ps {
 		p := &s.ps[i]
 		if atomicLoadU32(&p.inSyscall) != 1 {
@@ -960,7 +1064,6 @@ func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
 			}
 			continue
 		}
-		anyInSyscall = true
 		tick := atomicLoadU32(&p.syscallTick)
 		if i < len(lastTicks) && tick != lastTicks[i] {
 			lastTicks[i] = tick
@@ -969,6 +1072,7 @@ func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
 			}
 			continue
 		}
+		anyStuck = true
 		if i < len(sameCount) {
 			sameCount[i]++
 			if sameCount[i] < 3 {
@@ -987,7 +1091,7 @@ func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
 			s.dispatchCompP(p)
 		}
 	}
-	return anyInSyscall
+	return anyStuck
 }
 
 func (s *Scheduler) dispatchCompP(p *P) {
@@ -1082,49 +1186,84 @@ func (s *Scheduler) IsDone() bool {
 	return s.isDone()
 }
 
+//go:noinline
+func (s *Scheduler) isDoneSlow() bool {
+	return s.LiveGoroutines() == 0
+}
+
 func (s *Scheduler) isDone() bool {
 	flags := atomicLoadU32(&s.shutdown)
 	if s.exitOnMain {
 		return flags != 0
 	}
-	return flags&shutdownRequested != 0 || s.LiveGoroutines() == 0
+	return flags&shutdownRequested != 0 || s.isDoneSlow()
 }
 
 func (s *Scheduler) workerLoop(p *P, isComp bool) {
-	if s.hooks.OnBindP != nil {
+	var gSlot *uintptr
+	if s.directHooks {
+		directBindP(p.id)
+		gSlot = directCurrentGSlot()
+	} else if s.hooks.OnBindP != nil {
 		s.hooks.OnBindP(p.id)
 	}
 	for {
 		g := s.findRunnable(p, isComp)
 		if g == nil {
-			if s.hooks.OnBindP != nil {
+			if s.directHooks {
+				directBindP(-1)
+			} else if s.hooks.OnBindP != nil {
 				s.hooks.OnBindP(-1)
 			}
 			return
 		}
-		s.execG(p, g)
+		s.execG(p, g, gSlot)
 	}
 }
 
 func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
-	for {
-		if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
-			return nil
-		}
-
-		// Periodically check global runq and timers for fairness.
-		p.schedTick++
-		if p.schedTick%61 == 0 {
-			s.fireDueTimers(p, (p.schedTick/61)&3 == 0)
-			if g := s.popGlobal(p); g != nil {
-				return g
-			}
-		}
-
-		// 1. Local runnext / ring.
+	if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
+		return nil
+	}
+	p.schedTick++
+	if p.schedTick%61 != 0 {
 		if g := p.popLocal(); g != nil {
 			return g
 		}
+	} else {
+		s.fireDueTimers(p, (p.schedTick/61)&3 == 0)
+		if g := s.popGlobal(p); g != nil {
+			return g
+		}
+		if g := p.popLocal(); g != nil {
+			return g
+		}
+	}
+	return s.findRunnableSlow(p, isComp)
+}
+
+//go:noinline
+func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
+	firstIter := true
+	for {
+		if !firstIter {
+			if s.isDone() || (isComp && atomicLoadU32(&p.wantReturn) != 0) {
+				return nil
+			}
+			// Periodically check global runq and timers for fairness.
+			p.schedTick++
+			if p.schedTick%61 == 0 {
+				s.fireDueTimers(p, (p.schedTick/61)&3 == 0)
+				if g := s.popGlobal(p); g != nil {
+					return g
+				}
+			}
+			// 1. Local runnext / ring.
+			if g := p.popLocal(); g != nil {
+				return g
+			}
+		}
+		firstIter = false
 
 		// 2. Global runq.
 		if g := s.popGlobal(p); g != nil {
@@ -1197,9 +1336,6 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 						return g
 					}
 				}
-				if try == 2 {
-					osYield()
-				}
 			}
 			if spinning {
 				atomicAddI64(&s.spinningMs, -1)
@@ -1220,7 +1356,8 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 			return g
 		}
 		waitNs := int64(-1)
-		if deadline := s.earliestTimerNs(); deadline != 0 {
+		deadline := s.earliestTimerNs()
+		if deadline != 0 {
 			now := s.hooks.NowNs()
 			if deadline <= now {
 				atomicAddI64(&s.idleMs, -1)
@@ -1230,11 +1367,25 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 			}
 			waitNs = deadline - now
 		}
+		// Publish parkedTimerUntil before re-checking earliestTimerNs (Dekker
+		// barrier with wakeForTimer) so a racing earlier timer never misses.
+		parkUntil := maxTimerUntil
+		if deadline > 0 {
+			parkUntil = deadline
+		}
+		if cur := atomicLoadI64(&s.parkedTimerUntil); cur == 0 || parkUntil < cur {
+			atomicStoreI64(&s.parkedTimerUntil, parkUntil)
+		}
+		if d2 := s.earliestTimerNs(); d2 != 0 && d2 < parkUntil {
+			s.updateParkedTimerOnWake()
+			s.mu.unlock()
+			continue
+		}
 		// Re-check local rings and pending explicit wakes after publishing idleMs
 		// so a concurrent Spawn/overflow can never miss a sleeping worker, while
 		// pure single-core runnext handoffs let idle workers stay peacefully asleep.
 		if s.hasAnyRingWork() || atomicSwapU32(&s.pendingWake, 0) != 0 {
-			atomicAddI64(&s.idleMs, -1)
+			s.updateParkedTimerOnWake()
 			s.mu.unlock()
 			continue
 		}
@@ -1244,29 +1395,35 @@ func (s *Scheduler) findRunnable(p *P, isComp bool) *G {
 			s.mu.unlock()
 			readyList := s.hooks.Netpoll(waitNs)
 			atomicStoreU32(&s.netpollState, netpollIdle)
-			atomicAddI64(&s.idleMs, -1)
+			s.updateParkedTimerOnWake()
 			if readyList != nil {
 				return s.injectReadyList(p, readyList)
 			}
 			continue
 		}
 		s.cond.waitTimeout(&s.mu, waitNs)
-		atomicAddI64(&s.idleMs, -1)
+		s.updateParkedTimerOnWake()
 		s.mu.unlock()
 	}
 }
 
 func (s *Scheduler) injectReadyList(p *P, head *G) *G {
 	var first *G
+	extra := 0
 	for g := head; g != nil; {
 		next := g.next
 		g.next = nil
 		if first == nil {
 			first = g
 		} else {
-			s.enqueue(g, p, false, wakeAlways)
+			s.enqueue(g, p, false, wakeOnBacklog)
+			extra++
 		}
 		g = next
+	}
+	if extra > 0 && len(s.ps) > 1 {
+		atomicStoreU32(&s.pendingWake, 1)
+		s.wakeWorker(false)
 	}
 	return first
 }
@@ -1294,7 +1451,7 @@ func fairRootFrame(top *Frame) *Frame {
 	return root
 }
 
-func (s *Scheduler) execG(p *P, g *G) {
+func (s *Scheduler) execG(p *P, g *G, gSlot *uintptr) {
 	g.curP = p
 	g.Status = GRunning
 	if atomicLoadU32(&g.parkState) != parkNone {
@@ -1312,7 +1469,11 @@ func (s *Scheduler) execG(p *P, g *G) {
 		g.curP = nil
 		return
 	}
-	if s.hooks.OnBindG != nil {
+	if gSlot != nil {
+		*gSlot = uintptr(unsafe.Pointer(g))
+	} else if s.directHooks {
+		directBindG(g)
+	} else if s.hooks.OnBindG != nil {
 		s.hooks.OnBindG(g)
 	}
 	if p.runnextBudget == maxRunnextStreakSingleP && p.runnextStreak >= singlePFairnessThreshold {
@@ -1321,8 +1482,32 @@ func (s *Scheduler) execG(p *P, g *G) {
 		}
 	}
 
-	// First activation: run eager-start root function.
-	if g.Top == nil && (g.StartEntry != nil || g.StartFn != nil) {
+	// Resume loop (hot path: g.Top != nil): pop innermost frame and resume;
+	// if it completes synchronously without suspending again, immediately
+	// unwind into its parent frame without round-tripping through the runq.
+	if g.Top != nil {
+		for {
+			frame := g.Top
+			g.Top = frame.Parent
+			frame.Parent = nil
+			g.Completed = 0
+			g.SuspendHead = nil
+			g.SuspendTail = nil
+			if s.directHooks {
+				directResume(frame.Handle)
+			} else {
+				s.hooks.Resume(frame.Handle)
+			}
+			if g.SpliceSuspended() {
+				// Re-suspended (either yielded or parked).
+				break
+			}
+			if g.Completed == 0 || g.Top == nil || s.isDone() {
+				break
+			}
+		}
+	} else if g.StartEntry != nil || g.StartFn != nil {
+		// First activation: run eager-start root function.
 		g.Completed = 0
 		g.SuspendHead = nil
 		g.SuspendTail = nil
@@ -1345,37 +1530,16 @@ func (s *Scheduler) execG(p *P, g *G) {
 			}
 			g.SpliceSuspended()
 		}
-	} else {
-		// Resume loop: pop innermost frame and resume; if it completes
-		// synchronously without suspending again, immediately unwind into its
-		// parent frame without round-tripping through the scheduler runq.
-		for g.Top != nil {
-			if s.isDone() {
-				break
-			}
-			frame := g.Top
-			g.Top = frame.Parent
-			frame.Parent = nil
-			g.Completed = 0
-			g.SuspendHead = nil
-			g.SuspendTail = nil
-			s.hooks.Resume(frame.Handle)
-			if g.SpliceSuspended() {
-				// Re-suspended (either yielded or parked).
-				break
-			}
-			if g.Completed == 0 {
-				// Frame did not complete and did not push a new suspend chain;
-				// treat as completed to avoid infinite loop.
-				break
-			}
-		}
 	}
 
 	if g.fairRoot != nil {
 		g.fairRoot = nil
 	}
-	if s.hooks.OnBindG != nil {
+	if gSlot != nil {
+		*gSlot = 0
+	} else if s.directHooks {
+		directBindG(nil)
+	} else if s.hooks.OnBindG != nil {
 		s.hooks.OnBindG(nil)
 	}
 	atomicStorePtr(&p.curG, nil)
@@ -1383,67 +1547,77 @@ func (s *Scheduler) execG(p *P, g *G) {
 
 	// Check goroutine completion.
 	if g.Top == nil {
-		if g.Panicking != 0 && g.Goexiting == 0 && s.hooks.UnhandledPanic != nil {
-			s.hooks.UnhandledPanic(g)
-		}
-		isMain := g.IsMain
-		g.Status = GDead
-		atomicAddI64(&p.liveDelta, -1)
-		if isMain {
-			g.ResetArena(false, s.hooks.FreeSlab)
-			atomicOrU32(&s.shutdown, shutdownMainExited)
-			s.PreemptAll()
-			s.mu.lock()
-			s.cond.broadcast()
-			s.mu.unlock()
-			s.compMu.lock()
-			s.compCond.broadcast()
-			s.compMu.unlock()
-			if s.hooks.WakeNetpoll != nil {
-				s.hooks.WakeNetpoll()
-			}
-			return
-		}
-		if !s.exitOnMain && s.LiveGoroutines() == 0 {
-			s.mu.lock()
-			s.cond.broadcast()
-			s.mu.unlock()
-			s.compMu.lock()
-			s.compCond.broadcast()
-			s.compMu.unlock()
-			if s.hooks.WakeNetpoll != nil {
-				s.hooks.WakeNetpoll()
-			}
-		}
-		p.freeGToPool(s, g)
+		s.completeG(p, g)
 		return
 	}
 
 	// Goroutine suspended: yielded/preempted Gs go to global runq (matching Go's
 	// gopreempt_m / Gosched) so queued workers drain fairly and recycle Gs.
 	if g.yielded {
-		g.yielded = false
-		if g.fairYield {
-			// The suspension completed a local handoff. Put this G behind
-			// the queued work on the same P.
-			g.fairYield = false
-			s.enqueue(g, p, false, wakeOnBacklog)
-			return
-		}
-		// A preempted CPU-bound G can otherwise keep getting picked from
-		// the global queue before the worker reaches its timer check.
-		if atomicLoadI64(&p.nextTimerNs) != 0 && !s.isDone() {
-			s.fireDueTimers(p, false)
-		}
-		g.Status = GRunnable
-		s.pushGlobal(g)
-		if len(s.ps) > 1 {
-			atomicStoreU32(&s.pendingWake, 1)
-			s.wakeWorker(false)
-		}
+		s.finishYieldG(p, g)
 		return
 	}
 	if !s.commitPark(g) {
 		s.enqueue(g, p, true, wakeOnBacklog)
+	}
+}
+
+//go:noinline
+func (s *Scheduler) completeG(p *P, g *G) {
+	if g.Panicking != 0 && g.Goexiting == 0 && s.hooks.UnhandledPanic != nil {
+		s.hooks.UnhandledPanic(g)
+	}
+	isMain := g.IsMain
+	g.Status = GDead
+	atomicAddI64(&p.liveDelta, -1)
+	if isMain {
+		g.ResetArena(false, s.hooks.FreeSlab)
+		atomicOrU32(&s.shutdown, shutdownMainExited)
+		s.PreemptAll()
+		s.mu.lock()
+		s.cond.broadcast()
+		s.mu.unlock()
+		s.compMu.lock()
+		s.compCond.broadcast()
+		s.compMu.unlock()
+		if s.hooks.WakeNetpoll != nil {
+			s.hooks.WakeNetpoll()
+		}
+		return
+	}
+	if !s.exitOnMain && s.LiveGoroutines() == 0 {
+		s.mu.lock()
+		s.cond.broadcast()
+		s.mu.unlock()
+		s.compMu.lock()
+		s.compCond.broadcast()
+		s.compMu.unlock()
+		if s.hooks.WakeNetpoll != nil {
+			s.hooks.WakeNetpoll()
+		}
+	}
+	p.freeGToPool(s, g)
+}
+
+//go:noinline
+func (s *Scheduler) finishYieldG(p *P, g *G) {
+	g.yielded = false
+	if g.fairYield {
+		// The suspension completed a local handoff. Put this G behind
+		// the queued work on the same P.
+		g.fairYield = false
+		s.enqueue(g, p, false, wakeOnBacklog)
+		return
+	}
+	// A preempted CPU-bound G can otherwise keep getting picked from
+	// the global queue before the worker reaches its timer check.
+	if atomicLoadI64(&p.nextTimerNs) != 0 && !s.isDone() {
+		s.fireDueTimers(p, false)
+	}
+	g.Status = GRunnable
+	s.pushGlobal(g)
+	if len(s.ps) > 1 {
+		atomicStoreU32(&s.pendingWake, 1)
+		s.wakeWorker(false)
 	}
 }

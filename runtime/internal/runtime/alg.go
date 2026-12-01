@@ -115,6 +115,9 @@ func interhash(p unsafe.Pointer, h uintptr) uintptr {
 		panic(errorString("hash of unhashable type " + t.String()))
 	}
 	if isDirectIface(t) {
+		if t.TFlag&abi.TFlagRegularMemory != 0 && t.Size_ == 8 {
+			return c1 * memhash64(unsafe.Pointer(&a.data), h^c0)
+		}
 		return c1 * typehashImpl(t, unsafe.Pointer(&a.data), h^c0)
 	} else {
 		return c1 * typehashImpl(t, a.data, h^c0)
@@ -132,6 +135,9 @@ func nilinterhash(p unsafe.Pointer, h uintptr) uintptr {
 		panic(errorString("hash of unhashable type " + t.String()))
 	}
 	if isDirectIface(t) {
+		if t.TFlag&abi.TFlagRegularMemory != 0 && t.Size_ == 8 {
+			return c1 * memhash64(unsafe.Pointer(&a.data), h^c0)
+		}
 		return c1 * typehashImpl(t, unsafe.Pointer(&a.data), h^c0)
 	} else {
 		return c1 * typehashImpl(t, a.data, h^c0)
@@ -185,11 +191,28 @@ func typehashImpl(t *_type, p unsafe.Pointer, h uintptr) uintptr {
 		return h
 	case abi.Struct:
 		s := (*structtype)(unsafe.Pointer(t))
-		for _, f := range s.Fields {
+		for i := range s.Fields {
+			f := &s.Fields[i]
 			if f.Name_ == "_" {
 				continue
 			}
-			h = typehashImpl(f.Typ, add(p, f.Offset), h)
+			fp := add(p, f.Offset)
+			ft := f.Typ
+			if ft.TFlag&abi.TFlagRegularMemory != 0 {
+				switch ft.Size_ {
+				case 4:
+					h = memhash32(fp, h)
+				case 8:
+					h = memhash64(fp, h)
+				default:
+					h = memhash(fp, h, ft.Size_)
+				}
+			} else if ft.Kind() == abi.String {
+				x := (*String)(fp)
+				h = memhash(x.data, h, uintptr(x.len))
+			} else {
+				h = typehashImpl(ft, fp, h)
+			}
 		}
 		return h
 	default:
@@ -293,8 +316,56 @@ func ifaceeq(tab *itab, x, y unsafe.Pointer) bool {
 	return eq(x, y)
 }
 
+func typeEqualDirect(t *_type, p, q unsafe.Pointer) bool {
+	if t.TFlag&abi.TFlagRegularMemory != 0 {
+		switch t.Size_ {
+		case 0:
+			return true
+		case 1:
+			return *(*uint8)(p) == *(*uint8)(q)
+		case 2:
+			return *(*uint16)(p) == *(*uint16)(q)
+		case 4:
+			return *(*uint32)(p) == *(*uint32)(q)
+		case 8:
+			return *(*uint64)(p) == *(*uint64)(q)
+		default:
+			return memequal(p, q, t.Size_)
+		}
+	}
+	switch t.Kind() {
+	case abi.String:
+		a := (*stringStruct)(p)
+		b := (*stringStruct)(q)
+		if a.len != b.len {
+			return false
+		}
+		if a.str == b.str || a.len == 0 {
+			return true
+		}
+		return memequal(a.str, b.str, uintptr(a.len))
+	case abi.Float32:
+		return *(*float32)(p) == *(*float32)(q)
+	case abi.Float64:
+		return *(*float64)(p) == *(*float64)(q)
+	case abi.Complex64:
+		return *(*complex64)(p) == *(*complex64)(q)
+	case abi.Complex128:
+		return *(*complex128)(p) == *(*complex128)(q)
+	case abi.Interface:
+		i := (*interfacetype)(unsafe.Pointer(t))
+		if len(i.Methods) == 0 {
+			return nilinterequal(p, q)
+		}
+		return interequal(p, q)
+	default:
+		return t.Equal(p, q)
+	}
+}
+
 func structFieldsHaveCheapMismatch(fields []structfield, p, q unsafe.Pointer) bool {
-	for _, ft := range fields {
+	for i := range fields {
+		ft := &fields[i]
 		if ft.Name_ == "_" {
 			continue
 		}
@@ -314,9 +385,9 @@ func typeHasCheapMismatch(t *_type, p, q unsafe.Pointer) bool {
 		abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr,
 		abi.Float32, abi.Float64, abi.Complex64, abi.Complex128,
 		abi.Pointer, abi.Chan, abi.UnsafePointer:
-		return !t.Equal(p, q)
+		return !typeEqualDirect(t, p, q)
 	case abi.String:
-		return len(*(*string)(p)) != len(*(*string)(q))
+		return (*stringStruct)(p).len != (*stringStruct)(q).len
 	case abi.Struct:
 		return structFieldsHaveCheapMismatch((*structtype)(unsafe.Pointer(t)).Fields, p, q)
 	case abi.Array:
@@ -339,7 +410,8 @@ func typeEqualMayPanic(t *_type) bool {
 		return true
 	case abi.Struct:
 		x := (*structtype)(unsafe.Pointer(t))
-		for _, ft := range x.Fields {
+		for i := range x.Fields {
+			ft := &x.Fields[i]
 			if ft.Name_ != "_" && typeEqualMayPanic(ft.Typ) {
 				return true
 			}
@@ -355,7 +427,8 @@ func structequal(p, q unsafe.Pointer) bool {
 	x := (*structtype)(closureEnv())
 	fields := x.Fields
 	segmentStart := 0
-	for i, ft := range fields {
+	for i := range fields {
+		ft := &fields[i]
 		if ft.Name_ == "_" {
 			continue
 		}
@@ -365,28 +438,29 @@ func structequal(p, q unsafe.Pointer) bool {
 		if structFieldsHaveCheapMismatch(fields[segmentStart:i], p, q) {
 			return false
 		}
-		for _, ft := range fields[segmentStart : i+1] {
-			if ft.Name_ == "_" {
+		for j := segmentStart; j <= i; j++ {
+			f := &fields[j]
+			if f.Name_ == "_" {
 				continue
 			}
-			pi := add(p, ft.Offset)
-			qi := add(q, ft.Offset)
-			if !ft.Typ.Equal(pi, qi) {
+			pi := add(p, f.Offset)
+			qi := add(q, f.Offset)
+			if !typeEqualDirect(f.Typ, pi, qi) {
 				return false
 			}
 		}
 		segmentStart = i + 1
 	}
-	if structFieldsHaveCheapMismatch(fields[segmentStart:], p, q) {
-		return false
-	}
-	for _, ft := range fields[segmentStart:] {
+	// Remaining fields have no potentially-panicking interfaces, so a single
+	// direct pass suffices without running structFieldsHaveCheapMismatch first.
+	for i := segmentStart; i < len(fields); i++ {
+		ft := &fields[i]
 		if ft.Name_ == "_" {
 			continue
 		}
 		pi := add(p, ft.Offset)
 		qi := add(q, ft.Offset)
-		if !ft.Typ.Equal(pi, qi) {
+		if !typeEqualDirect(ft.Typ, pi, qi) {
 			return false
 		}
 	}

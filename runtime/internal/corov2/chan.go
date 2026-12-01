@@ -34,7 +34,7 @@ type Waiter struct {
 }
 
 type waitq struct {
-	first *Waiter
+	first unsafe.Pointer // atomic *Waiter for lock-free empty checks in TrySend/TryRecv
 	last  *Waiter
 }
 
@@ -43,7 +43,7 @@ func (q *waitq) enqueue(w *Waiter) {
 	w.next = nil
 	w.queued = true
 	if q.last == nil {
-		q.first = w
+		atomicStorePtr(&q.first, unsafe.Pointer(w))
 	} else {
 		q.last.next = w
 	}
@@ -51,7 +51,7 @@ func (q *waitq) enqueue(w *Waiter) {
 }
 
 func (q *waitq) dequeue() *Waiter {
-	w := q.first
+	w := (*Waiter)(q.first)
 	if w != nil {
 		q.remove(w)
 	}
@@ -63,7 +63,7 @@ func (q *waitq) remove(w *Waiter) {
 		return
 	}
 	if w.prev == nil {
-		q.first = w.next
+		atomicStorePtr(&q.first, unsafe.Pointer(w.next))
 	} else {
 		w.prev.next = w.next
 	}
@@ -80,16 +80,22 @@ func (q *waitq) remove(w *Waiter) {
 // Chan is a coroutine-native Go channel backed by Scheduler.Ready/ArmPark.
 type Chan struct {
 	mu       spinLock
-	qcount   int
+	closed   uint32  // atomic: 0=open, 1=closed (monotonic)
+	qcount   uintptr // atomic count of elements currently in buffer
 	dataqsiz int
 	buf      unsafe.Pointer
-	backing  []byte // non-nil only when allocated via Go fallback allocator
 	elemsize int
-	closed   bool
 	recvx    int
 	sendx    int
 	sendq    waitq
 	recvq    waitq
+}
+
+// InitChan initializes a pre-allocated zeroed Chan with optional backing buffer.
+func InitChan(c *Chan, eltSize, cap int, buf unsafe.Pointer) {
+	c.elemsize = eltSize
+	c.dataqsiz = cap
+	c.buf = buf
 }
 
 // NewChan allocates a channel with element size eltSize and buffer capacity cap.
@@ -103,8 +109,8 @@ func NewChan(eltSize, cap int, allocBuf func(uintptr) unsafe.Pointer) *Chan {
 		if allocBuf != nil {
 			c.buf = allocBuf(n)
 		} else {
-			c.backing = make([]byte, n)
-			c.buf = unsafe.Pointer(&c.backing[0])
+			backing := make([]byte, n)
+			c.buf = unsafe.Pointer(&backing[0])
 		}
 	}
 	return c
@@ -114,10 +120,7 @@ func (c *Chan) Len() int {
 	if c == nil {
 		return 0
 	}
-	c.mu.lockChan()
-	n := c.qcount
-	c.mu.unlock()
-	return n
+	return int(atomicLoadUptr(&c.qcount))
 }
 
 func (c *Chan) Cap() int {
@@ -173,9 +176,10 @@ func finishClosedWaiter(w *Waiter, status WaitStatus, caller *G, local *P, wakes
 }
 
 func (c *Chan) trySendLocked(v unsafe.Pointer, caller *G) (ok, closed bool) {
-	if c.closed {
+	if c.closed != 0 {
 		return false, true
 	}
+	es := c.elemsize
 	for {
 		w := c.recvq.dequeue()
 		if w == nil {
@@ -184,23 +188,32 @@ func (c *Chan) trySendLocked(v unsafe.Pointer, caller *G) (ok, closed bool) {
 		if !claimWaiter(w) {
 			continue
 		}
-		copyElem(w.Elem, v, c.elemsize)
+		if es == 8 {
+			*(*uint64)(w.Elem) = *(*uint64)(v)
+		} else if es > 0 {
+			copyElem(w.Elem, v, es)
+		}
 		finishWaiter(w, WaitRecvOK, caller)
 		return true, false
 	}
-	if c.qcount < c.dataqsiz {
-		copyElem(c.slot(c.sendx), v, c.elemsize)
+	if int(c.qcount) < c.dataqsiz {
+		if es == 8 {
+			*(*uint64)(unsafe.Add(c.buf, uintptr(c.sendx)*8)) = *(*uint64)(v)
+		} else if es > 0 {
+			copyElem(c.slot(c.sendx), v, es)
+		}
 		c.sendx++
 		if c.sendx == c.dataqsiz {
 			c.sendx = 0
 		}
-		c.qcount++
+		atomicStoreUptr(&c.qcount, c.qcount+1)
 		return true, false
 	}
 	return false, false
 }
 
 func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
+	es := c.elemsize
 	if c.dataqsiz == 0 {
 		for {
 			w := c.sendq.dequeue()
@@ -210,20 +223,30 @@ func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 			if !claimWaiter(w) {
 				continue
 			}
-			copyElem(dst, w.Elem, c.elemsize)
+			if es == 8 {
+				*(*uint64)(dst) = *(*uint64)(w.Elem)
+			} else if es > 0 {
+				copyElem(dst, w.Elem, es)
+			}
 			finishWaiter(w, WaitSendOK, caller)
 			return true, true
 		}
 	} else if c.qcount > 0 {
-		slot := c.slot(c.recvx)
-		copyElem(dst, slot, c.elemsize)
-		zeroElem(slot, c.elemsize)
+		if es == 8 {
+			slot := unsafe.Add(c.buf, uintptr(c.recvx)*8)
+			*(*uint64)(dst) = *(*uint64)(slot)
+			*(*uint64)(slot) = 0
+		} else if es > 0 {
+			slot := c.slot(c.recvx)
+			copyElem(dst, slot, es)
+			zeroElem(slot, es)
+		}
 		c.recvx++
 		if c.recvx == c.dataqsiz {
 			c.recvx = 0
 		}
-		c.qcount--
-		for c.qcount < c.dataqsiz {
+		qc := c.qcount - 1
+		for int(qc) < c.dataqsiz {
 			w := c.sendq.dequeue()
 			if w == nil {
 				break
@@ -231,19 +254,28 @@ func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 			if !claimWaiter(w) {
 				continue
 			}
-			copyElem(c.slot(c.sendx), w.Elem, c.elemsize)
+			if es == 8 {
+				*(*uint64)(unsafe.Add(c.buf, uintptr(c.sendx)*8)) = *(*uint64)(w.Elem)
+			} else if es > 0 {
+				copyElem(c.slot(c.sendx), w.Elem, es)
+			}
 			c.sendx++
 			if c.sendx == c.dataqsiz {
 				c.sendx = 0
 			}
-			c.qcount++
+			qc++
 			finishWaiter(w, WaitSendOK, caller)
 			break
 		}
+		atomicStoreUptr(&c.qcount, qc)
 		return true, true
 	}
-	if c.closed {
-		zeroElem(dst, c.elemsize)
+	if c.closed != 0 {
+		if es == 8 {
+			*(*uint64)(dst) = 0
+		} else if es > 0 {
+			zeroElem(dst, es)
+		}
 		return false, true
 	}
 	return false, false
@@ -253,6 +285,16 @@ func (c *Chan) tryRecvLocked(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 func (c *Chan) TrySend(v unsafe.Pointer, caller *G) (ok, closed bool) {
 	if c == nil {
 		return false, false
+	}
+	// Lock-free fast path for full/unbuffered non-blocking send (matches Go runtime).
+	if atomicLoadU32(&c.closed) == 0 {
+		if c.dataqsiz == 0 {
+			if atomicLoadPtr(&c.recvq.first) == nil {
+				return false, false
+			}
+		} else if int(atomicLoadUptr(&c.qcount)) == c.dataqsiz {
+			return false, false
+		}
 	}
 	c.mu.lockChan()
 	ok, closed = c.trySendLocked(v, caller)
@@ -272,10 +314,10 @@ func (c *Chan) SendStart(g *G, v unsafe.Pointer, w *Waiter) (done, closed bool) 
 	}
 	// Fast path for buffered send when no second goroutine has ever spawned.
 	if g != nil && g.Sched != nil && atomicLoadU32(&g.Sched.multiG) == 0 {
-		if !c.closed && c.recvq.first == nil && c.qcount < c.dataqsiz {
+		if c.closed == 0 && c.recvq.first == nil && int(c.qcount) < c.dataqsiz {
 			es := c.elemsize
 			if es == 8 {
-				*(*uint64)(unsafe.Add(c.buf, uintptr(c.sendx*8))) = *(*uint64)(v)
+				*(*uint64)(unsafe.Add(c.buf, uintptr(c.sendx)*8)) = *(*uint64)(v)
 			} else if es > 0 {
 				copyElem(unsafe.Add(c.buf, uintptr(c.sendx*es)), v, es)
 			}
@@ -289,10 +331,10 @@ func (c *Chan) SendStart(g *G, v unsafe.Pointer, w *Waiter) (done, closed bool) 
 		}
 	}
 	c.mu.lockChan()
-	if !c.closed && c.recvq.first == nil && c.qcount < c.dataqsiz {
+	if c.closed == 0 && c.recvq.first == nil && int(c.qcount) < c.dataqsiz {
 		es := c.elemsize
 		if es == 8 {
-			*(*uint64)(unsafe.Add(c.buf, uintptr(c.sendx*8))) = *(*uint64)(v)
+			*(*uint64)(unsafe.Add(c.buf, uintptr(c.sendx)*8)) = *(*uint64)(v)
 		} else if es > 0 {
 			copyElem(unsafe.Add(c.buf, uintptr(c.sendx*es)), v, es)
 		}
@@ -301,7 +343,7 @@ func (c *Chan) SendStart(g *G, v unsafe.Pointer, w *Waiter) (done, closed bool) 
 			sx = 0
 		}
 		c.sendx = sx
-		c.qcount++
+		atomicStoreUptr(&c.qcount, c.qcount+1)
 		c.mu.unlock()
 		return true, false
 	}
@@ -319,6 +361,14 @@ func (c *Chan) SendStart(g *G, v unsafe.Pointer, w *Waiter) (done, closed bool) 
 // TryRecv attempts a non-blocking receive.
 func (c *Chan) TryRecv(dst unsafe.Pointer, caller *G) (recvOK, ok bool) {
 	if c == nil {
+		return false, false
+	}
+	// Lock-free fast path for empty non-blocking receive (matches Go runtime).
+	if c.dataqsiz == 0 {
+		if atomicLoadPtr(&c.sendq.first) == nil && atomicLoadU32(&c.closed) == 0 {
+			return false, false
+		}
+	} else if atomicLoadUptr(&c.qcount) == 0 && atomicLoadU32(&c.closed) == 0 {
 		return false, false
 	}
 	c.mu.lockChan()
@@ -340,7 +390,7 @@ func (c *Chan) RecvStart(g *G, dst unsafe.Pointer, w *Waiter) (recvOK, done bool
 		if c.qcount > 0 && c.sendq.first == nil {
 			es := c.elemsize
 			if es == 8 {
-				slot := unsafe.Add(c.buf, uintptr(c.recvx*8))
+				slot := unsafe.Add(c.buf, uintptr(c.recvx)*8)
 				*(*uint64)(dst) = *(*uint64)(slot)
 				*(*uint64)(slot) = 0
 			} else if es > 0 {
@@ -361,7 +411,7 @@ func (c *Chan) RecvStart(g *G, dst unsafe.Pointer, w *Waiter) (recvOK, done bool
 	if c.qcount > 0 && c.sendq.first == nil {
 		es := c.elemsize
 		if es == 8 {
-			slot := unsafe.Add(c.buf, uintptr(c.recvx*8))
+			slot := unsafe.Add(c.buf, uintptr(c.recvx)*8)
 			*(*uint64)(dst) = *(*uint64)(slot)
 			*(*uint64)(slot) = 0
 		} else if es > 0 {
@@ -374,7 +424,7 @@ func (c *Chan) RecvStart(g *G, dst unsafe.Pointer, w *Waiter) (recvOK, done bool
 			rx = 0
 		}
 		c.recvx = rx
-		c.qcount--
+		atomicStoreUptr(&c.qcount, c.qcount-1)
 		c.mu.unlock()
 		return true, true
 	}
@@ -396,24 +446,29 @@ func (c *Chan) Close(caller *G) (ok bool, errMsg string) {
 		return false, "close of nil channel"
 	}
 	c.mu.lockChan()
-	if c.closed {
+	if c.closed != 0 {
 		c.mu.unlock()
 		return false, "close of closed channel"
 	}
-	c.closed = true
+	atomicStoreU32(&c.closed, 1)
 	var local *P
 	if caller != nil && caller.Sched != nil && len(caller.Sched.ps) > 1 &&
-		(c.recvq.first != c.recvq.last || c.sendq.first != c.sendq.last) {
+		((*Waiter)(c.recvq.first) != c.recvq.last || (*Waiter)(c.sendq.first) != c.sendq.last) {
 		local = caller.curP
 	}
 	var wakes wakeBatch
+	es := c.elemsize
 	for {
 		w := c.recvq.dequeue()
 		if w == nil {
 			break
 		}
 		if claimWaiter(w) {
-			zeroElem(w.Elem, c.elemsize)
+			if es == 8 {
+				*(*uint64)(w.Elem) = 0
+			} else if es > 0 {
+				zeroElem(w.Elem, es)
+			}
 			finishClosedWaiter(w, WaitRecvClosed, caller, local, &wakes)
 		}
 	}
@@ -495,60 +550,92 @@ func SelectTry(g *G, ops []SelectOp) (chosen int, recvOK, ok, sendClosed bool) {
 // If done == false, the caller must suspend its coroutine, then call
 // SelectCleanup(waiters[:len(ops)]) upon resume and read state.Chosen / state.Status.
 func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (chosen int, recvOK, done, sendClosed bool) {
-	if idx, rOK, ok, closed := SelectTry(g, ops); ok {
-		return idx, rOK, true, closed
-	}
+	// Fast path for the common 2-case blocking select (e.g. ctx.Done() + response chan).
+	if len(ops) == 2 {
+		c0, c1 := ops[0].C, ops[1].C
+		if c0 != nil && c1 != nil && c0 != c1 {
+			first, second := c0, c1
+			if uintptr(unsafe.Pointer(first)) > uintptr(unsafe.Pointer(second)) {
+				first, second = second, first
+			}
+			first.mu.lockChan()
+			second.mu.lockChan()
 
+			idx := 0
+			if g != nil && g.curP != nil {
+				idx = int(g.curP.nextRand() & 1)
+			}
+			for i := 0; i < 2; i++ {
+				op := &ops[idx]
+				if op.Send {
+					sent, closed := op.C.trySendLocked(op.Val, g)
+					if closed {
+						second.mu.unlock()
+						first.mu.unlock()
+						return idx, false, true, true
+					}
+					if sent {
+						second.mu.unlock()
+						first.mu.unlock()
+						return idx, true, true, false
+					}
+				} else {
+					rOK, got := op.C.tryRecvLocked(op.Val, g)
+					if got {
+						second.mu.unlock()
+						first.mu.unlock()
+						return idx, rOK, true, false
+					}
+				}
+				idx ^= 1
+			}
+
+			state.claimed = 0
+			state.Chosen = -1
+			state.Status = 0
+			g.ArmPark()
+			for i := 0; i < 2; i++ {
+				op := &ops[i]
+				w := &waiters[i]
+				w.G = g
+				w.Ch = op.C
+				w.Elem = op.Val
+				w.Send = op.Send
+				w.Sel = state
+				w.CaseIndex = i
+				if op.Send {
+					op.C.sendq.enqueue(w)
+				} else {
+					op.C.recvq.enqueue(w)
+				}
+			}
+			second.mu.unlock()
+			first.mu.unlock()
+			return -1, false, false, false
+		}
+	}
+	if len(ops) <= 8 {
+		return selectStartSmall(g, ops, state, waiters)
+	}
+	return selectStartHuge(g, ops, state, waiters)
+}
+
+//go:noinline
+func selectStartSmall(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (chosen int, recvOK, done, sendClosed bool) {
 	// Collect unique non-nil channels sorted by address to prevent lock-order deadlock.
-	// Keep the common <= 8-case path strictly on the stack (avoid slicing the local array).
+	// Strictly on the stack for <= 8 cases.
 	var uniqueBuf [8]*Chan
 	uniqueN := 0
-	var uniqueSlice []*Chan
 	for i := 0; i < len(ops); i++ {
 		ch := ops[i].C
 		if ch == nil {
 			continue
 		}
 		addr := uintptr(unsafe.Pointer(ch))
-		if uniqueSlice == nil {
-			pos := 0
-			dup := false
-			for pos < uniqueN {
-				cur := uintptr(unsafe.Pointer(uniqueBuf[pos]))
-				if cur == addr {
-					dup = true
-					break
-				}
-				if cur > addr {
-					break
-				}
-				pos++
-			}
-			if dup {
-				continue
-			}
-			if uniqueN < len(uniqueBuf) {
-				for j := uniqueN; j > pos; j-- {
-					uniqueBuf[j] = uniqueBuf[j-1]
-				}
-				uniqueBuf[pos] = ch
-				uniqueN++
-				continue
-			}
-			uniqueSlice = make([]*Chan, uniqueN+1, len(ops))
-			for j := 0; j < pos; j++ {
-				uniqueSlice[j] = uniqueBuf[j]
-			}
-			uniqueSlice[pos] = ch
-			for j := pos; j < uniqueN; j++ {
-				uniqueSlice[j+1] = uniqueBuf[j]
-			}
-			continue
-		}
 		pos := 0
 		dup := false
-		for pos < len(uniqueSlice) {
-			cur := uintptr(unsafe.Pointer(uniqueSlice[pos]))
+		for pos < uniqueN {
+			cur := uintptr(unsafe.Pointer(uniqueBuf[pos]))
 			if cur == addr {
 				dup = true
 				break
@@ -561,38 +648,30 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 		if dup {
 			continue
 		}
-		uniqueSlice = append(uniqueSlice, nil)
-		copy(uniqueSlice[pos+1:], uniqueSlice[pos:])
-		uniqueSlice[pos] = ch
+		for j := uniqueN; j > pos; j-- {
+			uniqueBuf[j] = uniqueBuf[j-1]
+		}
+		uniqueBuf[pos] = ch
+		uniqueN++
 	}
-	if uniqueSlice == nil && uniqueN == 0 {
+	if uniqueN == 0 {
 		// Blocking select with all nil channels blocks forever.
 		g.ArmPark()
 		return -1, false, false, false
 	}
 
-	if uniqueSlice == nil {
-		for i := 0; i < uniqueN; i++ {
-			uniqueBuf[i].mu.lockChan()
-		}
-	} else {
-		for i := 0; i < len(uniqueSlice); i++ {
-			uniqueSlice[i].mu.lockChan()
-		}
+	for i := 0; i < uniqueN; i++ {
+		uniqueBuf[i].mu.lockChan()
 	}
 
 	chosen = -1
-	recvOK = false
-	done = false
-	sendClosed = false
-
 	n := len(ops)
 	start := selectStartIdx(g, n)
 	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
 		if idx == n {
 			idx = 0
 		}
-		op := ops[idx]
+		op := &ops[idx]
 		if op.C == nil {
 			continue
 		}
@@ -615,26 +694,26 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 		}
 	}
 
-	*state = SelectState{Chosen: -1}
+	state.claimed = 0
+	state.Chosen = -1
+	state.Status = 0
 	g.ArmPark()
 	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
 		if idx == n {
 			idx = 0
 		}
-		op := ops[idx]
+		op := &ops[idx]
 		w := &waiters[idx]
 		if op.C == nil {
-			*w = Waiter{}
+			w.Ch = nil
 			continue
 		}
-		*w = Waiter{
-			G:         g,
-			Ch:        op.C,
-			Elem:      op.Val,
-			Send:      op.Send,
-			Sel:       state,
-			CaseIndex: idx,
-		}
+		w.G = g
+		w.Ch = op.C
+		w.Elem = op.Val
+		w.Send = op.Send
+		w.Sel = state
+		w.CaseIndex = idx
 		if op.Send {
 			op.C.sendq.enqueue(w)
 		} else {
@@ -643,14 +722,114 @@ func SelectStart(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (ch
 	}
 
 unlock:
-	if uniqueSlice == nil {
-		for i := uniqueN - 1; i >= 0; i-- {
-			uniqueBuf[i].mu.unlock()
+	for i := uniqueN - 1; i >= 0; i-- {
+		uniqueBuf[i].mu.unlock()
+	}
+	return chosen, recvOK, done, sendClosed
+}
+
+//go:noinline
+func selectStartHuge(g *G, ops []SelectOp, state *SelectState, waiters []Waiter) (chosen int, recvOK, done, sendClosed bool) {
+	if idx, rOK, ok, closed := SelectTry(g, ops); ok {
+		return idx, rOK, true, closed
+	}
+
+	uniqueSlice := make([]*Chan, 0, len(ops))
+	for i := 0; i < len(ops); i++ {
+		ch := ops[i].C
+		if ch == nil {
+			continue
 		}
-	} else {
-		for i := len(uniqueSlice) - 1; i >= 0; i-- {
-			uniqueSlice[i].mu.unlock()
+		addr := uintptr(unsafe.Pointer(ch))
+		pos := 0
+		dup := false
+		for pos < len(uniqueSlice) {
+			cur := uintptr(unsafe.Pointer(uniqueSlice[pos]))
+			if cur == addr {
+				dup = true
+				break
+			}
+			if cur > addr {
+				break
+			}
+			pos++
 		}
+		if dup {
+			continue
+		}
+		uniqueSlice = append(uniqueSlice, nil)
+		copy(uniqueSlice[pos+1:], uniqueSlice[pos:])
+		uniqueSlice[pos] = ch
+	}
+	if len(uniqueSlice) == 0 {
+		g.ArmPark()
+		return -1, false, false, false
+	}
+
+	for i := 0; i < len(uniqueSlice); i++ {
+		uniqueSlice[i].mu.lockChan()
+	}
+
+	chosen = -1
+	n := len(ops)
+	start := selectStartIdx(g, n)
+	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
+		if idx == n {
+			idx = 0
+		}
+		op := &ops[idx]
+		if op.C == nil {
+			continue
+		}
+		if op.Send {
+			sent, closed := op.C.trySendLocked(op.Val, g)
+			if closed {
+				chosen, recvOK, done, sendClosed = idx, false, true, true
+				goto unlock
+			}
+			if sent {
+				chosen, recvOK, done, sendClosed = idx, true, true, false
+				goto unlock
+			}
+		} else {
+			rOK, got := op.C.tryRecvLocked(op.Val, g)
+			if got {
+				chosen, recvOK, done, sendClosed = idx, rOK, true, false
+				goto unlock
+			}
+		}
+	}
+
+	state.claimed = 0
+	state.Chosen = -1
+	state.Status = 0
+	g.ArmPark()
+	for i, idx := 0, start; i < n; i, idx = i+1, idx+1 {
+		if idx == n {
+			idx = 0
+		}
+		op := &ops[idx]
+		w := &waiters[idx]
+		if op.C == nil {
+			w.Ch = nil
+			continue
+		}
+		w.G = g
+		w.Ch = op.C
+		w.Elem = op.Val
+		w.Send = op.Send
+		w.Sel = state
+		w.CaseIndex = idx
+		if op.Send {
+			op.C.sendq.enqueue(w)
+		} else {
+			op.C.recvq.enqueue(w)
+		}
+	}
+
+unlock:
+	for i := len(uniqueSlice) - 1; i >= 0; i-- {
+		uniqueSlice[i].mu.unlock()
 	}
 	return chosen, recvOK, done, sendClosed
 }

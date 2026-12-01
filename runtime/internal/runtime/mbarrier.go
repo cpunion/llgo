@@ -157,7 +157,7 @@ func Typedmemmove(typ *Type, dst, src unsafe.Pointer) {
 	// other goroutine must also be accompanied by a write
 	// barrier, so at worst we've unnecessarily greyed the old
 	// pointer that was in src.
-	c.Memmove(dst, src, typ.Size_)
+	memmoveFast(dst, src, typ.Size_)
 }
 
 // typedSliceCopy keeps only the minimal copy semantics needed by llgo reflect.Copy.

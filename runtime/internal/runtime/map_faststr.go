@@ -22,10 +22,30 @@ func stringStructOf(s *string) *stringStruct {
 }
 
 func memequal(p, q unsafe.Pointer, size uintptr) bool {
-	if size == 0 {
+	if size == 0 || p == q {
 		return true
 	}
-	return c.Memcmp(p, q, size) == 0
+	if size <= 16 {
+		if size >= 8 {
+			return readUnaligned64(p) == readUnaligned64(q) &&
+				readUnaligned64(add(p, size-8)) == readUnaligned64(add(q, size-8))
+		}
+		if size >= 4 {
+			return readUnaligned32(p) == readUnaligned32(q) &&
+				readUnaligned32(add(p, size-4)) == readUnaligned32(add(q, size-4))
+		}
+		if size >= 2 {
+			return *(*byte)(p) == *(*byte)(q) &&
+				*(*byte)(add(p, size-1)) == *(*byte)(add(q, size-1)) &&
+				(size == 2 || *(*byte)(add(p, 1)) == *(*byte)(add(q, 1)))
+		}
+		return *(*byte)(p) == *(*byte)(q)
+	}
+	if readUnaligned64(p) != readUnaligned64(q) ||
+		readUnaligned64(add(p, size-8)) != readUnaligned64(add(q, size-8)) {
+		return false
+	}
+	return c.Memcmp(add(p, 8), add(q, 8), size-16) == 0
 }
 
 func mapaccess1_faststr(t *maptype, h *hmap, ky string) unsafe.Pointer {
@@ -39,9 +59,14 @@ func mapaccess1_faststr(t *maptype, h *hmap, ky string) unsafe.Pointer {
 	if h.B == 0 {
 		// One-bucket table.
 		b := (*bmap)(h.buckets)
+		cnt := uintptr(abi.MapBucketCount)
+		if h.flags&small4 != 0 {
+			cnt = small4BucketCnt
+		}
+		elemBase := dataOffset + cnt*2*goarch.PtrSize
 		if key.len < 32 {
 			// short key, doing lots of comparisons is ok
-			for i, kptr := uintptr(0), b.keys(); i < abi.MapBucketCount; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
 				k := (*stringStruct)(kptr)
 				if k.len != key.len || isEmpty(b.tophash[i]) {
 					if b.tophash[i] == emptyRest {
@@ -49,15 +74,45 @@ func mapaccess1_faststr(t *maptype, h *hmap, ky string) unsafe.Pointer {
 					}
 					continue
 				}
-				if k.str == key.str || memequal(k.str, key.str, uintptr(key.len)) {
-					return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+				if k.str == key.str {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+				}
+				n := uintptr(key.len)
+				if n == 0 {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+				}
+				if *(*byte)(k.str) != *(*byte)(key.str) {
+					continue
+				}
+				if n <= 16 {
+					if n >= 8 {
+						if readUnaligned64(k.str) == readUnaligned64(key.str) &&
+							readUnaligned64(add(k.str, n-8)) == readUnaligned64(add(key.str, n-8)) {
+							return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+						}
+						continue
+					}
+					if n >= 4 {
+						if readUnaligned32(k.str) == readUnaligned32(key.str) &&
+							readUnaligned32(add(k.str, n-4)) == readUnaligned32(add(key.str, n-4)) {
+							return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+						}
+						continue
+					}
+					if n == 1 || (*(*byte)(add(k.str, n-1)) == *(*byte)(add(key.str, n-1)) && (n == 2 || *(*byte)(add(k.str, 1)) == *(*byte)(add(key.str, 1)))) {
+						return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+					}
+					continue
+				}
+				if memequal(k.str, key.str, n) {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
 				}
 			}
 			return unsafe.Pointer(&zeroVal[0])
 		}
 		// long key, try not to do more comparisons than necessary
-		keymaybe := uintptr(abi.MapBucketCount)
-		for i, kptr := uintptr(0), b.keys(); i < abi.MapBucketCount; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+		keymaybe := cnt
+		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
 			k := (*stringStruct)(kptr)
 			if k.len != key.len || isEmpty(b.tophash[i]) {
 				if b.tophash[i] == emptyRest {
@@ -66,7 +121,7 @@ func mapaccess1_faststr(t *maptype, h *hmap, ky string) unsafe.Pointer {
 				continue
 			}
 			if k.str == key.str {
-				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
 			}
 			// check first 4 bytes
 			if *((*[4]byte)(key.str)) != *((*[4]byte)(k.str)) {
@@ -76,16 +131,22 @@ func mapaccess1_faststr(t *maptype, h *hmap, ky string) unsafe.Pointer {
 			if *((*[4]byte)(add(key.str, uintptr(key.len)-4))) != *((*[4]byte)(add(k.str, uintptr(key.len)-4))) {
 				continue
 			}
-			if keymaybe != abi.MapBucketCount {
+			if cnt == small4BucketCnt {
+				if memequal(k.str, key.str, uintptr(key.len)) {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+				}
+				continue
+			}
+			if keymaybe != cnt {
 				// Two keys are potential matches. Use hash to distinguish them.
 				goto dohash
 			}
 			keymaybe = i
 		}
-		if keymaybe != abi.MapBucketCount {
+		if keymaybe != cnt {
 			k := (*stringStruct)(add(unsafe.Pointer(b), dataOffset+keymaybe*2*goarch.PtrSize))
 			if memequal(k.str, key.str, uintptr(key.len)) {
-				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+keymaybe*uintptr(t.ValueSize))
+				return add(unsafe.Pointer(b), elemBase+keymaybe*uintptr(t.ValueSize))
 			}
 		}
 		return unsafe.Pointer(&zeroVal[0])
@@ -111,7 +172,37 @@ dohash:
 			if k.len != key.len || b.tophash[i] != top {
 				continue
 			}
-			if k.str == key.str || memequal(k.str, key.str, uintptr(key.len)) {
+			if k.str == key.str {
+				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+			}
+			n := uintptr(key.len)
+			if n == 0 {
+				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+			}
+			if *(*byte)(k.str) != *(*byte)(key.str) {
+				continue
+			}
+			if n <= 16 {
+				if n >= 8 {
+					if readUnaligned64(k.str) == readUnaligned64(key.str) &&
+						readUnaligned64(add(k.str, n-8)) == readUnaligned64(add(key.str, n-8)) {
+						return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+					}
+					continue
+				}
+				if n >= 4 {
+					if readUnaligned32(k.str) == readUnaligned32(key.str) &&
+						readUnaligned32(add(k.str, n-4)) == readUnaligned32(add(key.str, n-4)) {
+						return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+					}
+					continue
+				}
+				if n == 1 || (*(*byte)(add(k.str, n-1)) == *(*byte)(add(key.str, n-1)) && (n == 2 || *(*byte)(add(k.str, 1)) == *(*byte)(add(key.str, 1)))) {
+					return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+				}
+				continue
+			}
+			if memequal(k.str, key.str, n) {
 				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize))
 			}
 		}
@@ -139,9 +230,14 @@ func mapaccess2_faststr(t *maptype, h *hmap, ky string) (unsafe.Pointer, bool) {
 	if h.B == 0 {
 		// One-bucket table.
 		b := (*bmap)(h.buckets)
+		cnt := uintptr(abi.MapBucketCount)
+		if h.flags&small4 != 0 {
+			cnt = small4BucketCnt
+		}
+		elemBase := dataOffset + cnt*2*goarch.PtrSize
 		if key.len < 32 {
 			// short key, doing lots of comparisons is ok
-			for i, kptr := uintptr(0), b.keys(); i < abi.MapBucketCount; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
 				k := (*stringStruct)(kptr)
 				if k.len != key.len || isEmpty(b.tophash[i]) {
 					if b.tophash[i] == emptyRest {
@@ -149,15 +245,45 @@ func mapaccess2_faststr(t *maptype, h *hmap, ky string) (unsafe.Pointer, bool) {
 					}
 					continue
 				}
-				if k.str == key.str || memequal(k.str, key.str, uintptr(key.len)) {
-					return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize)), true
+				if k.str == key.str {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+				}
+				n := uintptr(key.len)
+				if n == 0 {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+				}
+				if *(*byte)(k.str) != *(*byte)(key.str) {
+					continue
+				}
+				if n <= 16 {
+					if n >= 8 {
+						if readUnaligned64(k.str) == readUnaligned64(key.str) &&
+							readUnaligned64(add(k.str, n-8)) == readUnaligned64(add(key.str, n-8)) {
+							return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+						}
+						continue
+					}
+					if n >= 4 {
+						if readUnaligned32(k.str) == readUnaligned32(key.str) &&
+							readUnaligned32(add(k.str, n-4)) == readUnaligned32(add(key.str, n-4)) {
+							return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+						}
+						continue
+					}
+					if n == 1 || (*(*byte)(add(k.str, n-1)) == *(*byte)(add(key.str, n-1)) && (n == 2 || *(*byte)(add(k.str, 1)) == *(*byte)(add(key.str, 1)))) {
+						return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+					}
+					continue
+				}
+				if memequal(k.str, key.str, n) {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
 				}
 			}
 			return unsafe.Pointer(&zeroVal[0]), false
 		}
 		// long key, try not to do more comparisons than necessary
-		keymaybe := uintptr(abi.MapBucketCount)
-		for i, kptr := uintptr(0), b.keys(); i < abi.MapBucketCount; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+		keymaybe := cnt
+		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
 			k := (*stringStruct)(kptr)
 			if k.len != key.len || isEmpty(b.tophash[i]) {
 				if b.tophash[i] == emptyRest {
@@ -166,7 +292,7 @@ func mapaccess2_faststr(t *maptype, h *hmap, ky string) (unsafe.Pointer, bool) {
 				continue
 			}
 			if k.str == key.str {
-				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+i*uintptr(t.ValueSize)), true
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
 			}
 			// check first 4 bytes
 			if *((*[4]byte)(key.str)) != *((*[4]byte)(k.str)) {
@@ -176,16 +302,22 @@ func mapaccess2_faststr(t *maptype, h *hmap, ky string) (unsafe.Pointer, bool) {
 			if *((*[4]byte)(add(key.str, uintptr(key.len)-4))) != *((*[4]byte)(add(k.str, uintptr(key.len)-4))) {
 				continue
 			}
-			if keymaybe != abi.MapBucketCount {
+			if cnt == small4BucketCnt {
+				if memequal(k.str, key.str, uintptr(key.len)) {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+				}
+				continue
+			}
+			if keymaybe != cnt {
 				// Two keys are potential matches. Use hash to distinguish them.
 				goto dohash
 			}
 			keymaybe = i
 		}
-		if keymaybe != abi.MapBucketCount {
+		if keymaybe != cnt {
 			k := (*stringStruct)(add(unsafe.Pointer(b), dataOffset+keymaybe*2*goarch.PtrSize))
 			if memequal(k.str, key.str, uintptr(key.len)) {
-				return add(unsafe.Pointer(b), dataOffset+abi.MapBucketCount*2*goarch.PtrSize+keymaybe*uintptr(t.ValueSize)), true
+				return add(unsafe.Pointer(b), elemBase+keymaybe*uintptr(t.ValueSize)), true
 			}
 		}
 		return unsafe.Pointer(&zeroVal[0]), false
@@ -238,14 +370,93 @@ func mapassign_faststr(t *maptype, h *hmap, s string) unsafe.Pointer {
 		fatal("concurrent map writes")
 	}
 	key := stringStructOf(&s)
-	hash := strhash(noescape(unsafe.Pointer(&s)), uintptr(h.hash0))
-
-	// Set hashWriting after calling t.hasher for consistency with mapassign.
 	h.flags ^= hashWriting
 
 	if h.buckets == nil {
+		if small4Eligible(t) {
+			b := (*bmap)(AllocU(small4BucketSize(t)))
+			h.buckets = unsafe.Pointer(b)
+			h.flags |= small4
+			b.tophash[0] = minTopHash
+			*((*stringStruct)(add(unsafe.Pointer(b), dataOffset))) = *key
+			h.count = 1
+			elem := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*2*goarch.PtrSize)
+			if h.flags&hashWriting == 0 {
+				fatal("concurrent map writes")
+			}
+			h.flags &^= hashWriting
+			return elem
+		}
 		h.buckets = newobject(t.Bucket) // newarray(t.bucket, 1)
 	}
+	if h.flags&small4 != 0 {
+		b := (*bmap)(h.buckets)
+		inserti := uintptr(small4BucketCnt)
+		for i := uintptr(0); i < small4BucketCnt; i++ {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if inserti == small4BucketCnt {
+					inserti = i
+				}
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := (*stringStruct)(add(unsafe.Pointer(b), dataOffset+i*2*goarch.PtrSize))
+			if k.len != key.len {
+				continue
+			}
+			if k.str != key.str {
+				n := uintptr(key.len)
+				if n != 0 {
+					if *(*byte)(k.str) != *(*byte)(key.str) {
+						continue
+					}
+					if n <= 16 {
+						if n >= 8 {
+							if readUnaligned64(k.str) != readUnaligned64(key.str) ||
+								readUnaligned64(add(k.str, n-8)) != readUnaligned64(add(key.str, n-8)) {
+								continue
+							}
+						} else if n >= 4 {
+							if readUnaligned32(k.str) != readUnaligned32(key.str) ||
+								readUnaligned32(add(k.str, n-4)) != readUnaligned32(add(key.str, n-4)) {
+								continue
+							}
+						} else if n >= 2 {
+							if *(*byte)(add(k.str, n-1)) != *(*byte)(add(key.str, n-1)) ||
+								(n == 3 && *(*byte)(add(k.str, 1)) != *(*byte)(add(key.str, 1))) {
+								continue
+							}
+						}
+					} else if !memequal(k.str, key.str, n) {
+						continue
+					}
+				}
+			}
+			k.str = key.str
+			elem := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+			if h.flags&hashWriting == 0 {
+				fatal("concurrent map writes")
+			}
+			h.flags &^= hashWriting
+			return elem
+		}
+		if inserti != small4BucketCnt {
+			b.tophash[inserti] = minTopHash
+			*((*stringStruct)(add(unsafe.Pointer(b), dataOffset+inserti*2*goarch.PtrSize))) = *key
+			h.count++
+			elem := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*2*goarch.PtrSize+inserti*uintptr(t.ValueSize))
+			if h.flags&hashWriting == 0 {
+				fatal("concurrent map writes")
+			}
+			h.flags &^= hashWriting
+			return elem
+		}
+		promoteSmall4(t, h)
+	}
+	hash := strhash(noescape(unsafe.Pointer(&s)), uintptr(h.hash0))
 
 again:
 	bucket := hash & bucketMask(h.B)
@@ -276,8 +487,33 @@ bucketloop:
 			if k.len != key.len {
 				continue
 			}
-			if k.str != key.str && !memequal(k.str, key.str, uintptr(key.len)) {
-				continue
+			if k.str != key.str {
+				n := uintptr(key.len)
+				if n != 0 {
+					if *(*byte)(k.str) != *(*byte)(key.str) {
+						continue
+					}
+					if n <= 16 {
+						if n >= 8 {
+							if readUnaligned64(k.str) != readUnaligned64(key.str) ||
+								readUnaligned64(add(k.str, n-8)) != readUnaligned64(add(key.str, n-8)) {
+								continue
+							}
+						} else if n >= 4 {
+							if readUnaligned32(k.str) != readUnaligned32(key.str) ||
+								readUnaligned32(add(k.str, n-4)) != readUnaligned32(add(key.str, n-4)) {
+								continue
+							}
+						} else if n >= 2 {
+							if *(*byte)(add(k.str, n-1)) != *(*byte)(add(key.str, n-1)) ||
+								(n == 3 && *(*byte)(add(k.str, 1)) != *(*byte)(add(key.str, 1))) {
+								continue
+							}
+						}
+					} else if !memequal(k.str, key.str, n) {
+						continue
+					}
+				}
 			}
 			// already have a mapping for key. Update it.
 			inserti = i
@@ -333,11 +569,84 @@ func mapdelete_faststr(t *maptype, h *hmap, ky string) {
 	}
 
 	key := stringStructOf(&ky)
-	hash := strhash(noescape(unsafe.Pointer(&ky)), uintptr(h.hash0))
-
-	// Set hashWriting after calling t.hasher for consistency with mapdelete
 	h.flags ^= hashWriting
 
+	if h.flags&small4 != 0 {
+		b := (*bmap)(h.buckets)
+		for i, kptr := uintptr(0), b.keys(); i < small4BucketCnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := (*stringStruct)(kptr)
+			if k.len != key.len {
+				continue
+			}
+			if k.str != key.str {
+				n := uintptr(key.len)
+				if n != 0 {
+					if *(*byte)(k.str) != *(*byte)(key.str) {
+						continue
+					}
+					if n <= 16 {
+						if n >= 8 {
+							if readUnaligned64(k.str) != readUnaligned64(key.str) ||
+								readUnaligned64(add(k.str, n-8)) != readUnaligned64(add(key.str, n-8)) {
+								continue
+							}
+						} else if n >= 4 {
+							if readUnaligned32(k.str) != readUnaligned32(key.str) ||
+								readUnaligned32(add(k.str, n-4)) != readUnaligned32(add(key.str, n-4)) {
+								continue
+							}
+						} else if n >= 2 {
+							if *(*byte)(add(k.str, n-1)) != *(*byte)(add(key.str, n-1)) ||
+								(n == 3 && *(*byte)(add(k.str, 1)) != *(*byte)(add(key.str, 1))) {
+								continue
+							}
+						}
+					} else if !memequal(k.str, key.str, n) {
+						continue
+					}
+				}
+			}
+			k.str = nil
+			e := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*2*goarch.PtrSize+i*uintptr(t.ValueSize))
+			if t.Elem.Pointers() {
+				memclrHasPointers(e, t.Elem.Size_)
+			} else {
+				memclrNoHeapPointers(e, t.Elem.Size_)
+			}
+			b.tophash[i] = emptyOne
+			if i == small4BucketCnt-1 || b.tophash[i+1] == emptyRest {
+				for {
+					b.tophash[i] = emptyRest
+					if i == 0 {
+						break
+					}
+					i--
+					if b.tophash[i] != emptyOne {
+						break
+					}
+				}
+			}
+			h.count--
+			if h.count == 0 {
+				h.hash0 = fastrand()
+			}
+			break
+		}
+		if h.flags&hashWriting == 0 {
+			fatal("concurrent map writes")
+		}
+		h.flags &^= hashWriting
+		return
+	}
+
+	hash := strhash(noescape(unsafe.Pointer(&ky)), uintptr(h.hash0))
 	bucket := hash & bucketMask(h.B)
 	if h.growing() {
 		growWork_faststr(t, h, bucket)
@@ -352,8 +661,33 @@ search:
 			if k.len != key.len || b.tophash[i] != top {
 				continue
 			}
-			if k.str != key.str && !memequal(k.str, key.str, uintptr(key.len)) {
-				continue
+			if k.str != key.str {
+				n := uintptr(key.len)
+				if n != 0 {
+					if *(*byte)(k.str) != *(*byte)(key.str) {
+						continue
+					}
+					if n <= 16 {
+						if n >= 8 {
+							if readUnaligned64(k.str) != readUnaligned64(key.str) ||
+								readUnaligned64(add(k.str, n-8)) != readUnaligned64(add(key.str, n-8)) {
+								continue
+							}
+						} else if n >= 4 {
+							if readUnaligned32(k.str) != readUnaligned32(key.str) ||
+								readUnaligned32(add(k.str, n-4)) != readUnaligned32(add(key.str, n-4)) {
+								continue
+							}
+						} else if n >= 2 {
+							if *(*byte)(add(k.str, n-1)) != *(*byte)(add(key.str, n-1)) ||
+								(n == 3 && *(*byte)(add(k.str, 1)) != *(*byte)(add(key.str, 1))) {
+								continue
+							}
+						}
+					} else if !memequal(k.str, key.str, n) {
+						continue
+					}
+				}
 			}
 			// Clear key's pointer.
 			k.str = nil

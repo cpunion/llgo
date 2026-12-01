@@ -78,6 +78,10 @@ const (
 	_ = uint(unsafe.Offsetof(G{}.Preempt))
 	_ = uint(8 - unsafe.Offsetof(G{}.SlabCur))
 	_ = uint(unsafe.Offsetof(G{}.SlabCur) - 8)
+	_ = uint(unsafe.Offsetof(G{}.PendingRecover) - (8 + 3*unsafe.Sizeof(uintptr(0))))
+	_ = uint((8 + 3*unsafe.Sizeof(uintptr(0))) - unsafe.Offsetof(G{}.PendingRecover))
+	_ = uint(unsafe.Offsetof(G{}.HasPanicState) - (8 + 3*unsafe.Sizeof(uintptr(0)) + 1))
+	_ = uint((8 + 3*unsafe.Sizeof(uintptr(0)) + 1) - unsafe.Offsetof(G{}.HasPanicState))
 )
 
 // G holds all per-goroutine execution state. Hot fields checked by compiled
@@ -94,11 +98,11 @@ type G struct {
 	SlabEnd        uintptr        // offset 16: end address of current arena slab (uintptr avoids past-end GC retention)
 	FaultJmp       unsafe.Pointer // offset 24: active sigjmp_buf* when PanicOnFault != 0 inside a recovering frame
 	PendingRecover uint8          // offset 32 (8+3*ptrSize): 1 while a direct deferred call has not yet entered a frame
+	HasPanicState  uint8          // offset 33 (8+3*ptrSize+1): 1 once g.panicState != nil
 	IsMain         bool
 	yielded        bool
-	Status         uint8 // GRunnable / GRunning / GWaiting / GDead
-	inSyscall      uint8 // 1 if this G owns p.inSyscall==1 (prevents comp-M ExitSyscall deadlock)
-	fairYield      bool
+	Status         uint8  // GRunnable / GRunning / GWaiting / GDead
+	inSyscall      uint8  // 1 if this G owns p.inSyscall==1 (prevents comp-M ExitSyscall deadlock)
 	ovfDepth       uint16 // current overflow slab chain depth (triggers trampoline unwind on deep recursion)
 
 	// Per-G overflow slab stack (nil while frames fit inside inlineBuf).
@@ -124,7 +128,8 @@ type G struct {
 	curP       *P     // P currently running this G (nil when not running)
 	parkState  uint32 // atomic parkNone/parkArmed/parked/parkWoken
 	ovfNextCap uint16 // next overflow slab size (capped at DefaultMaxSlab)
-	inlineTop  uint16 // saved byte offset inside inlineBuf while on an overflow slab
+	inlineTop  uint8  // saved byte offset inside inlineBuf while on an overflow slab (<= 216)
+	fairYield  bool
 
 	// Embedded inline base slab (208-216 usable 16-byte-aligned bytes; total
 	// sizeof(G) <= 384 bytes) so small goroutines require zero extra allocations.
@@ -135,6 +140,7 @@ type G struct {
 func (g *G) ensurePanicState() *gPanicState {
 	if g.panicState == nil {
 		g.panicState = &gPanicState{}
+		g.HasPanicState = 1
 	}
 	return g.panicState
 }

@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/runtime/abi"
+	"github.com/xgo-dev/llgo/runtime/internal/runtime/goarch"
 )
 
 // Map represents a Go map.
@@ -111,12 +112,127 @@ func MapDeleteFast64(t *maptype, h *hmap, key uint64) {
 	mapdelete_fast64(t, h, key)
 }
 
-func MapAccess1FastStr(t *maptype, h *hmap, key string) unsafe.Pointer {
-	return mapaccess1_faststr(t, h, key)
+func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, cnt uintptr) (unsafe.Pointer, bool) {
+	elemBase := dataOffset + cnt*2*goarch.PtrSize
+	if n >= 8 {
+		tailOff := n - 8
+		kw0 := readUnaligned64(kstr)
+		kw1 := readUnaligned64(add(kstr, tailOff))
+		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := (*stringStruct)(kptr)
+			if uintptr(k.len) != n {
+				continue
+			}
+			ks := k.str
+			if ks == kstr || (readUnaligned64(ks) == kw0 && readUnaligned64(add(ks, tailOff)) == kw1) {
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+			}
+		}
+		return unsafe.Pointer(&zeroVal[0]), false
+	}
+	if n >= 4 {
+		tailOff := n - 4
+		kw0 := readUnaligned32(kstr)
+		kw1 := readUnaligned32(add(kstr, tailOff))
+		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := (*stringStruct)(kptr)
+			if uintptr(k.len) != n {
+				continue
+			}
+			ks := k.str
+			if ks == kstr || (readUnaligned32(ks) == kw0 && readUnaligned32(add(ks, tailOff)) == kw1) {
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+			}
+		}
+		return unsafe.Pointer(&zeroVal[0]), false
+	}
+	if n > 0 {
+		lastOff := n - 1
+		midOff := n >> 1
+		kb0 := *(*byte)(kstr)
+		kbLast := *(*byte)(add(kstr, lastOff))
+		kbMid := *(*byte)(add(kstr, midOff))
+		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			top := b.tophash[i]
+			if top < minTopHash {
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := (*stringStruct)(kptr)
+			if uintptr(k.len) != n {
+				continue
+			}
+			ks := k.str
+			if ks == kstr || (*(*byte)(ks) == kb0 && *(*byte)(add(ks, lastOff)) == kbLast && *(*byte)(add(ks, midOff)) == kbMid) {
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+			}
+		}
+		return unsafe.Pointer(&zeroVal[0]), false
+	}
+	for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+		top := b.tophash[i]
+		if top < minTopHash {
+			if top == emptyRest {
+				break
+			}
+			continue
+		}
+		if (*stringStruct)(kptr).len == 0 {
+			return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+		}
+	}
+	return unsafe.Pointer(&zeroVal[0]), false
 }
 
-func MapAccess2FastStr(t *maptype, h *hmap, key string) (unsafe.Pointer, bool) {
-	return mapaccess2_faststr(t, h, key)
+func MapAccess1FastStr(t *maptype, h *hmap, ky string) unsafe.Pointer {
+	if h == nil || h.count == 0 {
+		return unsafe.Pointer(&zeroVal[0])
+	}
+	if h.flags&hashWriting == 0 && h.B == 0 {
+		key := stringStructOf(&ky)
+		if uintptr(key.len) <= 16 {
+			cnt := uintptr(abi.MapBucketCount)
+			if h.flags&small4 != 0 {
+				cnt = small4BucketCnt
+			}
+			v, _ := mapaccessSmallFastStr(t, (*bmap)(h.buckets), key.str, uintptr(key.len), cnt)
+			return v
+		}
+	}
+	return mapaccess1_faststr(t, h, ky)
+}
+
+func MapAccess2FastStr(t *maptype, h *hmap, ky string) (unsafe.Pointer, bool) {
+	if h == nil || h.count == 0 {
+		return unsafe.Pointer(&zeroVal[0]), false
+	}
+	if h.flags&hashWriting == 0 && h.B == 0 {
+		key := stringStructOf(&ky)
+		if uintptr(key.len) <= 16 {
+			cnt := uintptr(abi.MapBucketCount)
+			if h.flags&small4 != 0 {
+				cnt = small4BucketCnt
+			}
+			return mapaccessSmallFastStr(t, (*bmap)(h.buckets), key.str, uintptr(key.len), cnt)
+		}
+	}
+	return mapaccess2_faststr(t, h, ky)
 }
 
 func MapAssignFastStr(t *maptype, h *hmap, key string) unsafe.Pointer {
@@ -143,6 +259,57 @@ type llgoMapIter struct {
 type MapIter = llgoMapIter
 
 func InitMapIter(t *maptype, h *hmap, it *llgoMapIter) *llgoMapIter {
+	if h == nil || h.count == 0 {
+		it.h = nil
+		it.key = nil
+		it.elem = nil
+		it.ready = true
+		return it
+	}
+	if h.flags&small4 != 0 {
+		it.key = nil
+		it.elem = nil
+		it.t = t
+		it.h = h
+		it.buckets = h.buckets
+		it.bptr = (*bmap)(h.buckets)
+		it.overflow = nil
+		it.oldoverflow = nil
+		it.startBucket = 0
+		it.offset = uint8(fastrand()) & (small4BucketCnt - 1)
+		it.wrapped = false
+		it.B = small4IterB
+		it.i = 0
+		it.bucket = 0
+		it.checkBucket = noCheck
+		if old := h.flags; old&(iterator|oldIterator) != iterator|oldIterator {
+			atomicOr8(&h.flags, iterator|oldIterator)
+		}
+		it.ready = false
+		return it
+	}
+	if h.B == 0 && h.oldbuckets == nil && t.Bucket.PtrBytes != 0 {
+		it.key = nil
+		it.elem = nil
+		it.t = t
+		it.h = h
+		it.buckets = h.buckets
+		it.bptr = (*bmap)(h.buckets)
+		it.overflow = nil
+		it.oldoverflow = nil
+		it.startBucket = 0
+		it.offset = uint8(fastrand()) & (bucketCnt - 1)
+		it.wrapped = false
+		it.B = 0
+		it.i = 0
+		it.bucket = 0
+		it.checkBucket = noCheck
+		if old := h.flags; old&(iterator|oldIterator) != iterator|oldIterator {
+			atomicOr8(&h.flags, iterator|oldIterator)
+		}
+		it.ready = false
+		return it
+	}
 	*it = llgoMapIter{}
 	mapiterinit(t, h, &it.hiter)
 	it.ready = true
@@ -157,12 +324,68 @@ func NewMapIter(t *maptype, h *hmap) *llgoMapIter {
 }
 
 func MapIterNext(it *llgoMapIter) (ok bool, k unsafe.Pointer, v unsafe.Pointer) {
-	if it.h == nil || it.h.count == 0 {
+	h := it.h
+	if h == nil || h.count == 0 {
 		it.key = nil
 		it.elem = nil
 		return
 	}
 	if !it.ready {
+		b := it.bptr
+		if b != nil && it.checkBucket == noCheck && h.flags&hashWriting == 0 {
+			t := it.t
+			off := it.offset
+			if it.B == small4IterB {
+				if it.buckets == h.buckets {
+					for i := it.i; i < small4BucketCnt; i++ {
+						offi := (i + off) & (small4BucketCnt - 1)
+						if isEmpty(b.tophash[offi]) {
+							continue
+						}
+						kp := add(unsafe.Pointer(b), dataOffset+uintptr(offi)*uintptr(t.KeySize))
+						ep := add(unsafe.Pointer(b), dataOffset+small4BucketCnt*uintptr(t.KeySize)+uintptr(offi)*uintptr(t.ValueSize))
+						it.i = i + 1
+						it.key = kp
+						it.elem = ep
+						return true, kp, ep
+					}
+					it.i = small4BucketCnt
+					it.key = nil
+					it.elem = nil
+					return
+				}
+			} else {
+				for i := it.i; i < bucketCnt; i++ {
+					offi := (i + off) & (bucketCnt - 1)
+					top := b.tophash[offi]
+					if top < minTopHash {
+						if top == evacuatedX || top == evacuatedY {
+							break
+						}
+						continue
+					}
+					kp := add(unsafe.Pointer(b), dataOffset+uintptr(offi)*uintptr(t.KeySize))
+					if t.Flags&1 != 0 {
+						kp = *((*unsafe.Pointer)(kp))
+					}
+					ep := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+uintptr(offi)*uintptr(t.ValueSize))
+					if t.Flags&2 != 0 {
+						ep = *((*unsafe.Pointer)(ep))
+					}
+					it.i = i + 1
+					it.key = kp
+					it.elem = ep
+					return true, kp, ep
+				}
+				if it.B == 0 && b.overflow(t) == nil && it.buckets == h.buckets {
+					it.i = bucketCnt
+					it.bptr = nil
+					it.key = nil
+					it.elem = nil
+					return
+				}
+			}
+		}
 		mapiternext(&it.hiter)
 		it.ready = true
 	}

@@ -345,7 +345,7 @@ func (g *G) InitInlineArena() {
 	g.ovfCur = nil
 	g.ovfDepth = 0
 	g.ovfNextCap = 2048
-	g.inlineTop = uint16(startOff)
+	g.inlineTop = uint8(startOff)
 	g.SlabCur = start
 	g.SlabEnd = endAddr
 }
@@ -375,7 +375,7 @@ func (g *G) AllocFrameSlow(size, align uintptr, allocFn func(uintptr) unsafe.Poi
 	}
 	if g.ovfCur == nil {
 		baseAddr := uintptr(unsafe.Pointer(&g.inlineBuf[0]))
-		g.inlineTop = uint16(uintptr(g.SlabCur) - baseAddr)
+		g.inlineTop = uint8(uintptr(g.SlabCur) - baseAddr)
 	} else {
 		g.ovfCur.top = uintptr(g.SlabCur) - uintptr(g.ovfCur.base)
 	}
@@ -388,8 +388,8 @@ func (g *G) AllocFrameSlow(size, align uintptr, allocFn func(uintptr) unsafe.Poi
 		s = sp
 	} else {
 		slabCap := uintptr(g.ovfNextCap)
-		if slabCap < 2048 {
-			slabCap = 2048
+		if slabCap < 8192 {
+			slabCap = 8192
 		}
 		if need > slabCap {
 			slabCap = alignUp(need, 64)
@@ -541,7 +541,7 @@ func (g *G) FreeSuspFrame(ptr unsafe.Pointer, size uintptr, savedCur unsafe.Poin
 	if savedAddr >= uintptr(start) && savedAddr <= endAddr {
 		g.SlabCur = savedCur
 		g.SlabEnd = endAddr
-		g.inlineTop = uint16(savedAddr - uintptr(base))
+		g.inlineTop = uint8(savedAddr - uintptr(base))
 	}
 }
 
@@ -588,7 +588,7 @@ func (g *G) popOvfSlab(freeFn func(unsafe.Pointer)) {
 // GC_malloc calls, while never inflating 100k parked-G memory.
 func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
 	var keptSpare *arenaSlab
-	if keepInline && g.ovfSpare != nil && g.ovfSpare.cap <= 4096 {
+	if keepInline && g.ovfSpare != nil && g.ovfSpare.cap <= 8192 {
 		keptSpare = g.ovfSpare
 		g.ovfSpare = nil
 	} else if sp := g.ovfSpare; sp != nil {
@@ -611,7 +611,7 @@ func (g *G) ResetArena(keepInline bool, freeFn func(unsafe.Pointer)) {
 		g.ovfCur = s.prev
 		s.prev = nil
 		s.top = uintptr(s.start) - uintptr(s.base)
-		if keepInline && s.cap <= 4096 && (keptSpare == nil || s.cap > keptSpare.cap) {
+		if keepInline && s.cap <= 8192 && (keptSpare == nil || s.cap > keptSpare.cap) {
 			if keptSpare != nil {
 				if freeFn != nil && keptSpare.backing == nil {
 					freeFn(keptSpare.base)

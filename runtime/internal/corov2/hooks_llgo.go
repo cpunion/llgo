@@ -8,6 +8,59 @@ import "unsafe"
 // inlines SendStart/RecvStart/SelectStart/PushSuspendFrame/ArmRecover without
 // a cross-package trampoline call from runtime/internal/runtime.
 
+// directCurrentG holds the current *G pointer in native TLS for zero-call
+// binding in execG and compiler-emitted __llgo_coro_current_g lookups.
+//
+//llgointernal:tls
+var directCurrentG uintptr
+
+//go:linkname llgoCoroResumeDirect __llgo_coro_resume
+func llgoCoroResumeDirect(hdl unsafe.Pointer)
+
+//go:linkname llgoCoroBindPDirect __llgo_coro_bind_p
+func llgoCoroBindPDirect(pidPlus1 int32)
+
+//go:linkname coroV2CurrentGHook __llgo_coro_current_g
+func coroV2CurrentGHook() unsafe.Pointer {
+	return unsafe.Pointer(directCurrentG)
+}
+
+// DirectCurrentGPtr returns the current goroutine pointer from native TLS.
+func DirectCurrentGPtr() unsafe.Pointer {
+	return unsafe.Pointer(directCurrentG)
+}
+
+// SetDirectCurrentG updates the native TLS current-G slot (used by traceback).
+func SetDirectCurrentG(gp *G) *G {
+	old := (*G)(unsafe.Pointer(directCurrentG))
+	directCurrentG = uintptr(unsafe.Pointer(gp))
+	return old
+}
+
+func directBindG(g *G) {
+	directCurrentG = uintptr(unsafe.Pointer(g))
+}
+
+func directCurrentGSlot() *uintptr {
+	return &directCurrentG
+}
+
+func directCurrentGP() *G {
+	return (*G)(unsafe.Pointer(directCurrentG))
+}
+
+func directBindP(pid int32) {
+	if pid >= 0 {
+		llgoCoroBindPDirect(pid + 1)
+	} else {
+		llgoCoroBindPDirect(0)
+	}
+}
+
+func directResume(hdl unsafe.Pointer) {
+	llgoCoroResumeDirect(hdl)
+}
+
 //go:linkname coroV2FreeHook __llgo_coro_free
 func coroV2FreeHook(gp, ptr unsafe.Pointer, size uintptr) {
 	if gp == nil {
@@ -78,7 +131,7 @@ func coroV2ChanSendStartHook(gp, chPtr, valPtr, waiterPtr unsafe.Pointer) int32 
 	g := (*G)(gp)
 	ch := (*Chan)(chPtr)
 	if ch != nil && g != nil && g.Sched != nil && g.Sched.multiG == 0 {
-		if !ch.closed && ch.recvq.first == nil && ch.qcount < ch.dataqsiz {
+		if ch.closed == 0 && ch.recvq.first == nil && int(ch.qcount) < ch.dataqsiz {
 			es := ch.elemsize
 			if es == 8 {
 				*(*uint64)(unsafe.Add(ch.buf, uintptr(ch.sendx)*8)) = *(*uint64)(valPtr)

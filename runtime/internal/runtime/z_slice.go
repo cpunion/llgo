@@ -95,7 +95,7 @@ func SliceAppend(src Slice, data unsafe.Pointer, num, etSize int) Slice {
 	if etSize == 0 {
 		return src
 	}
-	c.Memcpy(c.Advance(src.data, oldLen*etSize), data, uintptr(num*etSize))
+	memmoveFast(c.Advance(src.data, oldLen*etSize), data, uintptr(num*etSize))
 	return src
 }
 
@@ -117,14 +117,14 @@ func SliceAppendAtomic(src Slice, data unsafe.Pointer, num, etSize int) Slice {
 		p := AllocAtomicU(mem)
 		oldBytes := uintptr(oldLen) * uintptr(etSize)
 		if oldBytes != 0 {
-			c.Memcpy(p, src.data, oldBytes)
+			memmoveFast(p, src.data, oldBytes)
 		}
 		addBytes := uintptr(num) * uintptr(etSize)
 		if addBytes != 0 {
-			c.Memcpy(unsafe.Add(p, oldBytes), data, addBytes)
+			memmoveFast(unsafe.Add(p, oldBytes), data, addBytes)
 		}
 		if tailStart := oldBytes + addBytes; mem > tailStart {
-			c.Memset(unsafe.Add(p, tailStart), 0, mem-tailStart)
+			memzeroFast(unsafe.Add(p, tailStart), mem-tailStart)
 		}
 		src.data = p
 		src.cap = newCap
@@ -133,7 +133,7 @@ func SliceAppendAtomic(src Slice, data unsafe.Pointer, num, etSize int) Slice {
 	}
 	src.len = newLen
 	if etSize != 0 && num != 0 {
-		c.Memcpy(unsafe.Add(src.data, uintptr(oldLen)*uintptr(etSize)), data, uintptr(num)*uintptr(etSize))
+		memmoveFast(unsafe.Add(src.data, uintptr(oldLen)*uintptr(etSize)), data, uintptr(num)*uintptr(etSize))
 	}
 	return src
 }

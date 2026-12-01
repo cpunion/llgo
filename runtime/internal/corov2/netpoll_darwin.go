@@ -14,6 +14,7 @@ import (
 const (
 	kqEvAdd      uint16 = 0x0001
 	kqEvDelete   uint16 = 0x0002
+	kqEvOneshot  uint16 = 0x0010
 	kqEvClear    uint16 = 0x0020
 	kqEvError    uint16 = 0x4000
 	kqEvEOF      uint16 = 0x8000
@@ -33,7 +34,7 @@ type osNetpoll struct {
 	kq          c.Int
 	wakePending uint32 // atomic
 	ts          ct.Timespec
-	events      [64]csyscall.Kevent_t
+	events      [128]csyscall.Kevent_t
 }
 
 func (o *osNetpoll) init() int {
@@ -68,22 +69,18 @@ func (o *osNetpoll) isInternalFD(fd uintptr) bool {
 }
 
 func (o *osNetpoll) open(fd uintptr, pd *PollDesc) int {
-	var ev [2]csyscall.Kevent_t
-	udata := (*byte)(unsafe.Pointer(pd))
-	ev[0] = csyscall.Kevent_t{
+	// Register EVFILT_READ eagerly; EVFILT_WRITE is registered lazily on the
+	// first write EAGAIN/EINPROGRESS in armWrite so sockets that never block
+	// on write avoid spurious EVFILT_WRITE notifications on every peer read.
+	var ev csyscall.Kevent_t
+	ev = csyscall.Kevent_t{
 		Ident:  uint64(fd),
 		Filter: kqEvfiltRead,
 		Flags:  kqEvAdd | kqEvClear,
-		Udata:  udata,
-	}
-	ev[1] = csyscall.Kevent_t{
-		Ident:  uint64(fd),
-		Filter: kqEvfiltWr,
-		Flags:  kqEvAdd | kqEvClear,
-		Udata:  udata,
+		Udata:  (*byte)(unsafe.Pointer(pd)),
 	}
 	for {
-		if c_kevent(o.kq, &ev[0], 2, nil, 0, nil) >= 0 {
+		if c_kevent(o.kq, &ev, 1, nil, 0, nil) >= 0 {
 			return 0
 		}
 		errno := int(cliteos.Errno())
@@ -94,19 +91,40 @@ func (o *osNetpoll) open(fd uintptr, pd *PollDesc) int {
 	}
 }
 
-func (o *osNetpoll) close(fd uintptr) {
+func (o *osNetpoll) armWrite(fd uintptr, pd *PollDesc) {
+	ev := csyscall.Kevent_t{
+		Ident:  uint64(fd),
+		Filter: kqEvfiltWr,
+		Flags:  kqEvAdd | kqEvOneshot,
+		Udata:  (*byte)(unsafe.Pointer(pd)),
+	}
+	for {
+		if c_kevent(o.kq, &ev, 1, nil, 0, nil) >= 0 {
+			return
+		}
+		if int(cliteos.Errno()) != int(csyscall.EINTR) {
+			return
+		}
+	}
+}
+
+func (o *osNetpoll) close(fd uintptr, writeArmed bool) {
 	var ev [2]csyscall.Kevent_t
 	ev[0] = csyscall.Kevent_t{
 		Ident:  uint64(fd),
 		Filter: kqEvfiltRead,
 		Flags:  kqEvDelete,
 	}
-	ev[1] = csyscall.Kevent_t{
-		Ident:  uint64(fd),
-		Filter: kqEvfiltWr,
-		Flags:  kqEvDelete,
+	n := c.Int(1)
+	if writeArmed {
+		ev[1] = csyscall.Kevent_t{
+			Ident:  uint64(fd),
+			Filter: kqEvfiltWr,
+			Flags:  kqEvDelete,
+		}
+		n = 2
 	}
-	_ = c_kevent(o.kq, &ev[0], 2, nil, 0, nil)
+	_ = c_kevent(o.kq, &ev[0], n, nil, 0, nil)
 }
 
 func (o *osNetpoll) wake() {
@@ -176,6 +194,7 @@ retry:
 				wakeW = true
 			}
 		} else if ev.Filter == kqEvfiltWr {
+			atomicStoreU32(&pd.writeArmed, 0)
 			wakeW = true
 			if ev.Flags&(kqEvEOF|kqEvError) != 0 {
 				wakeR = true

@@ -14,11 +14,20 @@ func CoroV2DarwinSyscall3(fn, a1, a2, a3 uintptr) (r1, r2, err uintptr) {
 	if sched == nil {
 		return darwinSyscall3(fn, a1, a2, a3)
 	}
-	// This call returns on the same native thread. Keep the original G
-	// even if a compensation worker takes its P during the syscall.
-	g := coroV2CurrentG()
-	sched.EnterSyscall(g)
+	// Resolve TLS slot once and unbind PID before publishing p.inSyscall=1 so
+	// a compensation M can never observe overlapping P ownership.
+	pidPtr := &currentCoroPIDPlus1
+	savedPID := *pidPtr
+	*pidPtr = 0
+	g, entered := sched.EnterSyscallDirect()
+	if !entered {
+		*pidPtr = savedPID
+	}
 	r1, r2, err = darwinSyscall3(fn, a1, a2, a3)
-	sched.ExitSyscall(g)
+	if entered {
+		if pid := sched.ExitSyscallDirect(g); pid >= 0 {
+			*pidPtr = pid + 1
+		}
+	}
 	return
 }

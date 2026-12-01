@@ -22,8 +22,9 @@ const (
 // pooled indefinitely in Netpoller.cache so concurrent kernel events can never
 // dereference freed memory.
 type PollDesc struct {
-	fd      int32
-	closing uint32 // atomic: 1 once closing/unblocked
+	fd         int32
+	closing    uint32 // atomic: 1 once closing/unblocked
+	writeArmed uint32 // atomic: 1 once EVFILT_WRITE has been lazily armed on Darwin
 
 	rg uintptr // atomic: pdNil, pdReady, pdWait, or *G
 	wg uintptr // atomic: pdNil, pdReady, pdWait, or *G
@@ -124,6 +125,7 @@ func (np *Netpoller) allocDesc(fd int32) *PollDesc {
 	pd.mu.lock()
 	pd.fd = fd
 	atomicStoreU32(&pd.closing, 0)
+	atomicStoreU32(&pd.writeArmed, 0)
 	atomicStoreUptr(&pd.rg, pdNil)
 	atomicStoreUptr(&pd.wg, pdNil)
 	pd.rseq++
@@ -170,10 +172,11 @@ func (np *Netpoller) Close(pd *PollDesc) {
 	np.sched.StopTimer(&pd.rt)
 	np.sched.StopTimer(&pd.wt)
 	fd := pd.fd
+	writeArmed := atomicLoadU32(&pd.writeArmed) != 0
 	pd.mu.unlock()
 
 	if atomicLoadU32(&np.inited) == 2 {
-		np.os.close(uintptr(fd))
+		np.os.close(uintptr(fd), writeArmed)
 	}
 	np.unblockWaiters(pd)
 	atomicAddI64(&np.openCount, -1)
@@ -250,6 +253,18 @@ func (np *Netpoller) WaitStart(pd *PollDesc, mode int, g *G) (err int, needPark 
 	gpp := &pd.rg
 	if mode == 'w' {
 		gpp = &pd.wg
+		if atomicLoadU32(&pd.writeArmed) == 0 {
+			pd.mu.lock()
+			if atomicLoadU32(&pd.closing) != 0 {
+				pd.mu.unlock()
+				return PollErrClosing, false
+			}
+			if atomicLoadU32(&pd.writeArmed) == 0 {
+				np.os.armWrite(uintptr(pd.fd), pd)
+				atomicStoreU32(&pd.writeArmed, 1)
+			}
+			pd.mu.unlock()
+		}
 	}
 
 	// Fast path: consume already-arrived readiness notification or reserve pdWait.
@@ -334,14 +349,14 @@ func (np *Netpoller) WaitCanceled(pd *PollDesc, mode int, g *G) bool {
 	return true
 }
 
-func netpollReadDeadlineCB(arg unsafe.Pointer, seq uintptr) {
+func netpollReadDeadlineCB(arg unsafe.Pointer, seq uintptr, _ int64) {
 	pd := (*PollDesc)(arg)
 	if pd != nil && pd.np != nil {
 		pd.np.deadlineFired(pd, seq, true)
 	}
 }
 
-func netpollWriteDeadlineCB(arg unsafe.Pointer, seq uintptr) {
+func netpollWriteDeadlineCB(arg unsafe.Pointer, seq uintptr, _ int64) {
 	pd := (*PollDesc)(arg)
 	if pd != nil && pd.np != nil {
 		pd.np.deadlineFired(pd, seq, false)

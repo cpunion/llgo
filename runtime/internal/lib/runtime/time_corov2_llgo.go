@@ -14,11 +14,9 @@ import (
 const maxTimerWhen = int64(1<<63 - 1)
 
 type coroTimerEntry struct {
-	r        *runtimeTimer
-	callback runtimeTimerCallback
-	handle   internalruntime.CoroV2TimerHandle
-	active   uint32
-	gen      uintptr
+	handle internalruntime.CoroV2TimerHandle
+	active uint32
+	gen    uintptr
 }
 
 var coroTimerStarted uint32
@@ -39,15 +37,22 @@ func coroV2TimerDispatchLoop() {
 			coroV2Suspend()
 			continue
 		}
-		entry := (*coroTimerEntry)(h.Payload)
-		if entry == nil || latomic.LoadUint32(&entry.active) == 0 {
+		r := (*runtimeTimer)(h.Payload)
+		if r == nil {
+			continue
+		}
+		entry := &r.coroExtra.entry
+		if latomic.LoadUint32(&entry.active) == 0 {
 			continue
 		}
 		if latomic.LoadUintptr(&entry.gen) != h.FiredGen {
 			continue
 		}
-		cb := entry.callback
-		if entry.r.period <= 0 {
+		cb := snapshotRuntimeTimer(r)
+		if latomic.LoadUintptr(&entry.gen) != h.FiredGen {
+			continue
+		}
+		if !h.Periodic {
 			latomic.StoreUint32(&entry.active, 0)
 		}
 		cb.run(h.Delay)
@@ -60,9 +65,8 @@ type runtimeTimerCoroExtra struct {
 
 func getOrAllocCoroTimerEntry(r *runtimeTimer) *coroTimerEntry {
 	entry := &r.coroExtra.entry
-	if entry.r == nil {
-		entry.r = r
-		entry.handle.Payload = unsafe.Pointer(entry)
+	if entry.handle.Payload == nil {
+		entry.handle.Payload = unsafe.Pointer(r)
 	}
 	return entry
 }
@@ -82,13 +86,12 @@ func startRuntimeTimer(r *runtimeTimer) {
 	deadline := computeCoroTimerDeadline(r.when)
 	entry := getOrAllocCoroTimerEntry(r)
 	gen := latomic.AddUintptr(&entry.gen, 1)
-	entry.callback = snapshotRuntimeTimer(r)
 	latomic.StoreUint32(&entry.active, 1)
 	internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, r.period, gen)
 }
 
 func stopRuntimeTimer(r *runtimeTimer) bool {
-	if r == nil || r.coroExtra.entry.r == nil {
+	if r == nil || r.coroExtra.entry.handle.Payload == nil {
 		return false
 	}
 	entry := &r.coroExtra.entry
@@ -108,12 +111,12 @@ func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool 
 	entry := getOrAllocCoroTimerEntry(r)
 	wasActive := latomic.LoadUint32(&entry.active) != 0
 	if update != nil {
+		latomic.AddUintptr(&entry.gen, 1)
 		update()
 	}
 	r.when = when
 	r.period = period
 	gen := latomic.AddUintptr(&entry.gen, 1)
-	entry.callback = snapshotRuntimeTimer(r)
 	latomic.StoreUint32(&entry.active, 1)
 	schedWasActive := internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, period, gen)
 	return wasActive && schedWasActive

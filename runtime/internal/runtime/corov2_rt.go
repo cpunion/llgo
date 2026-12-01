@@ -14,15 +14,17 @@ import (
 
 const platformCoroV2LLGoFiles = "; _wrap/corov2_unwind.c"
 
-//llgointernal:tls
-var currentCoroG uintptr
-
 // currentCoroPIDPlus1 stores (pid + 1) while this OS thread owns a CoroV2 P,
 // or 0 when unbound. Allows sync.Pool and runtime caches to index per-P slots
 // via native TLS without pthread_getspecific.
 //
 //llgointernal:tls
 var currentCoroPIDPlus1 int32
+
+//go:linkname coroV2BindPHook __llgo_coro_bind_p
+func coroV2BindPHook(pidPlus1 int32) {
+	currentCoroPIDPlus1 = pidPlus1
+}
 
 var coroMaxProcsCached int
 
@@ -56,11 +58,10 @@ type CoroV2TimerHandle struct {
 	timer    corov2.Timer
 	next     *CoroV2TimerHandle
 	Payload  unsafe.Pointer
-	Deadline int64
 	Delay    int64
 	FiredGen uintptr
 	queued   bool
-	periodic bool
+	Periodic bool
 }
 
 var (
@@ -108,18 +109,10 @@ func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64, gen uintptr) {
 	}
 }
 
-func coroV2TimerFiredCB(arg unsafe.Pointer, seq uintptr) {
+func coroV2TimerFiredCB(arg unsafe.Pointer, seq uintptr, delay int64) {
 	h := (*CoroV2TimerHandle)(arg)
 	if h == nil || coroSched == nil {
 		return
-	}
-	now := coroSched.NowNs()
-	delay := now - h.Deadline
-	if delay < 0 {
-		delay = 0
-	}
-	if h.periodic && h.Deadline > 0 {
-		h.Deadline = now
 	}
 	coroV2PushFiredTimer(h, delay, seq)
 }
@@ -128,8 +121,7 @@ func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64, gen u
 	if coroSched == nil || h == nil {
 		return false
 	}
-	h.Deadline = deadlineNs
-	h.periodic = periodNs > 0
+	h.Periodic = periodNs > 0
 	return coroSched.ScheduleInlineTimerArgOn(coroV2CurrentG(), &h.timer, deadlineNs, periodNs, coroV2TimerFiredCB, unsafe.Pointer(h), gen)
 }
 
@@ -192,7 +184,7 @@ func CoroV2NowNs() int64 {
 // CoroV2CurrentGPtr returns the current coroutine G pointer for dynamic FFI
 // dispatch (e.g. reflect.Value.Call).
 func CoroV2CurrentGPtr() unsafe.Pointer {
-	return unsafe.Pointer(currentCoroG)
+	return corov2.DirectCurrentGPtr()
 }
 
 func CoroV2SleepStart(ns int64, t *corov2.Timer) bool {
@@ -321,7 +313,7 @@ func coroV2Active() bool {
 }
 
 func coroV2CurrentG() *corov2.G {
-	return (*corov2.G)(unsafe.Pointer(currentCoroG))
+	return (*corov2.G)(corov2.DirectCurrentGPtr())
 }
 
 func coroV2NumGoroutine() int {
@@ -422,13 +414,12 @@ func coroV2PlainGoexit() {
 func coroV2UnhandledPanic(gp *corov2.G) {
 	TracePanic(gp.GetPanicVal())
 	if coroV2TracebackHook != nil && gp != nil {
-		savedG := currentCoroG
-		currentCoroG = uintptr(unsafe.Pointer(gp))
+		savedG := corov2.SetDirectCurrentG(gp)
 		savedPan := gp.Panicking
 		gp.Panicking = 0
 		ok := coroV2TracebackHook(0)
 		gp.Panicking = savedPan
-		currentCoroG = savedG
+		corov2.SetDirectCurrentG(savedG)
 		if ok {
 			c.Exit(2)
 		}
@@ -578,16 +569,7 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 			thread.CreateDetached(8<<20, thread.RoutineFunc(coroV2WorkerThreadStart), c.Pointer(unsafe.Pointer(box)))
 		},
 		UnhandledPanic: coroV2UnhandledPanic,
-		OnBindG: func(g *corov2.G) {
-			currentCoroG = uintptr(unsafe.Pointer(g))
-		},
-		OnBindP: func(pid int32) {
-			if pid >= 0 {
-				currentCoroPIDPlus1 = pid + 1
-			} else {
-				currentCoroPIDPlus1 = 0
-			}
-		},
+		UseDirectHooks: true,
 	})
 	coroSched = sched
 	coroNetpoller = corov2.NewNetpoller(sched)
@@ -604,11 +586,6 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 // -----------------------------------------------------------------------------
 // Compiler-called runtime hooks (remaining hooks live in corov2/hooks_llgo.go
 // so LLVM inlines channel/select/defer/frame operations directly).
-
-//go:linkname coroV2CurrentGHook __llgo_coro_current_g
-func coroV2CurrentGHook() unsafe.Pointer {
-	return unsafe.Pointer(currentCoroG)
-}
 
 func CoroV2ClearPendingRecover() {
 	if g := coroV2CurrentG(); g != nil {

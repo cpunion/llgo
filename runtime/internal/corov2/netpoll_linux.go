@@ -78,7 +78,9 @@ func (o *osNetpoll) open(fd uintptr, pd *PollDesc) int {
 	return 0
 }
 
-func (o *osNetpoll) close(fd uintptr) {
+func (o *osNetpoll) armWrite(fd uintptr, pd *PollDesc) {}
+
+func (o *osNetpoll) close(fd uintptr, _ bool) {
 	var ev epollEvent
 	_ = c_epoll_ctl(o.epfd, epCtlDel, c.Int(fd), &ev)
 }

@@ -11,6 +11,11 @@ import (
 
 type Chan = corov2.Chan
 
+const (
+	chanHeaderSize      = (unsafe.Sizeof(Chan{}) + 7) &^ 7
+	maxInlineChanBufMem = 384 - chanHeaderSize
+)
+
 func NewChan(eltSize, cap int) *Chan {
 	if cap < 0 {
 		panic(errorString("makechan: size out of range"))
@@ -19,7 +24,20 @@ func NewChan(eltSize, cap int) *Chan {
 	if overflow || mem > maxAlloc {
 		panic(errorString("makechan: size out of range"))
 	}
-	return corov2.NewChan(eltSize, cap, AllocU)
+	if mem == 0 {
+		c := (*Chan)(AllocU(unsafe.Sizeof(Chan{})))
+		corov2.InitChan(c, eltSize, cap, nil)
+		return c
+	}
+	if mem <= maxInlineChanBufMem {
+		raw := AllocU(chanHeaderSize + mem)
+		c := (*Chan)(raw)
+		corov2.InitChan(c, eltSize, cap, unsafe.Add(raw, chanHeaderSize))
+		return c
+	}
+	c := (*Chan)(AllocU(unsafe.Sizeof(Chan{})))
+	corov2.InitChan(c, eltSize, cap, AllocU(mem))
+	return c
 }
 
 func ChanLen(p *Chan) int {

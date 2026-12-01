@@ -158,13 +158,91 @@ func StringFromBytes(b Slice) (s String) {
 	return StringFrom(b.data, b.len)
 }
 
+// memmoveFast copies n bytes from src to dst with overlap safety, handling
+// small copies (<= 32 B) inline to avoid dynamic-library memmove stub overhead.
+func memmoveFast(dst, src unsafe.Pointer, n uintptr) {
+	if n == 0 || dst == src {
+		return
+	}
+	if n <= 16 {
+		if n >= 8 {
+			a := *(*uint64)(src)
+			b := *(*uint64)(unsafe.Add(src, n-8))
+			*(*uint64)(dst) = a
+			*(*uint64)(unsafe.Add(dst, n-8)) = b
+			return
+		}
+		if n >= 4 {
+			a := *(*uint32)(src)
+			b := *(*uint32)(unsafe.Add(src, n-4))
+			*(*uint32)(dst) = a
+			*(*uint32)(unsafe.Add(dst, n-4)) = b
+			return
+		}
+		if n >= 2 {
+			a := *(*uint16)(src)
+			b := *(*uint16)(unsafe.Add(src, n-2))
+			*(*uint16)(dst) = a
+			*(*uint16)(unsafe.Add(dst, n-2)) = b
+			return
+		}
+		*(*byte)(dst) = *(*byte)(src)
+		return
+	}
+	if n <= 32 {
+		a := *(*uint64)(src)
+		b := *(*uint64)(unsafe.Add(src, 8))
+		c0 := *(*uint64)(unsafe.Add(src, n-16))
+		d := *(*uint64)(unsafe.Add(src, n-8))
+		*(*uint64)(dst) = a
+		*(*uint64)(unsafe.Add(dst, 8)) = b
+		*(*uint64)(unsafe.Add(dst, n-16)) = c0
+		*(*uint64)(unsafe.Add(dst, n-8)) = d
+		return
+	}
+	c.Memmove(dst, src, n)
+}
+
+func memzeroFast(dst unsafe.Pointer, n uintptr) {
+	if n == 0 {
+		return
+	}
+	if n <= 16 {
+		if n >= 8 {
+			*(*uint64)(dst) = 0
+			*(*uint64)(unsafe.Add(dst, n-8)) = 0
+			return
+		}
+		if n >= 4 {
+			*(*uint32)(dst) = 0
+			*(*uint32)(unsafe.Add(dst, n-4)) = 0
+			return
+		}
+		if n >= 2 {
+			*(*uint16)(dst) = 0
+			*(*uint16)(unsafe.Add(dst, n-2)) = 0
+			return
+		}
+		*(*byte)(dst) = 0
+		return
+	}
+	if n <= 32 {
+		*(*uint64)(dst) = 0
+		*(*uint64)(unsafe.Add(dst, 8)) = 0
+		*(*uint64)(unsafe.Add(dst, n-16)) = 0
+		*(*uint64)(unsafe.Add(dst, n-8)) = 0
+		return
+	}
+	c.Memset(dst, 0, n)
+}
+
 func StringFrom(data unsafe.Pointer, n int) (s String) {
 	if n == 0 {
 		return
 	}
 	s.len = n
 	s.data = AllocAtomicU(uintptr(n))
-	c.Memcpy(s.data, data, uintptr(n))
+	memmoveFast(s.data, data, uintptr(n))
 	return
 }
 

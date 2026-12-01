@@ -7,12 +7,12 @@ type Timer struct {
 	deadline int64
 	period   int64
 	fn       func()
-	fnArg    func(arg unsafe.Pointer, seq uintptr)
+	fnArg    func(arg unsafe.Pointer, seq uintptr, delay int64)
 	arg      unsafe.Pointer
 	seq      uintptr
 	waitG    *G
 	ownerP   unsafe.Pointer // atomic *P currently owning this timer in its heap
-	heapIdx  int
+	heapIdx  int32
 	active   bool
 }
 
@@ -28,10 +28,11 @@ func (h *timerHeap) nextDeadline() (int64, bool) {
 }
 
 func (h *timerHeap) push(t *Timer) {
-	t.heapIdx = len(h.items)
+	idx := len(h.items)
+	t.heapIdx = int32(idx)
 	t.active = true
 	h.items = append(h.items, t)
-	h.siftUp(t.heapIdx)
+	h.siftUp(idx)
 }
 
 // update moves an already-active timer to newDeadline in place with a single
@@ -40,21 +41,21 @@ func (h *timerHeap) update(t *Timer, newDeadline int64) {
 	old := t.deadline
 	t.deadline = newDeadline
 	if newDeadline < old {
-		h.siftUp(t.heapIdx)
+		h.siftUp(int(t.heapIdx))
 	} else if newDeadline > old {
-		h.siftDown(t.heapIdx)
+		h.siftDown(int(t.heapIdx))
 	}
 }
 
 func (h *timerHeap) remove(t *Timer) bool {
-	if !t.active || t.heapIdx < 0 || t.heapIdx >= len(h.items) {
+	idx := int(t.heapIdx)
+	if !t.active || idx < 0 || idx >= len(h.items) {
 		return false
 	}
-	idx := t.heapIdx
 	last := len(h.items) - 1
 	if idx != last {
 		h.items[idx] = h.items[last]
-		h.items[idx].heapIdx = idx
+		h.items[idx].heapIdx = int32(idx)
 	}
 	h.items[last] = nil
 	h.items = h.items[:last]
@@ -91,12 +92,12 @@ func (h *timerHeap) siftUp(i int) {
 			break
 		}
 		items[i] = parent
-		parent.heapIdx = i
+		parent.heapIdx = int32(i)
 		i = p
 	}
 	if i != start {
 		items[i] = t
-		t.heapIdx = i
+		t.heapIdx = int32(i)
 	}
 }
 
@@ -122,12 +123,12 @@ func (h *timerHeap) siftDown(i int) {
 			break
 		}
 		items[i] = child
-		child.heapIdx = i
+		child.heapIdx = int32(i)
 		i = smallest
 	}
 	if i != start {
 		items[i] = t
-		t.heapIdx = i
+		t.heapIdx = int32(i)
 	}
 }
 
@@ -214,9 +215,10 @@ func (s *Scheduler) addTimer(caller *G, t *Timer) {
 	p.timers.push(t)
 	p.syncNextTimerLocked()
 	wake := !hadPrev || t.deadline < prevEarliest
+	deadline := t.deadline
 	p.timerMu.unlock()
 	if wake {
-		s.wakeWorker(true)
+		s.wakeForTimer(deadline)
 	}
 }
 
@@ -270,7 +272,7 @@ func (s *Scheduler) ScheduleInlineTimer(t *Timer, deadlineNs, periodNs int64, fn
 // ScheduleInlineTimerArg inserts or reschedules a caller-owned Timer struct
 // using a static function pointer plus (arg, seq) payload with zero heap/closure
 // allocation.
-func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64, fn func(unsafe.Pointer, uintptr), arg unsafe.Pointer, seq uintptr) bool {
+func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64, fn func(unsafe.Pointer, uintptr, int64), arg unsafe.Pointer, seq uintptr) bool {
 	if t == nil {
 		return false
 	}
@@ -279,7 +281,7 @@ func (s *Scheduler) ScheduleInlineTimerArg(t *Timer, deadlineNs, periodNs int64,
 
 // ScheduleInlineTimerArgOn inserts or reschedules t on caller's local P when
 // available, avoiding cross-P timer lock contention on multi-P workloads.
-func (s *Scheduler) ScheduleInlineTimerArgOn(caller *G, t *Timer, deadlineNs, periodNs int64, fn func(unsafe.Pointer, uintptr), arg unsafe.Pointer, seq uintptr) bool {
+func (s *Scheduler) ScheduleInlineTimerArgOn(caller *G, t *Timer, deadlineNs, periodNs int64, fn func(unsafe.Pointer, uintptr, int64), arg unsafe.Pointer, seq uintptr) bool {
 	if t == nil {
 		return false
 	}
@@ -291,7 +293,7 @@ func (s *Scheduler) scheduleTimer(
 	t *Timer,
 	deadlineNs, periodNs int64,
 	fn func(),
-	fnArg func(unsafe.Pointer, uintptr),
+	fnArg func(unsafe.Pointer, uintptr, int64),
 	arg unsafe.Pointer,
 	seq uintptr,
 	overwriteCB bool,
@@ -315,7 +317,7 @@ func (s *Scheduler) scheduleTimer(
 				t.seq = seq
 				t.waitG = nil
 			}
-			wasActive := t.active && t.heapIdx >= 0 && t.heapIdx < len(owner.timers.items)
+			wasActive := t.active && t.heapIdx >= 0 && int(t.heapIdx) < len(owner.timers.items)
 			if wasActive {
 				owner.timers.update(t, deadlineNs)
 			} else {
@@ -326,7 +328,7 @@ func (s *Scheduler) scheduleTimer(
 			wake := !hadPrev || deadlineNs < prevEarliest
 			owner.timerMu.unlock()
 			if wake {
-				s.wakeWorker(true)
+				s.wakeForTimer(deadlineNs)
 			}
 			return wasActive
 		}
@@ -350,7 +352,7 @@ func (s *Scheduler) scheduleTimer(
 		wake := !hadPrev || deadlineNs < prevEarliest
 		targetP.timerMu.unlock()
 		if wake {
-			s.wakeWorker(true)
+			s.wakeForTimer(deadlineNs)
 		}
 		return false
 	}
@@ -359,9 +361,10 @@ func (s *Scheduler) scheduleTimer(
 type firedTimer struct {
 	waitG *G
 	fn    func()
-	fnArg func(unsafe.Pointer, uintptr)
+	fnArg func(unsafe.Pointer, uintptr, int64)
 	arg   unsafe.Pointer
 	seq   uintptr
+	delay int64
 }
 
 func (s *Scheduler) fireDueTimers(p *P, checkAll bool) int {
@@ -406,12 +409,17 @@ func (s *Scheduler) fireDueTimersOnP(runner, owner *P, now int64) int {
 	owner.timerMu.lock()
 	for len(owner.timers.items) > 0 && owner.timers.items[0].deadline <= now {
 		t := owner.timers.pop()
+		delay := now - t.deadline
+		if delay < 0 {
+			delay = 0
+		}
 		ft := firedTimer{
 			waitG: t.waitG,
 			fn:    t.fn,
 			fnArg: t.fnArg,
 			arg:   t.arg,
 			seq:   t.seq,
+			delay: delay,
 		}
 		if t.period > 0 {
 			nextDue := t.deadline + t.period
@@ -467,7 +475,7 @@ func (s *Scheduler) deliverTimers(runner *P, fired []firedTimer) {
 		s.enqueueWakeBatch(runner, wakes.head, wakes.tail, wakes.count)
 		wakes = wakeBatch{}
 		if ft.fnArg != nil {
-			ft.fnArg(ft.arg, ft.seq)
+			ft.fnArg(ft.arg, ft.seq, ft.delay)
 		} else {
 			ft.fn()
 		}
