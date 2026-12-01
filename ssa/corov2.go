@@ -927,21 +927,24 @@ func (b Builder) EmitCoroV2OSRCall(fn, osrFn Function, entryID int, extraArgs []
 	b.impl.CreateRet(hdl)
 }
 
-// EmitCoroV2OSRSyncCall executes a single direct Async callee synchronously
-// from an OSR fast wrapper using a temporary slab result slot. If the callee
-// completes synchronously (nil handle), the slot is zeroed and popped and
-// execution continues on the native stack; if it suspends, emitSuspTail is
-// invoked inside the cold suspension block with (savedCur, slot) to tail-call
-// the OSR companion at its suspend-resume entry.
+// EmitCoroV2OSRSyncCall executes an Async callee synchronously from an OSR
+// fast wrapper using a temporary slab result slot. If the callee completes
+// synchronously (nil handle), the slot is zeroed and popped and execution
+// continues on the native stack; if it suspends, emitSuspTail is invoked
+// inside the cold suspension block with (savedCur, slot) to tail-call the OSR
+// companion at its suspend-resume entry. If the callee panics synchronously
+// (g.panicking != 0), onPanic (if non-nil) runs before returning null.
 func (b Builder) EmitCoroV2OSRSyncCall(
 	fn Function,
 	callee llvm.Value,
 	calleeTy llvm.Type,
+	envVal llvm.Value,
 	origSig *types.Signature,
 	args []Expr,
 	descGlobal llvm.Value,
 	line uint32,
 	emitSuspTail func(savedCur, slot llvm.Value),
+	onPanic func(),
 ) Expr {
 	prog := b.Prog
 	ctx := prog.ctx
@@ -1001,7 +1004,10 @@ func (b Builder) EmitCoroV2OSRSyncCall(
 	asyncSig := CoroV2AsyncSig(origSig)
 	loweredSig := prog.FuncDecl(asyncSig, InGo).raw.Type.(*types.Signature)
 	goParams := loweredSig.Params()
-	callArgs := make([]llvm.Value, 0, 2+len(args))
+	callArgs := make([]llvm.Value, 0, 3+len(args))
+	if !envVal.IsNil() {
+		callArgs = append(callArgs, envVal)
+	}
 	callArgs = append(callArgs, gParam, slot)
 	for i, arg := range args {
 		v := arg
@@ -1012,6 +1018,9 @@ func (b Builder) EmitCoroV2OSRSyncCall(
 	}
 
 	childHdl := b.impl.CreateCall(calleeTy, callee, callArgs, "corov2.osrf.child")
+	if !envVal.IsNil() {
+		prog.markClosureEnvCall(childHdl, 0)
+	}
 
 	suspBlk := ctx.AddBasicBlock(fn.impl, "corov2.osrf.susp")
 	syncBlk := ctx.AddBasicBlock(fn.impl, "corov2.osrf.sync")
@@ -1077,7 +1086,15 @@ func (b Builder) EmitCoroV2OSRSyncCall(
 			gParam, descGlobal, llvm.ConstInt(i32Ty, uint64(line), false),
 		}, "")
 	}
-	b.impl.CreateRet(nullPtr)
+	if onPanic != nil {
+		savedBlk := b.blk
+		b.SetCoroV2ScratchBlock(panicBlk)
+		onPanic()
+		b.impl.CreateRet(nullPtr)
+		b.blk = savedBlk
+	} else {
+		b.impl.CreateRet(nullPtr)
+	}
 
 	b.impl.SetInsertPointAtEnd(okBlk)
 	if b.blk != nil {
@@ -1102,6 +1119,7 @@ func (b Builder) EmitCoroV2OSRSyncCallIfaceMethod(
 	descGlobal llvm.Value,
 	line uint32,
 	emitSuspTail func(savedCur, slot llvm.Value),
+	onPanic func(),
 ) Expr {
 	prog := b.Prog
 	codeExpr := b.Field(imethodExpr, 0)
@@ -1115,7 +1133,73 @@ func (b Builder) EmitCoroV2OSRSyncCallIfaceMethod(
 	allArgs := make([]Expr, 0, len(args)+1)
 	allArgs = append(allArgs, recvData)
 	allArgs = append(allArgs, args...)
-	return b.EmitCoroV2OSRSyncCall(fn, codeExpr.impl, calleeTy, withRecvSig, allArgs, descGlobal, line, emitSuspTail)
+	return b.EmitCoroV2OSRSyncCall(fn, codeExpr.impl, calleeTy, llvm.Value{}, withRecvSig, allArgs, descGlobal, line, emitSuspTail, onPanic)
+}
+
+// EmitCoroV2OSRSyncCallClosure invokes a closure/funcval callee synchronously
+// from an OSR fast wrapper.
+func (b Builder) EmitCoroV2OSRSyncCallClosure(
+	fn Function,
+	closureExpr Expr,
+	origSig *types.Signature,
+	args []Expr,
+	descGlobal llvm.Value,
+	line uint32,
+	emitSuspTail func(savedCur, slot llvm.Value),
+	onPanic func(),
+) Expr {
+	prog := b.Prog
+	codeExpr := b.Field(closureExpr, 0)
+	envExpr := b.Field(closureExpr, 1)
+	b.AssertNilDeref(codeExpr)
+
+	asyncSig := CoroV2AsyncSig(origSig)
+	envParam := types.NewParam(token.NoPos, nil, "$env", types.Typ[types.UnsafePointer])
+	envSig := FuncAddCtx(envParam, asyncSig)
+	envFnTy := prog.FuncDecl(envSig, InGo).ll
+
+	if prog.closureEnvABI() != closureEnvExplicit {
+		hiddenCode := b.hideClosureCodeIdentity(codeExpr)
+		return b.EmitCoroV2OSRSyncCall(fn, hiddenCode.impl, envFnTy, envExpr.impl, origSig, args, descGlobal, line, emitSuspTail, onPanic)
+	}
+	ctx := prog.ctx
+	noEnvFnTy := prog.FuncDecl(asyncSig, InGo).ll
+	isNull := b.impl.CreateICmp(llvm.IntEQ, envExpr.impl, llvm.ConstNull(prog.VoidPtr().ll), "osrf.env.null")
+	noEnvBlk := ctx.AddBasicBlock(fn.impl, "osrf.clos.noenv")
+	withEnvBlk := ctx.AddBasicBlock(fn.impl, "osrf.clos.env")
+	mergeBlk := ctx.AddBasicBlock(fn.impl, "osrf.clos.merge")
+	b.impl.CreateCondBr(isNull, noEnvBlk, withEnvBlk)
+
+	b.impl.SetInsertPointAtEnd(noEnvBlk)
+	if b.blk != nil {
+		b.blk.last = noEnvBlk
+	}
+	r1 := b.EmitCoroV2OSRSyncCall(fn, codeExpr.impl, noEnvFnTy, llvm.Value{}, origSig, args, descGlobal, line, emitSuspTail, onPanic)
+	endNoEnv := b.impl.GetInsertBlock()
+	b.impl.CreateBr(mergeBlk)
+
+	b.impl.SetInsertPointAtEnd(withEnvBlk)
+	if b.blk != nil {
+		b.blk.last = withEnvBlk
+	}
+	r2 := b.EmitCoroV2OSRSyncCall(fn, codeExpr.impl, envFnTy, envExpr.impl, origSig, args, descGlobal, line, emitSuspTail, onPanic)
+	endWithEnv := b.impl.GetInsertBlock()
+	b.impl.CreateBr(mergeBlk)
+
+	b.impl.SetInsertPointAtEnd(mergeBlk)
+	if b.blk != nil {
+		b.blk.last = mergeBlk
+	}
+	retTy := prog.RetType(origSig)
+	if retTy == prog.Void() {
+		return Nil
+	}
+	if prog.SizeOf(retTy) == 0 {
+		return prog.Zero(retTy)
+	}
+	phi := b.impl.CreatePHI(retTy.ll, "osrf.clos.res")
+	phi.AddIncoming([]llvm.Value{r1.impl, r2.impl}, []llvm.BasicBlock{endNoEnv, endWithEnv})
+	return Expr{phi, retTy}
 }
 
 // EmitCoroV2TailCallClosure tail-calls a Go closure/funcval from a tail-async

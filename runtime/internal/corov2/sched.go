@@ -756,6 +756,11 @@ func (s *Scheduler) hasAnyRunnext() bool {
 	return false
 }
 
+// HasIdleWorkers reports whether at least one worker M is currently parked idle.
+func (s *Scheduler) HasIdleWorkers() bool {
+	return atomicLoadI64(&s.idleMs) > 0
+}
+
 // WakeIfRunnext nudges one idle worker if any P holds a runnext goroutine
 // that was not consumed quickly (e.g. a producer woke a waiter and stayed CPU-bound).
 func (s *Scheduler) WakeIfRunnext() {

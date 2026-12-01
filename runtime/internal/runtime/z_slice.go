@@ -221,7 +221,9 @@ func MakeSlice(len, cap int, etSize int) Slice {
 	return Slice{AllocZ(mem), len, cap}
 }
 
-// MakeSliceAtomic allocates a zeroed pointer-free slice (unscanned by BDWGC).
+// MakeSliceAtomic allocates a zeroed pointer-free slice (unscanned by BDWGC)
+// using the lock-free per-P PTRFREE bump slab for small slices and
+// GC_malloc_atomic for larger slices (matching SliceAppendAtomic).
 func MakeSliceAtomic(len, cap int, etSize int) Slice {
 	mem, overflow := math.MulUintptr(uintptr(etSize), uintptr(cap))
 	if overflow || mem > maxAlloc || len < 0 || len > cap {
@@ -231,7 +233,11 @@ func MakeSliceAtomic(len, cap int, etSize int) Slice {
 		}
 		panicmakeslicecap()
 	}
-	return Slice{AllocAtomicZ(mem), len, cap}
+	p := AllocAtomicU(mem)
+	if mem != 0 {
+		memzeroFast(p, mem)
+	}
+	return Slice{p, len, cap}
 }
 
 func panicmakeslicelen() {

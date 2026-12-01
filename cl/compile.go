@@ -792,13 +792,32 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 						pos := p.funcInfoPosition(f)
 						pkg.EmitFuncInfo(suspFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
 					}
-				} else if !pcLineNoInline {
-					if op := p.coroV2OSRFastWrapperPlan(f); op != nil {
-						osrPlan = op
-						osrFn = pkg.NewCoroV2SlowFunc(declName+".osr", op.osrSig, p.needsLinkOnce(f))
-						osrFn.MakeBlocks(nblk)
+				} else if op := p.coroV2OSRFastWrapperPlan(f, pcLineNoInline); op != nil {
+					osrPlan = op
+					osrFn = pkg.NewCoroV2SlowFunc(declName+".osr", op.osrSig, p.needsLinkOnce(f))
+					osrFn.MakeBlocks(nblk)
+					if f.Recover != nil {
+						osrFn.SetRecover(osrFn.Block(f.Recover.Index))
+					}
+					if p.prog.FuncInfoMetadataEnabled() {
+						goName := fn.Name()
+						if pkgTypes != nil {
+							goName = funcName(pkgTypes, f, false)
+						}
+						pos := p.funcInfoPosition(f)
+						if pcLineNoInline {
+							pkg.EmitFuncInfoFlags(osrFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column, llssa.FuncInfoFlagWrapper)
+						} else {
+							pkg.EmitFuncInfo(osrFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
+						}
+					}
+				} else if !pcLineNoInline && !hasCtx {
+					if fb := p.coroV2FastWrapperPlan(f); fb != nil {
+						fastWrapBlks = fb
+						slowFn = pkg.NewCoroV2SlowFunc(declName+".slow", sig, p.needsLinkOnce(f))
+						slowFn.MakeBlocks(nblk)
 						if f.Recover != nil {
-							osrFn.SetRecover(osrFn.Block(f.Recover.Index))
+							slowFn.SetRecover(slowFn.Block(f.Recover.Index))
 						}
 						if p.prog.FuncInfoMetadataEnabled() {
 							goName := fn.Name()
@@ -806,24 +825,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 								goName = funcName(pkgTypes, f, false)
 							}
 							pos := p.funcInfoPosition(f)
-							pkg.EmitFuncInfo(osrFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
-						}
-					} else if !hasCtx {
-						if fb := p.coroV2FastWrapperPlan(f); fb != nil {
-							fastWrapBlks = fb
-							slowFn = pkg.NewCoroV2SlowFunc(declName+".slow", sig, p.needsLinkOnce(f))
-							slowFn.MakeBlocks(nblk)
-							if f.Recover != nil {
-								slowFn.SetRecover(slowFn.Block(f.Recover.Index))
-							}
-							if p.prog.FuncInfoMetadataEnabled() {
-								goName := fn.Name()
-								if pkgTypes != nil {
-									goName = funcName(pkgTypes, f, false)
-								}
-								pos := p.funcInfoPosition(f)
-								pkg.EmitFuncInfo(slowFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
-							}
+							pkg.EmitFuncInfo(slowFn.Name(), funcInfoDisplayName(goName), pos.Filename, pos.Line, pos.Column)
 						}
 					}
 				}
@@ -1004,13 +1006,14 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 						}
 					}
 				} else if mode == 6 {
-					if osrPlan.syncCallBlk == f.Blocks[0] && p.coroV2 != nil {
+					if osrPlan.b0FirstSyncIdx >= 0 && p.coroV2 != nil {
+						b0Sc := osrPlan.syncCalls[osrPlan.b0FirstSyncIdx]
 						b.SetCoroV2ScratchBlock(p.coroV2.osrB0TailBB)
 						p.lastPCLineFile = ""
 						p.lastPCLineLine = 0
 						oldLocalBlock := p.locality.function.block
 						p.locality.function.block = f.Blocks[0]
-						callTail := f.Blocks[0].Instrs[osrPlan.syncCallIdx+1:]
+						callTail := f.Blocks[0].Instrs[b0Sc.idx+1:]
 						for idx, instr := range callTail {
 							p.compileInstr(b, instr)
 							if p.isDirectTailUnreachableCall(instr, callTail[idx+1:]) {
@@ -1342,7 +1345,7 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	}
 	var instrs = block.Instrs[n:]
 	b.SetBlock(ret)
-	if st := p.coroV2; st != nil && st.osrFastPlan != nil && st.osrFastPlan.syncCallReenters && block == st.osrFastPlan.syncCallBlk {
+	if st := p.coroV2; st != nil && st.osrFastPlan != nil && st.osrFastPlan.syncCallReenters && len(st.osrFastPlan.syncCalls) == 1 && block == st.osrFastPlan.syncCalls[0].blk {
 		exitIdx := st.osrFastPlan.slowEntryID[block]
 		b.EmitCoroV2OSRSyncReentryGuard(fn, st.osrSyncDidSlot, st.osrExitRaw[exitIdx])
 	}

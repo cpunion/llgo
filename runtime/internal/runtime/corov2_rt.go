@@ -57,9 +57,9 @@ var coroSysmonStop uint32
 type CoroV2TimerHandle struct {
 	timer    corov2.Timer
 	next     *CoroV2TimerHandle
-	Payload  unsafe.Pointer
 	Delay    int64
-	FiredGen uintptr
+	FiredGen uint32
+	Gen      uint32
 	Active   uint32
 	queued   bool
 	Periodic bool
@@ -85,7 +85,7 @@ func coroTimerUnlock() {
 	atomic.Store(&coroTimerMu, 0)
 }
 
-func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64, gen uintptr) {
+func coroV2PushFiredTimer(h *CoroV2TimerHandle, delay int64, gen uint32) {
 	coroTimerLock()
 	h.Delay = delay
 	h.FiredGen = gen
@@ -115,15 +115,15 @@ func coroV2TimerFiredCB(arg unsafe.Pointer, seq uintptr, delay int64) {
 	if h == nil || coroSched == nil {
 		return
 	}
-	coroV2PushFiredTimer(h, delay, seq)
+	coroV2PushFiredTimer(h, delay, uint32(seq))
 }
 
-func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64, gen uintptr) bool {
+func CoroV2TimerSchedule(h *CoroV2TimerHandle, deadlineNs, periodNs int64, gen uint32) bool {
 	if coroSched == nil || h == nil {
 		return false
 	}
 	h.Periodic = periodNs > 0
-	return coroSched.ScheduleInlineTimerArgOn(coroV2CurrentG(), &h.timer, deadlineNs, periodNs, coroV2TimerFiredCB, unsafe.Pointer(h), gen)
+	return coroSched.ScheduleInlineTimerArgOn(coroV2CurrentG(), &h.timer, deadlineNs, periodNs, coroV2TimerFiredCB, unsafe.Pointer(h), uintptr(gen))
 }
 
 func CoroV2EnterSyscall() {
@@ -489,7 +489,7 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 		anySyscall := sched.RetakeSyscalls(lastTicks, sameCount)
 		maxSleep := c.Uint(2_000)
 		live := sched.LiveGoroutines()
-		if live > 1 {
+		if nProcs > 1 && live > 1 && sched.HasIdleWorkers() {
 			maxSleep = 500
 		}
 		if anySyscall {
@@ -502,7 +502,7 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 		} else if sleepUs > maxSleep {
 			sleepUs = maxSleep
 		}
-		if live > 1 && elapsedUs >= 500 {
+		if nProcs > 1 && live > 1 && elapsedUs >= 500 {
 			sched.WakeIfRunnext()
 		}
 		if elapsedUs >= 10_000 { // 10ms cooperative preemption quantum

@@ -185,7 +185,7 @@ func (a *Analyzer) IsProvenAcyclicCall(caller, callee *ssa.Function) bool {
 		return false
 	}
 
-	const maxVisited = 128
+	const maxVisited = 512
 	visited := make(map[*ssa.Function]bool, 16)
 	onStack := make(map[*ssa.Function]bool, 16)
 
@@ -279,7 +279,7 @@ func (a *Analyzer) IsProvenStaticAcyclicCall(caller, callee *ssa.Function) bool 
 		return false
 	}
 
-	const maxVisited = 128
+	const maxVisited = 512
 	visited := make(map[*ssa.Function]bool, 16)
 	onStack := make(map[*ssa.Function]bool, 16)
 
@@ -696,6 +696,27 @@ func IsLeafLoopPlainPkg(pkgPath string) bool {
 	return strings.HasPrefix(pkgPath, "encoding/json/") ||
 		strings.HasPrefix(pkgPath, "internal/syscall/") ||
 		strings.HasPrefix(pkgPath, "internal/runtime/") ||
+		strings.HasPrefix(pkgPath, "hash/") ||
+		strings.HasPrefix(pkgPath, "math/")
+}
+
+// IsBoundedStdlibLoopPkg reports whether loops in pkgPath are bounded stdlib
+// data-processing/codec/parser loops (excluding network/HTTP server loops,
+// sync/poll retry loops, etc.) that do not need cooperative back-edge
+// preemption polls when compiled as Async coroutines.
+func IsBoundedStdlibLoopPkg(pkgPath string) bool {
+	pkgPath = strings.TrimPrefix(pkgPath, "github.com/xgo-dev/llgo/runtime/internal/lib/")
+	switch pkgPath {
+	case "strconv", "internal/strconv",
+		"unicode", "unicode/utf8", "unicode/latin1",
+		"bytes", "strings", "internal/stringslite", "internal/bytealg",
+		"encoding/binary", "encoding/json", "encoding/base64", "encoding/hex",
+		"bufio", "math", "math/bits", "sort", "slices", "maps", "cmp",
+		"hash", "net/netip", "net/textproto", "net/url",
+		"mime", "path":
+		return true
+	}
+	return strings.HasPrefix(pkgPath, "encoding/json/") ||
 		strings.HasPrefix(pkgPath, "hash/") ||
 		strings.HasPrefix(pkgPath, "math/")
 }

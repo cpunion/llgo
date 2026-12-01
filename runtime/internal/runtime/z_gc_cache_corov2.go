@@ -154,9 +154,10 @@ func allocAtomicUSlow(size uintptr) unsafe.Pointer {
 }
 
 // AllocAtomicZ allocates zero-initialized pointer-free memory.
-// Small allocations (<= maxAllocCacheBytes) use AllocU's per-P BDWGC
-// GC_malloc_many cache so every object is an individual pre-zeroed BDWGC block
-// with its own GC_base (required by runtime.SetFinalizer / runtime.AddCleanup).
+// Small allocations (<= maxAllocCacheBytes) use AllocU's lock-free per-P
+// GC_malloc_many cache (since Homebrew libgc's GC_malloc_atomic lacks
+// thread-local allocation and contends on GC_ALLOC_LOCK across Ps) while
+// preserving an individual GC_base per object for SetFinalizer/AddCleanup.
 // Larger allocations use GC_malloc_atomic + memset so big byte buffers remain
 // unscanned by BDWGC.
 func AllocAtomicZ(size uintptr) unsafe.Pointer {

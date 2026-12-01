@@ -15,7 +15,6 @@ const maxTimerWhen = int64(1<<63 - 1)
 
 type coroTimerEntry struct {
 	handle internalruntime.CoroV2TimerHandle
-	gen    uintptr
 }
 
 var coroTimerStarted uint32
@@ -30,29 +29,26 @@ func ensureCoroTimerDispatcher() {
 }
 
 func coroV2TimerDispatchLoop() {
+	const handleOff = unsafe.Offsetof(runtimeTimer{}.coroExtra)
 	for {
 		h, ok := internalruntime.CoroV2TimerPopFiredOrPark()
 		if !ok {
 			coroV2Suspend()
 			continue
 		}
-		r := (*runtimeTimer)(h.Payload)
-		if r == nil {
+		r := (*runtimeTimer)(unsafe.Add(unsafe.Pointer(h), -int(handleOff)))
+		if latomic.LoadUint32(&h.Active) == 0 {
 			continue
 		}
-		entry := &r.coroExtra.entry
-		if latomic.LoadUint32(&entry.handle.Active) == 0 {
-			continue
-		}
-		if latomic.LoadUintptr(&entry.gen) != h.FiredGen {
+		if latomic.LoadUint32(&h.Gen) != h.FiredGen {
 			continue
 		}
 		cb := snapshotRuntimeTimer(r)
-		if latomic.LoadUintptr(&entry.gen) != h.FiredGen {
+		if latomic.LoadUint32(&h.Gen) != h.FiredGen {
 			continue
 		}
 		if !h.Periodic {
-			latomic.StoreUint32(&entry.handle.Active, 0)
+			latomic.StoreUint32(&h.Active, 0)
 		}
 		cb.run(h.Delay)
 	}
@@ -62,14 +58,6 @@ type runtimeTimerCoroExtra struct {
 	entry coroTimerEntry
 }
 
-func getOrAllocCoroTimerEntry(r *runtimeTimer) *coroTimerEntry {
-	entry := &r.coroExtra.entry
-	if entry.handle.Payload == nil {
-		entry.handle.Payload = unsafe.Pointer(r)
-	}
-	return entry
-}
-
 func computeCoroTimerDeadline(when int64) int64 {
 	if when <= 0 {
 		return 1
@@ -77,28 +65,31 @@ func computeCoroTimerDeadline(when int64) int64 {
 	return when
 }
 
-func startRuntimeTimer(r *runtimeTimer) {
+func startRuntimeTimerWith(r *runtimeTimer, when, period int64) {
 	if r == nil {
 		return
 	}
 	ensureCoroTimerDispatcher()
-	deadline := computeCoroTimerDeadline(r.when)
-	entry := getOrAllocCoroTimerEntry(r)
-	gen := latomic.AddUintptr(&entry.gen, 1)
-	latomic.StoreUint32(&entry.handle.Active, 1)
-	internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, r.period, gen)
+	deadline := computeCoroTimerDeadline(when)
+	h := &r.coroExtra.entry.handle
+	gen := latomic.AddUint32(&h.Gen, 1)
+	latomic.StoreUint32(&h.Active, 1)
+	internalruntime.CoroV2TimerSchedule(h, deadline, period, gen)
 }
 
 func stopRuntimeTimer(r *runtimeTimer) bool {
-	if r == nil || r.coroExtra.entry.handle.Payload == nil {
+	if r == nil {
 		return false
 	}
-	entry := &r.coroExtra.entry
-	latomic.AddUintptr(&entry.gen, 1)
-	if !latomic.CompareAndSwapUint32(&entry.handle.Active, 1, 0) {
+	h := &r.coroExtra.entry.handle
+	if latomic.LoadUint32(&h.Active) == 0 {
 		return false
 	}
-	return internalruntime.CoroV2TimerStop(&entry.handle)
+	latomic.AddUint32(&h.Gen, 1)
+	if !latomic.CompareAndSwapUint32(&h.Active, 1, 0) {
+		return false
+	}
+	return internalruntime.CoroV2TimerStop(h)
 }
 
 func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool {
@@ -107,17 +98,15 @@ func resetRuntimeTimer(r *runtimeTimer, when, period int64, update func()) bool 
 	}
 	ensureCoroTimerDispatcher()
 	deadline := computeCoroTimerDeadline(when)
-	entry := getOrAllocCoroTimerEntry(r)
-	wasActive := latomic.LoadUint32(&entry.handle.Active) != 0
+	h := &r.coroExtra.entry.handle
+	wasActive := latomic.LoadUint32(&h.Active) != 0
 	if update != nil {
-		latomic.AddUintptr(&entry.gen, 1)
+		latomic.AddUint32(&h.Gen, 1)
 		update()
 	}
-	r.when = when
-	r.period = period
-	gen := latomic.AddUintptr(&entry.gen, 1)
-	latomic.StoreUint32(&entry.handle.Active, 1)
-	schedWasActive := internalruntime.CoroV2TimerSchedule(&entry.handle, deadline, period, gen)
+	gen := latomic.AddUint32(&h.Gen, 1)
+	latomic.StoreUint32(&h.Active, 1)
+	schedWasActive := internalruntime.CoroV2TimerSchedule(h, deadline, period, gen)
 	return wasActive && schedWasActive
 }
 

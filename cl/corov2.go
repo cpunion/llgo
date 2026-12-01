@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -93,6 +94,7 @@ type coroV2FuncState struct {
 	osrFastSlots     map[ssa.Value]coroV2OSRSlot
 	osrCopyAllocs    map[*ssa.Alloc]coroV2OSRSlot
 	osrDeferSlots    []coroV2OSRSlot
+	osrDeferActive   llvm.Value
 	osrSyncDidSlot   llvm.Value
 	osrExitRaw       []llvm.BasicBlock
 	osrExitBlks      []llssa.BasicBlock
@@ -101,10 +103,10 @@ type coroV2FuncState struct {
 	osrSlowSlots     map[ssa.Value]coroV2OSRSlot
 	osrEnterRaw      []llvm.BasicBlock
 	osrSlowSePhiVals []llssa.Expr
-	osrSuspEndBB     llvm.BasicBlock
-	osrSuspVal       llvm.Value
+	osrSuspEndBBs    []llvm.BasicBlock
+	osrSuspVals      []llvm.Value
 	osrB0TailBB      llvm.BasicBlock
-	osrSlowSyncDone  bool
+	osrSlowSyncDone  []bool
 }
 
 type coroV2OSRSlot struct {
@@ -112,15 +114,22 @@ type coroV2OSRSlot struct {
 	ty  llssa.Type
 }
 
+type coroV2OSRSyncCall struct {
+	call       *ssa.Call
+	blk        *ssa.BasicBlock
+	idx        int
+	sig        *types.Signature
+	afterDefer bool
+}
+
 type coroV2OSRPlan struct {
 	live             []bool
 	fastBlks         []bool
 	tailCalls        map[*ssa.Call]bool
 	tailBlocks       map[*ssa.BasicBlock]bool
-	syncCall         *ssa.Call
-	syncCallBlk      *ssa.BasicBlock
-	syncCallIdx      int
-	syncCalleeSig    *types.Signature
+	syncCalls        []coroV2OSRSyncCall
+	syncCallMap      map[*ssa.CallCommon]int
+	b0FirstSyncIdx   int
 	syncCallReenters bool
 	plainDefer       *ssa.Defer
 	plainDeferBlk    *ssa.BasicBlock
@@ -3898,7 +3907,30 @@ func (p *context) finishCoroV2Func(b llssa.Builder, f *ssa.Function) {
 		lpTy := ctx.StructType([]llvm.Type{ptrTy, i32Ty}, false)
 		lp := ib.CreateLandingPad(lpTy, 0, "corov2.tail.lp")
 		lp.SetCleanup(true)
-		ib.CreateRet(llvm.ConstNull(ptrTy))
+		if st.osrFastPlan != nil && !st.osrDeferActive.IsNil() {
+			i1Ty := prog.Bool().LLVMType()
+			lpadDeferBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.osr.lpad.defer")
+			lpadRetBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.osr.lpad.ret")
+			lpadDoneBlk := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.osr.lpad.done")
+			act := ib.CreateLoad(i1Ty, st.osrDeferActive, "corov2.osr.dact.val")
+			ib.CreateCondBr(act, lpadDeferBlk, lpadRetBlk)
+
+			b.SetCoroV2ScratchBlock(lpadDeferBlk)
+			ib.CreateStore(llvm.ConstInt(i1Ty, 0, false), st.osrDeferActive)
+			st.fn.SetCoroV2Lpad(lpadDoneBlk)
+			p.callCoroV2PlainDefer(b, st.osrFastPlan.plainDefer, st.osrDeferSlots)
+			ib.CreateBr(lpadRetBlk)
+
+			ib.SetInsertPointAtEnd(lpadRetBlk)
+			ib.CreateRet(llvm.ConstNull(ptrTy))
+
+			ib.SetInsertPointAtEnd(lpadDoneBlk)
+			lp2 := ib.CreateLandingPad(lpTy, 0, "corov2.tail.lp2")
+			lp2.SetCleanup(true)
+			ib.CreateRet(llvm.ConstNull(ptrTy))
+		} else {
+			ib.CreateRet(llvm.ConstNull(ptrTy))
+		}
 		st.fn.SetCoroV2Lpad(llvm.BasicBlock{})
 		return
 	}
@@ -4189,6 +4221,9 @@ func (p *context) callCoroV2PlainDefer(b llssa.Builder, d *ssa.Defer, slots []co
 func (p *context) coroV2Defer(b llssa.Builder, v *ssa.Defer) {
 	if st := p.coroV2; st != nil && st.osrFastPlan != nil && v == st.osrFastPlan.plainDefer {
 		p.storeCoroV2PlainDeferArgs(b, v, st.osrDeferSlots)
+		if !st.osrDeferActive.IsNil() {
+			b.LLVMBuilder().CreateStore(llvm.ConstInt(p.prog.Bool().LLVMType(), 1, false), st.osrDeferActive)
+		}
 		return
 	}
 	if v.DeferStack != nil {
@@ -4577,12 +4612,9 @@ func (p *context) coroV2EmitOSRFastAsyncDefer(b llssa.Builder, rd *ssa.RunDefers
 		deferArgs[i] = llssa.MakeRawExpr(val, s.ty)
 	}
 	line := p.coroV2Line(d.Pos())
-	deferSuspID := len(plan.slowEntries)
-	if plan.syncCall != nil {
-		deferSuspID++
-	}
+	deferSuspID := len(plan.slowEntries) + len(plan.syncCalls)
 	b.EmitCoroV2OSRSyncCall(
-		st.fn, dFn.LLVMValue(), dFn.LLVMType(), dOrigSig, deferArgs, st.syncDesc, line,
+		st.fn, dFn.LLVMValue(), dFn.LLVMType(), llvm.Value{}, dOrigSig, deferArgs, st.syncDesc, line,
 		func(savedCur, slot llvm.Value) {
 			// Evaluate the block's post-RunDefers loads and write the return
 			// values to fn.CoroV2ResParam() before tail-calling osrFn's
@@ -4634,6 +4666,7 @@ func (p *context) coroV2EmitOSRFastAsyncDefer(b llssa.Builder, rd *ssa.RunDefers
 			extra = append(extra, savedCur, slot)
 			b.EmitCoroV2OSRCall(st.fn, st.osrSlowFn, deferSuspID, extra)
 		},
+		nil,
 	)
 }
 
@@ -4672,6 +4705,9 @@ func (p *context) coroV2RunDefers(b llssa.Builder, v *ssa.RunDefers) {
 			if st.osrFastPlan.plainDeferAsync {
 				p.coroV2EmitOSRFastAsyncDefer(b, v)
 			} else {
+				if !st.osrDeferActive.IsNil() {
+					b.LLVMBuilder().CreateStore(llvm.ConstInt(p.prog.Bool().LLVMType(), 0, false), st.osrDeferActive)
+				}
 				p.callCoroV2PlainDefer(b, st.osrFastPlan.plainDefer, st.osrDeferSlots)
 			}
 		}
@@ -4777,12 +4813,15 @@ func (p *context) coroV2TryCall(b llssa.Builder, act llssa.DoAction, call *ssa.C
 			return r, true
 		}
 	}
-	if p.coroV2.osrFastPlan != nil && p.coroV2.osrFastPlan.syncCall != nil && call == &p.coroV2.osrFastPlan.syncCall.Call {
-		return p.coroV2EmitOSRFastSyncCall(b, call), true
+	if p.coroV2.osrFastPlan != nil && len(p.coroV2.osrFastPlan.syncCallMap) > 0 {
+		if syncIdx, ok := p.coroV2.osrFastPlan.syncCallMap[call]; ok {
+			return p.coroV2EmitOSRFastSyncCall(b, call, syncIdx), true
+		}
 	}
-	if p.coroV2.osrSlowPlan != nil && p.coroV2.osrSlowPlan.syncCall != nil &&
-		!p.coroV2.osrSlowSyncDone && call == &p.coroV2.osrSlowPlan.syncCall.Call {
-		return p.coroV2EmitOSRSlowSyncCall(b, act, call), true
+	if p.coroV2.osrSlowPlan != nil && len(p.coroV2.osrSlowPlan.syncCallMap) > 0 {
+		if syncIdx, ok := p.coroV2.osrSlowPlan.syncCallMap[call]; ok && !p.coroV2.osrSlowSyncDone[syncIdx] {
+			return p.coroV2EmitOSRSlowSyncCall(b, act, call, syncIdx), true
+		}
 	}
 	if p.coroV2.tailOnly {
 		if call.Method == nil {
@@ -5342,6 +5381,9 @@ func coroV2ComputeHeaderPreempt(f *ssa.Function, fastBlks, fastWrapBlks []bool) 
 func (p *context) coroV2MaybePreemptBackEdge(from *ssa.BasicBlock, pos token.Pos) {
 	st := p.coroV2
 	if st == nil || st.tailOnly || from == nil || (st.fastBlks != nil && st.fastBlks[from.Index]) {
+		return
+	}
+	if p.pkg != nil && corov2.IsBoundedStdlibLoopPkg(p.pkg.Path()) {
 		return
 	}
 	for _, header := range from.Succs {
@@ -6175,7 +6217,7 @@ func (p *context) coroV2CanEmitAvailableExternally(fn *ssa.Function) (*ssa.Funct
 // stack with zero coroutine allocation, and performs On-Stack Replacement (OSR)
 // by tail-calling a cold coroutine companion (fn$async.osr) only when execution
 // reaches a non-pure slowEntry.
-func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
+func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *coroV2OSRPlan {
 	if f == nil || len(f.Blocks) <= 1 || len(f.Blocks) > 260 {
 		return nil
 	}
@@ -6551,14 +6593,16 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 	}
 
 	type osrSyncCand struct {
-		call   *ssa.Call
-		idx    int
-		sig    *types.Signature
-		inLoop bool
+		call       *ssa.Call
+		idx        int
+		sig        *types.Signature
+		inLoop     bool
+		afterDefer bool
 	}
 	pure := make([]bool, n)
 	candTailCalls := make([]*ssa.Call, n)
-	candSyncCalls := make([]osrSyncCand, n)
+	candSyncCalls := make([][]osrSyncCand, n)
+	candSyncRetOk := make([]bool, n)
 	for _, blk := range f.Blocks {
 		if !live[blk.Index] {
 			continue
@@ -6572,18 +6616,27 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		if hasEntryPhi {
 			_, hasEntryPhi = blk.Instrs[0].(*ssa.Phi)
 		}
-		canSyncCand := (plainDefer == nil && blk != f.Blocks[0] && (!inLoop || !hasEntryPhi)) ||
-			(plainDefer != nil && blk == f.Blocks[0] && plainDeferBlk != f.Blocks[0])
+		canSyncCand := false
+		maxSyncPerBlk := 2
+		if inLoop {
+			canSyncCand = plainDefer == nil && blk != f.Blocks[0] && !hasEntryPhi
+			maxSyncPerBlk = 1
+		} else if plainDefer == nil || !plainDeferAsync {
+			canSyncCand = true
+		} else if blk == f.Blocks[0] && plainDeferBlk != f.Blocks[0] {
+			canSyncCand = true
+			maxSyncPerBlk = 1
+		}
 		inAfterDefer := plainDefer != nil && afterDefer[blk.Index]
 		seenPlainDefer := inAfterDefer && blk != plainDeferBlk
-		var blkSync osrSyncCand
+		var blkSyncs []osrSyncCand
 		var blkTail *ssa.Call
 		for idx, ins := range blk.Instrs {
 			if plainDefer != nil && ins == plainDefer {
 				seenPlainDefer = true
 				continue
 			}
-			if seenPlainDefer {
+			if seenPlainDefer && plainDeferAsync {
 				if _, isRD := ins.(*ssa.RunDefers); !isRD {
 					if sl, isSl := ins.(*ssa.Slice); isSl {
 						if !isSafeAfterDeferSlice(sl) {
@@ -6608,7 +6661,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 					canSyncCand = false
 				}
 			case *ssa.Panic:
-				if seenPlainDefer {
+				if seenPlainDefer && plainDeferAsync {
 					isPure = false
 				}
 				canSyncCand = false
@@ -6676,16 +6729,17 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				if !isSusp {
 					break
 				}
-				// Check if this single suspending call qualifies as a sync-fast call
-				// candidate for OSR (direct proven-acyclic OR stdlib interface invoke,
-				// return size <= 64 B, no local alloca args).
+				// Check if this suspending call qualifies as a sync-fast call
+				// candidate for OSR (direct proven-acyclic, stdlib interface
+				// invoke, or stdlib closure/funcval call; return size <= 64 B,
+				// no local alloca args).
 				if canSyncCand {
 					isValidTarget := false
-					if blkSync.call == nil {
+					if len(blkSyncs) < maxSyncPerBlk {
 						if directCV != nil {
 							isValidTarget = p.coroV2Analyzer.IsProvenAcyclicCall(f, directCV) ||
 								p.coroV2Analyzer.IsProvenStaticAcyclicCall(f, directCV)
-						} else if iv.Call.IsInvoke() && allowStdlibOSR && !argUsesLocalAlloca(iv.Call.Value) {
+						} else if allowStdlibOSR && !argUsesLocalAlloca(iv.Call.Value) {
 							isValidTarget = true
 						}
 					}
@@ -6703,7 +6757,13 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 								}
 							}
 							if canSyncCand {
-								blkSync = osrSyncCand{call: iv, idx: idx, sig: calleeSig, inLoop: inLoop}
+								blkSyncs = append(blkSyncs, osrSyncCand{
+									call:       iv,
+									idx:        idx,
+									sig:        calleeSig,
+									inLoop:     inLoop,
+									afterDefer: seenPlainDefer,
+								})
 							}
 						}
 					}
@@ -6827,27 +6887,30 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				break
 			}
 		}
+		if isPure && blkTail != nil && noTailCalls {
+			isPure = false
+			if canSyncCand && len(blkSyncs) > 0 {
+				candSyncRetOk[blk.Index] = true
+			}
+		}
 		pure[blk.Index] = isPure
 		if isPure {
 			candTailCalls[blk.Index] = blkTail
-		} else if canSyncCand && blkSync.call != nil {
-			candSyncCalls[blk.Index] = blkSync
+		} else if canSyncCand && len(blkSyncs) > 0 {
+			candSyncCalls[blk.Index] = blkSyncs
 		}
 	}
 	var (
-		syncCall         *ssa.Call
-		syncCallBlk      *ssa.BasicBlock
-		syncCallIdx      int
-		syncCalleeSig    *types.Signature
+		syncCalls        []coroV2OSRSyncCall
 		syncCallReenters bool
 	)
 	if !pure[0] {
-		if plainDefer == nil || candSyncCalls[0].call == nil {
+		if len(candSyncCalls[0]) == 0 {
 			return nil
 		}
-		// Allow a single pre-defer sync-fast call in Blocks[0] (e.g.
-		// fd.readLock() / fd.writeLock() in internal/poll.(*FD).Read/Write)
-		// provided Blocks[0]'s successors have no entry Phis.
+		// Allow sync-fast calls in Blocks[0] (e.g. fd.readLock(),
+		// GetBufferedEncoder + marshalEncode, PeekKind) provided Blocks[0]'s
+		// live successors have no entry Phis.
 		for _, s := range f.Blocks[0].Succs {
 			if live[s.Index] && corov2.LiveEdge(f.Blocks[0], s) && len(s.Instrs) > 0 {
 				if _, isPhi := s.Instrs[0].(*ssa.Phi); isPhi {
@@ -6855,11 +6918,15 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				}
 			}
 		}
-		sc0 := candSyncCalls[0]
-		syncCall = sc0.call
-		syncCallBlk = f.Blocks[0]
-		syncCallIdx = sc0.idx
-		syncCalleeSig = sc0.sig
+		for _, sc0 := range candSyncCalls[0] {
+			syncCalls = append(syncCalls, coroV2OSRSyncCall{
+				call:       sc0.call,
+				blk:        f.Blocks[0],
+				idx:        sc0.idx,
+				sig:        sc0.sig,
+				afterDefer: sc0.afterDefer,
+			})
+		}
 	}
 
 	// BFS from Blocks[0] staying strictly inside pure blocks.
@@ -6893,57 +6960,103 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 	// so functions whose only fast return is an error check (e.g. ReadValue's
 	// cached peekErr check) do not pay an extra OSR wrapper call on every hit.
 	errType := types.Universe.Lookup("error").Type()
-	checkHasSuccessFastRet := func(blks []bool) bool {
-		for _, blk := range f.Blocks {
-			if !blks[blk.Index] || len(blk.Instrs) == 0 || candTailCalls[blk.Index] != nil {
+	isAllocMayHoldSuccessErr := func(al *ssa.Alloc, blks []bool) bool {
+		if al == nil || al.Heap {
+			return false
+		}
+		refs, ok := nonDebugReferrers(al)
+		if !ok {
+			return false
+		}
+		for _, r := range refs {
+			st, ok := r.(*ssa.Store)
+			if !ok || st.Addr != al || st.Block() == nil || !blks[st.Block().Index] {
 				continue
 			}
-			ret, isRet := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return)
-			if !isRet {
-				continue
-			}
-			if fRes == nil || fRes.Len() == 0 || !types.Identical(fRes.At(fRes.Len()-1).Type(), errType) {
+			if c, ok := st.Val.(*ssa.Const); ok && c.IsNil() {
 				return true
 			}
-			v := ret.Results[len(ret.Results)-1]
-			if c, ok := v.(*ssa.Const); ok && c.IsNil() {
+			if _, isCall := st.Val.(*ssa.Call); isCall {
 				return true
 			}
-			if plainDefer != nil && plainDeferBlk.Dominates(blk) {
-				if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
-					// Trace `*t_ret = val` stored earlier in the same return block.
-					for k := len(blk.Instrs) - 2; k >= 0; k-- {
-						if st, ok := blk.Instrs[k].(*ssa.Store); ok && st.Addr == u.X {
-							if c, ok := st.Val.(*ssa.Const); ok && c.IsNil() {
-								return true
-							}
-							if _, isCall := st.Val.(*ssa.Call); isCall {
-								return true
-							}
-							if _, isEx := st.Val.(*ssa.Extract); isEx {
-								return true
-							}
-							break
+			if _, isEx := st.Val.(*ssa.Extract); isEx {
+				return true
+			}
+		}
+		return false
+	}
+	isBlockSuccessFastRet := func(blk *ssa.BasicBlock, blks []bool) bool {
+		if candSyncRetOk[blk.Index] {
+			return true
+		}
+		if len(blk.Instrs) == 0 || candTailCalls[blk.Index] != nil {
+			return false
+		}
+		ret, isRet := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return)
+		if !isRet {
+			return false
+		}
+		if fRes == nil || fRes.Len() == 0 || !types.Identical(fRes.At(fRes.Len()-1).Type(), errType) {
+			return true
+		}
+		v := ret.Results[len(ret.Results)-1]
+		if c, ok := v.(*ssa.Const); ok && c.IsNil() {
+			return true
+		}
+		if plainDefer != nil && plainDeferBlk.Dominates(blk) {
+			if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
+				// Trace `*t_ret = val` stored earlier in the same return block.
+				foundLocalStore := false
+				for k := len(blk.Instrs) - 2; k >= 0; k-- {
+					if st, ok := blk.Instrs[k].(*ssa.Store); ok && st.Addr == u.X {
+						foundLocalStore = true
+						if c, ok := st.Val.(*ssa.Const); ok && c.IsNil() {
+							return true
 						}
+						if _, isCall := st.Val.(*ssa.Call); isCall {
+							return true
+						}
+						if _, isEx := st.Val.(*ssa.Extract); isEx {
+							return true
+						}
+						if u2, isMul := st.Val.(*ssa.UnOp); isMul && u2.Op == token.MUL {
+							if al2, ok := u2.X.(*ssa.Alloc); ok && isAllocMayHoldSuccessErr(al2, blks) {
+								return true
+							}
+						}
+						break
 					}
 				}
-			}
-			if phi, ok := v.(*ssa.Phi); ok {
-				pb := phi.Block()
-				for i, pred := range pb.Preds {
-					if !blks[pred.Index] || !corov2.LiveEdge(pred, pb) {
-						continue
-					}
-					if c, ok := phi.Edges[i].(*ssa.Const); ok && c.IsNil() {
+				if !foundLocalStore {
+					if al, ok := u.X.(*ssa.Alloc); ok && isAllocMayHoldSuccessErr(al, blks) {
 						return true
 					}
 				}
 			}
 		}
+		if phi, ok := v.(*ssa.Phi); ok {
+			pb := phi.Block()
+			for i, pred := range pb.Preds {
+				if !blks[pred.Index] || !corov2.LiveEdge(pred, pb) {
+					continue
+				}
+				if c, ok := phi.Edges[i].(*ssa.Const); ok && c.IsNil() {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	checkHasSuccessFastRet := func(blks []bool) bool {
+		for _, blk := range f.Blocks {
+			if blks[blk.Index] && isBlockSuccessFastRet(blk, blks) {
+				return true
+			}
+		}
 		return false
 	}
 	hasSuccessFastRet := checkHasSuccessFastRet(fastBlks)
-	if plainDefer != nil && !hasSuccessFastRet && !hasFastTail {
+	if plainDeferAsync && !hasSuccessFastRet && !hasFastTail {
 		return nil
 	}
 
@@ -6970,15 +7083,135 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		return dfs(f.Blocks[0])
 	}
 
-	// If the pure prefix has no success fast return (e.g. ReadValue, where
-	// cold consumeWhitespace precedes a single hot d.consumeValue call), or
-	// for compact I/O helpers (e.g. io.ReadAtLeast where min==0 already has a
-	// trivial fast return before the loop's single r.Read call), try including
-	// a single sync-fast call block whose pure continuation reaches a success
-	// fast return.
+	// First, greedily expand fastBlks across up to 5 acyclic sync-call blocks
+	// that can reach a success return or tail call (e.g. marshalEncode,
+	// unmarshalDecode, CheckNextValue).
+	const maxOSRSyncCalls = 5
+	if !plainDeferAsync && len(syncCalls) < maxOSRSyncCalls {
+		candAllowed := func(cands []osrSyncCand) bool {
+			return len(cands) > 0 && !cands[0].inLoop
+		}
+		acycEligible := make([]bool, n)
+		for _, blk := range f.Blocks {
+			if !live[blk.Index] {
+				continue
+			}
+			if pure[blk.Index] || candAllowed(candSyncCalls[blk.Index]) {
+				acycEligible[blk.Index] = true
+			}
+		}
+		reachesSuccess := make([]bool, n)
+		for _, blk := range f.Blocks {
+			if !acycEligible[blk.Index] {
+				continue
+			}
+			if candTailCalls[blk.Index] != nil || isBlockSuccessFastRet(blk, acycEligible) {
+				reachesSuccess[blk.Index] = true
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for _, blk := range f.Blocks {
+				if !acycEligible[blk.Index] || reachesSuccess[blk.Index] {
+					continue
+				}
+				for _, s := range blk.Succs {
+					if live[s.Index] && corov2.LiveEdge(blk, s) && reachesSuccess[s.Index] {
+						reachesSuccess[blk.Index] = true
+						changed = true
+						break
+					}
+				}
+			}
+		}
+		for len(syncCalls) < maxOSRSyncCalls {
+			var chosen *ssa.BasicBlock
+			var chosenBlks []bool
+			var chosenLoop, chosenTail bool
+			for _, blk := range f.Blocks {
+				if !fastBlks[blk.Index] {
+					continue
+				}
+				for _, succ := range blk.Succs {
+					if !live[succ.Index] || !corov2.LiveEdge(blk, succ) || fastBlks[succ.Index] {
+						continue
+					}
+					cands := candSyncCalls[succ.Index]
+					if !candAllowed(cands) || !reachesSuccess[succ.Index] {
+						continue
+					}
+					if len(syncCalls)+len(cands) > maxOSRSyncCalls {
+						continue
+					}
+					tryBlks := append([]bool(nil), fastBlks...)
+					tryBlks[succ.Index] = true
+					tryLoop, tryTail := hasFastLoop, hasFastTail
+					tq := []*ssa.BasicBlock{succ}
+					reentered := false
+					for len(tq) > 0 {
+						c := tq[0]
+						tq = tq[1:]
+						if candTailCalls[c.Index] != nil {
+							tryTail = true
+						}
+						for _, s2 := range c.Succs {
+							if !live[s2.Index] || !corov2.LiveEdge(c, s2) {
+								continue
+							}
+							if s2 == succ {
+								reentered = true
+								continue
+							}
+							if pure[s2.Index] {
+								if s2.Dominates(c) {
+									tryLoop = true
+								}
+								if !tryBlks[s2.Index] {
+									tryBlks[s2.Index] = true
+									tq = append(tq, s2)
+								}
+							}
+						}
+					}
+					if reentered {
+						continue
+					}
+					if !allowPureFastLoops && hasCycleWithout(tryBlks, nil) {
+						continue
+					}
+					if chosen == nil || succ.Index < chosen.Index {
+						chosen = succ
+						chosenBlks = tryBlks
+						chosenLoop = tryLoop
+						chosenTail = tryTail
+					}
+				}
+			}
+			if chosen == nil {
+				break
+			}
+			for _, sc := range candSyncCalls[chosen.Index] {
+				syncCalls = append(syncCalls, coroV2OSRSyncCall{
+					call:       sc.call,
+					blk:        chosen,
+					idx:        sc.idx,
+					sig:        sc.sig,
+					afterDefer: sc.afterDefer,
+				})
+			}
+			fastBlks = chosenBlks
+			hasFastLoop = chosenLoop
+			hasFastTail = chosenTail
+		}
+		hasSuccessFastRet = checkHasSuccessFastRet(fastBlks)
+	}
+
+	// If no acyclic syncCalls were added and plainDefer == nil, check if a
+	// single loop-contained sync-fast call block (e.g. io.ReadAtLeast's r.Read)
+	// reaches a success fast return.
 	needSyncCall := !hasSuccessFastRet && !hasFastTail
 	allowCompactLoopSync := allowPureFastLoops && len(f.Blocks) <= 12
-	if plainDefer == nil && (needSyncCall || (pkgPath == "io" && len(f.Blocks) <= 32) || allowCompactLoopSync) {
+	if len(syncCalls) == 0 && plainDefer == nil && (needSyncCall || (pkgPath == "io" && len(f.Blocks) <= 32) || allowCompactLoopSync) {
 		var chosen *ssa.BasicBlock
 		var chosenBlks []bool
 		var chosenLoop, chosenTail, chosenReenters bool
@@ -6990,13 +7223,11 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				if !live[succ.Index] || !corov2.LiveEdge(blk, succ) || fastBlks[succ.Index] {
 					continue
 				}
-				sc := candSyncCalls[succ.Index]
-				if sc.call == nil {
+				cands := candSyncCalls[succ.Index]
+				if len(cands) != 1 || !cands[0].inLoop {
 					continue
 				}
-				if !needSyncCall && !(pkgPath == "io" && len(f.Blocks) <= 32) && !sc.inLoop {
-					continue
-				}
+				sc := cands[0]
 				// Simulate extending fastBlks through succ + pure blocks reachable from succ.
 				tryBlks := append([]bool(nil), fastBlks...)
 				tryBlks[succ.Index] = true
@@ -7028,9 +7259,6 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 						}
 					}
 				}
-				// If a loop-contained syncCall block can re-enter itself through
-				// pure blocks in tryBlks (e.g. io.ReadAtLeast: b2 -> b4 -> b5 -> b2),
-				// detect reachability back to succ as reentered.
 				if !reentered && sc.inLoop {
 					rvis := make([]bool, n)
 					rq := make([]*ssa.BasicBlock, 0, 8)
@@ -7064,9 +7292,6 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 						}
 					}
 				}
-				if reentered && !sc.inLoop {
-					continue
-				}
 				if !allowPureFastLoops && hasCycleWithout(tryBlks, succ) {
 					continue
 				}
@@ -7074,7 +7299,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 					continue
 				}
 				if chosen != nil && chosen != succ {
-					chosen = nil // ambiguous: more than one sync-call candidate reaches success
+					chosen = nil
 					break
 				}
 				chosen = succ
@@ -7084,16 +7309,15 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				chosenReenters = reentered
 			}
 		}
-		if chosen == nil {
-			if needSyncCall {
-				return nil
-			}
-		} else {
-			sc := candSyncCalls[chosen.Index]
-			syncCall = sc.call
-			syncCallBlk = chosen
-			syncCallIdx = sc.idx
-			syncCalleeSig = sc.sig
+		if chosen != nil {
+			sc := candSyncCalls[chosen.Index][0]
+			syncCalls = append(syncCalls, coroV2OSRSyncCall{
+				call:       sc.call,
+				blk:        chosen,
+				idx:        sc.idx,
+				sig:        sc.sig,
+				afterDefer: sc.afterDefer,
+			})
 			syncCallReenters = chosenReenters
 			fastBlks = chosenBlks
 			hasFastLoop = chosenLoop
@@ -7101,8 +7325,39 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			hasSuccessFastRet = true
 		}
 	}
-	if !allowPureFastLoops && (syncCall == nil && hasFastLoop || hasCycleWithout(fastBlks, syncCallBlk)) {
+	if !hasSuccessFastRet && !hasFastTail {
 		return nil
+	}
+	var excludedCycleBlk *ssa.BasicBlock
+	if syncCallReenters && len(syncCalls) == 1 {
+		excludedCycleBlk = syncCalls[0].blk
+	}
+	if !allowPureFastLoops && (len(syncCalls) == 0 && hasFastLoop || hasCycleWithout(fastBlks, excludedCycleBlk)) {
+		return nil
+	}
+
+	// Sort syncCalls deterministically by (blk.Index, idx) ascending and build
+	// lookup maps.
+	sort.Slice(syncCalls, func(i, j int) bool {
+		if syncCalls[i].blk.Index != syncCalls[j].blk.Index {
+			return syncCalls[i].blk.Index < syncCalls[j].blk.Index
+		}
+		return syncCalls[i].idx < syncCalls[j].idx
+	})
+	var syncCallMap map[*ssa.CallCommon]int
+	var syncCallBlkMap map[*ssa.BasicBlock][]int
+	b0FirstSyncIdx := -1
+	if len(syncCalls) > 0 {
+		syncCallMap = make(map[*ssa.CallCommon]int, len(syncCalls))
+		syncCallBlkMap = make(map[*ssa.BasicBlock][]int, len(syncCalls))
+		for k := range syncCalls {
+			sc := syncCalls[k]
+			syncCallMap[&sc.call.Call] = k
+			syncCallBlkMap[sc.blk] = append(syncCallBlkMap[sc.blk], k)
+			if sc.blk == f.Blocks[0] && b0FirstSyncIdx < 0 {
+				b0FirstSyncIdx = k
+			}
+		}
 	}
 
 	// Collect non-fast slowEntries reachable directly from fastBlks.
@@ -7129,10 +7384,11 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			}
 		}
 	}
-	if syncCallReenters && syncCallBlk != nil {
-		if _, seen := slowEntryID[syncCallBlk]; !seen {
-			slowEntryID[syncCallBlk] = len(slowEntries)
-			slowEntries = append(slowEntries, syncCallBlk)
+	if syncCallReenters && len(syncCalls) == 1 {
+		scBlk := syncCalls[0].blk
+		if _, seen := slowEntryID[scBlk]; !seen {
+			slowEntryID[scBlk] = len(slowEntries)
+			slowEntries = append(slowEntries, scBlk)
 		}
 	}
 	if plainDefer != nil {
@@ -7164,20 +7420,22 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			return nil
 		}
 	}
-	if len(slowEntries) == 0 && syncCall == nil && !plainDeferAsync {
+	if len(slowEntries) == 0 && len(syncCalls) == 0 && !plainDeferAsync {
 		return nil
 	}
 
-	// BFS from slowEntries (plus syncCallBlk when present) along all live edges to find slowReach.
+	// BFS from slowEntries (plus every syncCall block) along all live edges to find slowReach.
 	slowReach := make([]bool, n)
-	sq := make([]*ssa.BasicBlock, 0, len(slowEntries)+1)
+	sq := make([]*ssa.BasicBlock, 0, len(slowEntries)+len(syncCalls))
 	for _, se := range slowEntries {
 		slowReach[se.Index] = true
 		sq = append(sq, se)
 	}
-	if syncCallBlk != nil && !slowReach[syncCallBlk.Index] {
-		slowReach[syncCallBlk.Index] = true
-		sq = append(sq, syncCallBlk)
+	for _, sc := range syncCalls {
+		if !slowReach[sc.blk.Index] {
+			slowReach[sc.blk.Index] = true
+			sq = append(sq, sc.blk)
+		}
 	}
 	for len(sq) > 0 {
 		cur := sq[0]
@@ -7193,7 +7451,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		}
 	}
 	if slowReach[0] {
-		if syncCallBlk != f.Blocks[0] {
+		if b0FirstSyncIdx < 0 {
 			return nil
 		}
 		for _, blk := range f.Blocks {
@@ -7210,19 +7468,21 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 	if plainDefer != nil && f.Recover != nil {
 		slowReach[f.Recover.Index] = true
 	}
-	// If syncCallBlk has entry Phis, ensure it is also reachable from at least
-	// one slowReach predecessor so osrFn's Phi nodes have valid incoming edges.
-	if syncCallBlk != nil && len(syncCallBlk.Instrs) > 0 {
-		if _, hasPhi := syncCallBlk.Instrs[0].(*ssa.Phi); hasPhi {
-			hasSlowPred := false
-			for _, pred := range syncCallBlk.Preds {
-				if live[pred.Index] && corov2.LiveEdge(pred, syncCallBlk) && slowReach[pred.Index] {
-					hasSlowPred = true
-					break
+	// If any syncCall block has entry Phis, ensure it is also reachable from at
+	// least one slowReach predecessor so osrFn's Phi nodes have valid incoming edges.
+	for scBlk := range syncCallBlkMap {
+		if len(scBlk.Instrs) > 0 {
+			if _, hasPhi := scBlk.Instrs[0].(*ssa.Phi); hasPhi {
+				hasSlowPred := false
+				for _, pred := range scBlk.Preds {
+					if live[pred.Index] && corov2.LiveEdge(pred, scBlk) && slowReach[pred.Index] {
+						hasSlowPred = true
+						break
+					}
 				}
-			}
-			if !hasSlowPred {
-				return nil
+				if !hasSlowPred {
+					return nil
+				}
 			}
 		}
 	}
@@ -7233,19 +7493,19 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			break
 		}
 	}
-	if !hasOverlap && !hasFastLoop && syncCall == nil && plainDefer == nil && len(f.FreeVars) == 0 {
+	if !hasOverlap && !hasFastLoop && len(syncCalls) == 0 && plainDefer == nil && len(f.FreeVars) == 0 {
 		// Acyclic non-overlapping fast prefix on non-closures is already handled by FastWrapper / LazyEntry.
 		return nil
 	}
 
-	// Compute fastBlks that can reach any slowEntry or syncCallBlk (reverse BFS).
+	// Compute fastBlks that can reach any slowEntry or syncCall block (reverse BFS).
 	canReachSlow := make([]bool, n)
 	var revQ []*ssa.BasicBlock
 	for _, blk := range f.Blocks {
 		if !fastBlks[blk.Index] {
 			continue
 		}
-		if blk == syncCallBlk {
+		if len(syncCallBlkMap[blk]) > 0 {
 			canReachSlow[blk.Index] = true
 			revQ = append(revQ, blk)
 			continue
@@ -7347,22 +7607,41 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		}
 	}
 
-	var syncPreIdx map[ssa.Value]int
-	if syncCallBlk != nil {
-		syncPreIdx = make(map[ssa.Value]int, syncCallIdx)
-		for i := 0; i < syncCallIdx; i++ {
-			if val, ok := syncCallBlk.Instrs[i].(ssa.Value); ok {
-				syncPreIdx[val] = i
+	// Build instruction index map for every block containing syncCalls (plus b0
+	// for checking entry alloc positions).
+	syncBlkInstrIdx := make(map[*ssa.BasicBlock]map[ssa.Value]int, len(syncCallBlkMap)+1)
+	for scBlk := range syncCallBlkMap {
+		im := make(map[ssa.Value]int, len(scBlk.Instrs))
+		for i, ins := range scBlk.Instrs {
+			if val, ok := ins.(ssa.Value); ok {
+				im[val] = i
 			}
 		}
+		syncBlkInstrIdx[scBlk] = im
 	}
 
 	canOSRCopyAlloc := func(al *ssa.Alloc) bool {
-		if al == nil || !al.Heap || al.Block() == nil {
+		if al == nil || al.Block() == nil {
 			return false
 		}
 		db := al.Block()
-		if !fastBlks[db.Index] || slowReach[db.Index] || isBlockInLoop(db) {
+		if !fastBlks[db.Index] || isBlockInLoop(db) {
+			return false
+		}
+		if !al.Heap {
+			// Allow non-heap entry-block local slots (e.g. go/ssa's named
+			// return slots in functions with defer) to be copied by value on
+			// OSR exits when all uses across the function are direct loads/stores
+			// and the alloc precedes b0's earliest syncCall.
+			if db != f.Blocks[0] {
+				return false
+			}
+			if b0FirstSyncIdx >= 0 {
+				if alIdx, ok := syncBlkInstrIdx[f.Blocks[0]][al]; !ok || alIdx >= syncCalls[b0FirstSyncIdx].idx {
+					return false
+				}
+			}
+		} else if slowReach[db.Index] {
 			return false
 		}
 		ptrT, ok := al.Type().(*types.Pointer)
@@ -7379,7 +7658,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		}
 		for _, r := range refs {
 			rb := r.Block()
-			if rb == nil || !fastBlks[rb.Index] {
+			if al.Heap && (rb == nil || !fastBlks[rb.Index]) {
 				continue
 			}
 			switch u := r.(type) {
@@ -7395,6 +7674,9 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				return false
 			}
 		}
+		if !al.Heap {
+			return true
+		}
 		return p.coroV2ValueDoesNotEscapeEx(al, 0, true, false, nil)
 	}
 
@@ -7404,10 +7686,16 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 	var osrCopyAllocs []*ssa.Alloc
 	var osrCopyAllocSet map[*ssa.Alloc]bool
 	usedInBlk := make([][]int, n)
-	var usedInSyncPost []int
+	usedInSyncPost := make([][]int, len(syncCalls))
 	var opsBuf [8]*ssa.Value
-	var recordVal func(val ssa.Value, userBlk *ssa.BasicBlock, isPhiEdge bool, postSync bool) bool
-	recordVal = func(val ssa.Value, userBlk *ssa.BasicBlock, isPhiEdge bool, postSync bool) bool {
+	// recordVal ensures val (if defined in fastBlks) is transported to osrFn and
+	// records its usage in userBlk (when syncPostIdx < 0) or in
+	// usedInSyncPost[syncPostIdx] (when syncPostIdx >= 0). forceSameBlk must be
+	// true when defBlk == userBlk still requires OSR transport (e.g. a value
+	// defined before a syncCall in the same block and used after it, or a
+	// Phi edge).
+	var recordVal func(val ssa.Value, userBlk *ssa.BasicBlock, forceSameBlk bool, syncPostIdx int) bool
+	recordVal = func(val ssa.Value, userBlk *ssa.BasicBlock, forceSameBlk bool, syncPostIdx int) bool {
 		if val == nil {
 			return true
 		}
@@ -7425,8 +7713,8 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				osrVals = append(osrVals, val)
 				osrValShared = append(osrValShared, false)
 			}
-			if postSync {
-				usedInSyncPost = append(usedInSyncPost, vIdx)
+			if syncPostIdx >= 0 {
+				usedInSyncPost[syncPostIdx] = append(usedInSyncPost[syncPostIdx], vIdx)
 			} else if userBlk != nil {
 				usedInBlk[userBlk.Index] = append(usedInBlk[userBlk.Index], vIdx)
 			}
@@ -7439,9 +7727,9 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			if !fastBlks[defBlk.Index] {
 				return true
 			}
-			if !isPhiEdge && defBlk == userBlk {
-				// Defined earlier in the exact same slowReach block: always
-				// recomputed locally before this use; never needs OSR transport.
+			if !forceSameBlk && defBlk == userBlk {
+				// Defined earlier in the exact same slowReach block with no
+				// intervening syncCall: always recomputed locally before use.
 				return true
 			}
 			if al, isAl := v.(*ssa.Alloc); isAl && osrZeroAllocSet[al] {
@@ -7471,13 +7759,13 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				switch u := v.(type) {
 				case *ssa.FieldAddr:
 					if !isKnownNonNilAddr(u.X) && !isWrapNilCheckCall(u.X) {
-						if !recordVal(u.X, userBlk, isPhiEdge, postSync) {
+						if !recordVal(u.X, userBlk, forceSameBlk, syncPostIdx) {
 							return false
 						}
 					}
 				case *ssa.UnOp:
 					if u.Op == token.MUL && !isKnownNonNilAddr(u.X) && !isWrapNilCheckCall(u.X) {
-						if !recordVal(u.X, userBlk, isPhiEdge, postSync) {
+						if !recordVal(u.X, userBlk, forceSameBlk, syncPostIdx) {
 							return false
 						}
 					}
@@ -7491,20 +7779,20 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				switch u := v.(type) {
 				case *ssa.FieldAddr:
 					if !isKnownNonNilAddr(u.X) && !isWrapNilCheckCall(u.X) {
-						if !recordVal(u.X, userBlk, isPhiEdge, postSync) {
+						if !recordVal(u.X, userBlk, forceSameBlk, syncPostIdx) {
 							return false
 						}
 					}
 				case *ssa.UnOp:
 					if u.Op == token.MUL && !isKnownNonNilAddr(u.X) && !isWrapNilCheckCall(u.X) {
-						if !recordVal(u.X, userBlk, isPhiEdge, postSync) {
+						if !recordVal(u.X, userBlk, forceSameBlk, syncPostIdx) {
 							return false
 						}
 					}
 				}
 			}
-			if postSync {
-				usedInSyncPost = append(usedInSyncPost, vIdx)
+			if syncPostIdx >= 0 {
+				usedInSyncPost[syncPostIdx] = append(usedInSyncPost[syncPostIdx], vIdx)
 			} else if userBlk != nil {
 				usedInBlk[userBlk.Index] = append(usedInBlk[userBlk.Index], vIdx)
 			}
@@ -7517,6 +7805,8 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		if !slowReach[blk.Index] {
 			continue
 		}
+		scs := syncCallBlkMap[blk]
+		instrIdx := syncBlkInstrIdx[blk]
 		for idx, ins := range blk.Instrs {
 			if _, isDbg := ins.(*ssa.DebugRef); isDbg {
 				continue
@@ -7526,29 +7816,51 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 					if !live[pred.Index] || !corov2.LiveEdge(pred, blk) || !slowReach[pred.Index] {
 						continue
 					}
-					if !recordVal(phi.Edges[i], pred, true, false) {
+					if !recordVal(phi.Edges[i], pred, true, -1) {
 						return nil
 					}
 				}
 				continue
 			}
-			afterSync := blk == syncCallBlk && idx > syncCallIdx
 			for _, opPtr := range ins.Operands(opsBuf[:0]) {
-				if opPtr == nil {
+				if opPtr == nil || *opPtr == nil {
 					continue
 				}
-				if afterSync {
-					if *opPtr == syncCall {
+				op := *opPtr
+				if len(scs) == 0 {
+					if !recordVal(op, blk, false, -1) {
+						return nil
+					}
+					continue
+				}
+				if defIns, ok := op.(ssa.Instruction); ok && defIns.Block() == blk {
+					// Operand defined earlier in the same syncCall block:
+					// transport it for every syncCall k strictly between defIdx and idx.
+					defIdx, hasDef := instrIdx[op]
+					if !hasDef {
 						continue
 					}
-					if defIns, ok := (*opPtr).(ssa.Instruction); ok && defIns.Block() == syncCallBlk {
-						if _, isPre := syncPreIdx[*opPtr]; !isPre {
-							continue
+					for _, k := range scs {
+						scIdx := syncCalls[k].idx
+						if defIdx < scIdx && scIdx < idx {
+							if !recordVal(op, blk, true, k) {
+								return nil
+							}
 						}
 					}
+					continue
 				}
-				if !recordVal(*opPtr, blk, afterSync, afterSync) {
+				// Operand defined outside blk (or FreeVar): record for blk top
+				// AND for every syncCall k in blk preceding idx.
+				if !recordVal(op, blk, false, -1) {
 					return nil
+				}
+				for _, k := range scs {
+					if syncCalls[k].idx < idx {
+						if !recordVal(op, blk, true, k) {
+							return nil
+						}
+					}
 				}
 			}
 		}
@@ -7557,7 +7869,16 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		for _, se := range slowEntries {
 			if plainDeferBlk.Dominates(se) {
 				for _, arg := range plainDefer.Call.Args {
-					if !recordVal(arg, se, false, false) {
+					if !recordVal(arg, se, false, -1) {
+						return nil
+					}
+				}
+			}
+		}
+		for k, sc := range syncCalls {
+			if sc.afterDefer {
+				for _, arg := range plainDefer.Call.Args {
+					if !recordVal(arg, sc.blk, true, k) {
 						return nil
 					}
 				}
@@ -7571,10 +7892,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 	// Compute conservative per-exit liveness of osrVals so cold OSR exits and
 	// sync-call suspension paths pass ConstNull for dead osrVals instead of
 	// keeping unrelated fast-path values live across calls on the native stack.
-	numExits := len(slowEntries)
-	if syncCall != nil {
-		numExits++
-	}
+	numExits := len(slowEntries) + len(syncCalls)
 	osrValUsedByExit := make([][]bool, numExits)
 	for j, se := range slowEntries {
 		used := make([]bool, len(osrVals))
@@ -7587,8 +7905,8 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			for _, vi := range usedInBlk[cur.Index] {
 				used[vi] = true
 			}
-			if cur == syncCallBlk {
-				for _, vi := range usedInSyncPost {
+			for _, k := range syncCallBlkMap[cur] {
+				for _, vi := range usedInSyncPost[k] {
 					used[vi] = true
 				}
 			}
@@ -7601,15 +7919,15 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		}
 		osrValUsedByExit[j] = used
 	}
-	if syncCall != nil {
+	for k, sc := range syncCalls {
 		used := make([]bool, len(osrVals))
-		for _, vi := range usedInSyncPost {
+		for _, vi := range usedInSyncPost[k] {
 			used[vi] = true
 		}
 		vis := make([]bool, n)
 		var wq []*ssa.BasicBlock
-		for _, s := range syncCallBlk.Succs {
-			if live[s.Index] && corov2.LiveEdge(syncCallBlk, s) && slowReach[s.Index] && !vis[s.Index] {
+		for _, s := range sc.blk.Succs {
+			if live[s.Index] && corov2.LiveEdge(sc.blk, s) && slowReach[s.Index] && !vis[s.Index] {
 				vis[s.Index] = true
 				wq = append(wq, s)
 			}
@@ -7620,8 +7938,8 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 			for _, vi := range usedInBlk[cur.Index] {
 				used[vi] = true
 			}
-			if cur == syncCallBlk {
-				for _, vi := range usedInSyncPost {
+			for _, k2 := range syncCallBlkMap[cur] {
+				for _, vi := range usedInSyncPost[k2] {
 					used[vi] = true
 				}
 			}
@@ -7632,14 +7950,27 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 				}
 			}
 		}
-		osrValUsedByExit[len(slowEntries)] = used
+		// Values defined in sc.blk at or after sc.idx have not yet been computed
+		// when suspending at sc, so pass ConstNull from fastWrap (osrSlowFn will
+		// recompute and publish them after resuming from sc).
+		if !syncCallReenters {
+			im := syncBlkInstrIdx[sc.blk]
+			for vi, v := range osrVals {
+				if defIns, ok := v.(ssa.Instruction); ok && defIns.Block() == sc.blk {
+					if defIdx, hasDef := im[v]; hasDef && defIdx >= sc.idx {
+						used[vi] = false
+					}
+				}
+			}
+		}
+		osrValUsedByExit[len(slowEntries)+k] = used
 	}
 
 	// Build OSR companion signature:
 	//   (entryID int32, origParams..., osrVals..., osrCopyAllocs..., sePhis... [, $savedCur ptr, $slot ptr]) -> origResults.
 	origSig := p.patchType(f.Signature).(*types.Signature)
 	extraSync := 0
-	if syncCall != nil || plainDeferAsync {
+	if len(syncCalls) > 0 || plainDeferAsync {
 		extraSync = 2
 	}
 	paramVars := make([]*types.Var, 0, 1+len(f.Params)+len(osrVals)+len(osrCopyAllocs)+len(sePhis)+extraSync)
@@ -7657,7 +7988,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 	for i, phi := range sePhis {
 		paramVars = append(paramVars, types.NewParam(token.NoPos, nil, "$phi"+strconv.Itoa(i), p.patchType(phi.Type())))
 	}
-	if syncCall != nil || plainDeferAsync {
+	if len(syncCalls) > 0 || plainDeferAsync {
 		ptrTy := types.Typ[types.UnsafePointer]
 		paramVars = append(paramVars,
 			types.NewParam(token.NoPos, nil, "$savedCur", ptrTy),
@@ -7684,10 +8015,9 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function) *coroV2OSRPlan {
 		fastBlks:         fastBlks,
 		tailCalls:        tailCalls,
 		tailBlocks:       tailBlocks,
-		syncCall:         syncCall,
-		syncCallBlk:      syncCallBlk,
-		syncCallIdx:      syncCallIdx,
-		syncCalleeSig:    syncCalleeSig,
+		syncCalls:        syncCalls,
+		syncCallMap:      syncCallMap,
+		b0FirstSyncIdx:   b0FirstSyncIdx,
 		syncCallReenters: syncCallReenters,
 		plainDefer:       plainDefer,
 		plainDeferBlk:    plainDeferBlk,
@@ -7723,13 +8053,18 @@ func (p *context) beginCoroV2OSRFastWrapper(
 	}
 
 	var syncDesc llvm.Value
-	if plan.syncCall != nil || plan.plainDeferAsync {
+	if len(plan.syncCalls) > 0 || plan.plainDeferAsync {
 		goName := p.coroV2GoDisplayName(fn, f)
 		pos := p.funcInfoPosition(f)
 		syncDesc = p.pkg.EmitCoroV2FrameDesc(goName, pos.Filename)
 	}
 
 	ib := b.LLVMBuilder()
+	for _, fv := range f.FreeVars {
+		// Materialize closure env loads in Blocks[0] so they dominate all cold
+		// OSR exit, Once.Do slow, and sync-call suspension blocks.
+		p.compileValue(b, fv)
+	}
 	fastSlots := make(map[ssa.Value]coroV2OSRSlot, len(plan.osrVals))
 	for i, v := range plan.osrVals {
 		if _, isFV := v.(*ssa.FreeVar); isFV {
@@ -7754,6 +8089,7 @@ func (p *context) beginCoroV2OSRFastWrapper(
 	}
 
 	var deferSlots []coroV2OSRSlot
+	var deferActive llvm.Value
 	if plan.plainDefer != nil {
 		deferSlots = make([]coroV2OSRSlot, len(plan.plainDefer.Call.Args))
 		for i, arg := range plan.plainDefer.Call.Args {
@@ -7762,6 +8098,11 @@ func (p *context) beginCoroV2OSRFastWrapper(
 			slot := ib.CreateAlloca(llTy, "corov2.osr.da"+strconv.Itoa(i))
 			ib.CreateStore(llvm.ConstNull(llTy), slot)
 			deferSlots[i] = coroV2OSRSlot{ptr: slot, ty: ty}
+		}
+		if !plan.plainDeferAsync {
+			i1Ty := p.prog.Bool().LLVMType()
+			deferActive = ib.CreateAlloca(i1Ty, "corov2.osr.dact")
+			ib.CreateStore(llvm.ConstInt(i1Ty, 0, false), deferActive)
 		}
 	}
 	var syncDidSlot llvm.Value
@@ -7802,6 +8143,7 @@ func (p *context) beginCoroV2OSRFastWrapper(
 		osrFastSlots:   fastSlots,
 		osrCopyAllocs:  copyAllocs,
 		osrDeferSlots:  deferSlots,
+		osrDeferActive: deferActive,
 		osrSyncDidSlot: syncDidSlot,
 		osrExitRaw:     exitRaw,
 		osrExitBlks:    exitBlks,
@@ -7809,14 +8151,16 @@ func (p *context) beginCoroV2OSRFastWrapper(
 	}
 }
 
-func (p *context) coroV2EmitOSRFastSyncCall(b llssa.Builder, call *ssa.CallCommon) llssa.Expr {
+func (p *context) coroV2EmitOSRFastSyncCall(b llssa.Builder, call *ssa.CallCommon, syncIdx int) llssa.Expr {
 	st := p.coroV2
 	plan := st.osrFastPlan
+	sc := plan.syncCalls[syncIdx]
 	line := p.coroV2Line(call.Pos())
 	ib := b.LLVMBuilder()
+	exitID := len(plan.slowEntries) + syncIdx
 	emitSusp := func(savedCur, slot llvm.Value) {
 		extra := make([]llvm.Value, 0, len(plan.osrVals)+len(plan.osrCopyAllocs)+len(plan.sePhis)+2)
-		suspUsed := plan.osrValUsedByExit[len(plan.slowEntries)]
+		suspUsed := plan.osrValUsedByExit[exitID]
 		for i, v := range plan.osrVals {
 			if !suspUsed[i] {
 				ty := p.type_(v.Type(), llssa.InGo)
@@ -7839,7 +8183,16 @@ func (p *context) coroV2EmitOSRFastSyncCall(b llssa.Builder, call *ssa.CallCommo
 			extra = append(extra, llvm.ConstNull(ty.LLVMType()))
 		}
 		extra = append(extra, savedCur, slot)
-		b.EmitCoroV2OSRCall(st.fn, st.osrSlowFn, len(plan.slowEntries), extra)
+		b.EmitCoroV2OSRCall(st.fn, st.osrSlowFn, exitID, extra)
+	}
+	var onPanic func()
+	if sc.afterDefer && plan.plainDefer != nil && !plan.plainDeferAsync {
+		onPanic = func() {
+			if !st.osrDeferActive.IsNil() {
+				b.LLVMBuilder().CreateStore(llvm.ConstInt(p.prog.Bool().LLVMType(), 0, false), st.osrDeferActive)
+			}
+			p.callCoroV2PlainDefer(b, plan.plainDefer, st.osrDeferSlots)
+		}
 	}
 	if mthd := call.Method; mthd != nil {
 		o := p.compileValue(b, call.Value)
@@ -7850,37 +8203,67 @@ func (p *context) coroV2EmitOSRFastSyncCall(b llssa.Builder, call *ssa.CallCommo
 		}
 		args := p.compileValues(b, call.Args, hasVArg)
 		origSig := p.patchType(mthd.Type()).(*types.Signature)
-		return b.EmitCoroV2OSRSyncCallIfaceMethod(st.fn, im, origSig, args, st.syncDesc, line, emitSusp)
+		return b.EmitCoroV2OSRSyncCallIfaceMethod(st.fn, im, origSig, args, st.syncDesc, line, emitSusp, onPanic)
 	}
-	cv := call.Value.(*ssa.Function)
-	aFn, _, _ := p.compileFunction(cv)
-	origSig := p.patchType(cv.Signature).(*types.Signature)
-	args := p.compileValues(b, call.Args, p.funcKind(call.Value))
-	return b.EmitCoroV2OSRSyncCall(
-		st.fn, aFn.LLVMValue(), aFn.LLVMType(), origSig, args, st.syncDesc, line, emitSusp,
-	)
+	if cv, ok := call.Value.(*ssa.Function); ok {
+		aFn, _, _ := p.compileFunction(cv)
+		origSig := p.patchType(cv.Signature).(*types.Signature)
+		if p.coroV2IsSyncOnceDo(cv, call) {
+			oncePtr := p.compileValue(b, call.Args[0])
+			b.EmitCoroV2OnceDoGuard(oncePtr, func() {
+				fnArg := p.compileOnceClosureArg(b, call.Args[1])
+				b.EmitCoroV2OSRSyncCall(
+					st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, []llssa.Expr{oncePtr, fnArg}, st.syncDesc, line, emitSusp, onPanic,
+				)
+			})
+			return llssa.Nil
+		}
+		if isLock, ok := p.coroV2IsSyncMutexOp(cv, call); ok {
+			muPtr := p.compileValue(b, call.Args[0])
+			emitSlow := func() {
+				b.EmitCoroV2OSRSyncCall(
+					st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, []llssa.Expr{muPtr}, st.syncDesc, line, emitSusp, onPanic,
+				)
+			}
+			if isLock {
+				b.EmitCoroV2MutexLockGuard(muPtr, emitSlow)
+			} else {
+				b.EmitCoroV2MutexUnlockGuard(muPtr, emitSlow)
+			}
+			return llssa.Nil
+		}
+		args := p.compileValues(b, call.Args, p.funcKind(call.Value))
+		return b.EmitCoroV2OSRSyncCall(
+			st.fn, aFn.LLVMValue(), aFn.LLVMType(), llvm.Value{}, origSig, args, st.syncDesc, line, emitSusp, onPanic,
+		)
+	}
+	fnExpr := p.compileValue(b, call.Value)
+	args := p.compileDynamicCallValues(b, call, p.funcKind(call.Value))
+	origSig := p.patchType(call.Signature()).(*types.Signature)
+	return b.EmitCoroV2OSRSyncCallClosure(st.fn, fnExpr, origSig, args, st.syncDesc, line, emitSusp, onPanic)
 }
 
-func (p *context) coroV2EmitOSRSlowSyncCall(b llssa.Builder, act llssa.DoAction, call *ssa.CallCommon) llssa.Expr {
+func (p *context) coroV2EmitOSRSlowSyncCall(b llssa.Builder, act llssa.DoAction, call *ssa.CallCommon, syncIdx int) llssa.Expr {
 	st := p.coroV2
 	plan := st.osrSlowPlan
-	st.osrSlowSyncDone = true
+	sc := plan.syncCalls[syncIdx]
+	st.osrSlowSyncDone[syncIdx] = true
 	normalVal, _ := p.coroV2TryCall(b, act, call)
 
 	ctx := p.prog.LLVMContext()
 	ib := b.LLVMBuilder()
 	normalEndBB := ib.GetInsertBlock()
-	contBB := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.osr.sync_cont")
+	contBB := ctx.AddBasicBlock(st.fn.LLVMValue(), "corov2.osr.sync_cont."+strconv.Itoa(syncIdx))
 	ib.CreateBr(contBB)
 
-	ib.SetInsertPointAtEnd(st.osrSuspEndBB)
+	ib.SetInsertPointAtEnd(st.osrSuspEndBBs[syncIdx])
 	ib.CreateBr(contBB)
 
 	b.SetCoroV2RawBlock(contBB)
-	cRetTy := p.prog.RetType(plan.syncCalleeSig)
+	cRetTy := p.prog.RetType(sc.sig)
 	if cRetTy != p.prog.Void() && p.prog.SizeOf(cRetTy) > 0 {
-		phi := ib.CreatePHI(cRetTy.LLVMType(), "corov2.osr.sync_val")
-		phi.AddIncoming([]llvm.Value{normalVal.LLVMValue(), st.osrSuspVal}, []llvm.BasicBlock{normalEndBB, st.osrSuspEndBB})
+		phi := ib.CreatePHI(cRetTy.LLVMType(), "corov2.osr.sync_val."+strconv.Itoa(syncIdx))
+		phi.AddIncoming([]llvm.Value{normalVal.LLVMValue(), st.osrSuspVals[syncIdx]}, []llvm.BasicBlock{normalEndBB, st.osrSuspEndBBs[syncIdx]})
 		return llssa.MakeRawExpr(phi, cRetTy)
 	}
 	return normalVal
@@ -7960,7 +8343,7 @@ func (p *context) finishCoroV2OSRFastWrapper(b llssa.Builder, st *coroV2FuncStat
 				extra = append(extra, llvm.ConstNull(ty.LLVMType()))
 			}
 		}
-		if plan.syncCall != nil || plan.plainDeferAsync {
+		if len(plan.syncCalls) > 0 || plan.plainDeferAsync {
 			extra = append(extra, nullPtr, nullPtr)
 		}
 		b.EmitCoroV2OSRCall(st.fn, st.osrSlowFn, j, extra)
@@ -8062,16 +8445,12 @@ func (p *context) beginCoroV2OSRSlow(
 	}
 
 	var (
-		osrSuspEndBB llvm.BasicBlock
-		osrSuspVal   llvm.Value
-		osrB0TailBB  llvm.BasicBlock
 		deferPushBB  llvm.BasicBlock
-		suspEnterRaw llvm.BasicBlock
 		deferSuspRaw llvm.BasicBlock
 		savedCurVal  llvm.Value
 		slotVal      llvm.Value
 	)
-	if plan.syncCall != nil || plan.plainDeferAsync {
+	if len(plan.syncCalls) > 0 || plan.plainDeferAsync {
 		syncBase := sePhiBase + len(plan.sePhis)
 		savedCurVal = osrFn.Param(syncBase).LLVMValue()
 		slotVal = osrFn.Param(syncBase + 1).LLVMValue()
@@ -8080,14 +8459,15 @@ func (p *context) beginCoroV2OSRSlow(
 	if len(domSlowEntries) > 0 {
 		deferPushBB = ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.defer_push")
 	}
-	if plan.syncCall != nil {
-		suspEnterRaw = ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.susp")
+	suspEnterRaws := make([]llvm.BasicBlock, len(plan.syncCalls))
+	for k := range plan.syncCalls {
+		suspEnterRaws[k] = ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.susp."+strconv.Itoa(k))
 	}
 	if plan.plainDeferAsync {
 		deferSuspRaw = ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.defer_susp")
 	}
 
-	// Build unified entry dispatch over all slow entries, syncCall suspend, and async defer suspend.
+	// Build unified entry dispatch over all slow entries, syncCall suspends, and async defer suspend.
 	type entryCase struct {
 		id  int
 		blk llvm.BasicBlock
@@ -8106,8 +8486,8 @@ func (p *context) beginCoroV2OSRSlow(
 		}
 	}
 	nextID := len(plan.slowEntries)
-	if !suspEnterRaw.IsNil() {
-		cases = append(cases, entryCase{nextID, suspEnterRaw})
+	for k := range plan.syncCalls {
+		cases = append(cases, entryCase{nextID, suspEnterRaws[k]})
 		nextID++
 	}
 	if !deferSuspRaw.IsNil() {
@@ -8125,25 +8505,55 @@ func (p *context) beginCoroV2OSRSlow(
 		}
 	}
 
-	if !suspEnterRaw.IsNil() {
-		// Populate the cold suspension-resume entry block: suspend waiting for
-		// the child started by fn, then load and zero the slab result temp.
-		b.SetCoroV2ScratchBlock(suspEnterRaw)
-		coro.EmitSuspendPoint(p.coroV2Line(plan.syncCall.Pos()))
-		cRetTy := p.prog.RetType(plan.syncCalleeSig)
+	st := &coroV2FuncState{
+		coro:             coro,
+		fn:               osrFn,
+		goFn:             f,
+		origSig:          sig,
+		lpadBlk:          lpadBlk,
+		unwindBlk:        unwindBlk,
+		osrSlowPlan:      plan,
+		osrSlowSlots:     slowSlots,
+		osrEnterRaw:      enterRaw,
+		osrSlowSePhiVals: sePhiVals,
+		osrSuspEndBBs:    make([]llvm.BasicBlock, len(plan.syncCalls)),
+		osrSuspVals:      make([]llvm.Value, len(plan.syncCalls)),
+		osrSlowSyncDone:  make([]bool, len(plan.syncCalls)),
+	}
+	p.coroV2 = st
+
+	for k, sc := range plan.syncCalls {
+		// Populate each cold suspension-resume entry block: push plainDefer if
+		// this syncCall occurs after it, suspend waiting for the child started
+		// by fn, then load and zero the slab result temp.
+		b.SetCoroV2ScratchBlock(suspEnterRaws[k])
+		if sc.afterDefer && plan.plainDefer != nil {
+			p.coroV2Defer(b, plan.plainDefer)
+		}
+		coro.EmitSuspendPoint(p.coroV2Line(sc.call.Pos()))
+		cRetTy := p.prog.RetType(sc.sig)
+		var suspVal llvm.Value
 		if cRetTy != p.prog.Void() && p.prog.SizeOf(cRetTy) > 0 {
-			osrSuspVal = ib.CreateLoad(cRetTy.LLVMType(), slotVal, "corov2.osr.susp_val")
+			suspVal = ib.CreateLoad(cRetTy.LLVMType(), slotVal, "corov2.osr.susp_val."+strconv.Itoa(k))
 			coro.EmitZeroSlabTemp(slotVal, uint64(p.prog.SizeOf(cRetTy)))
 		}
 		coro.EmitCheckPanic(unwindBlk)
-		osrSuspEndBB = ib.GetInsertBlock()
-		if plan.syncCallBlk == f.Blocks[0] {
-			osrB0TailBB = ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.b0_tail")
+		st.osrSuspEndBBs[k] = ib.GetInsertBlock()
+		st.osrSuspVals[k] = suspVal
+		if k == plan.b0FirstSyncIdx {
+			osrB0TailBB := ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.b0_tail")
 			ib.CreateBr(osrB0TailBB)
+			st.osrB0TailBB = osrB0TailBB
+			var scExpr llssa.Expr
 			if cRetTy != p.prog.Void() && p.prog.SizeOf(cRetTy) > 0 {
-				p.bvals[plan.syncCall] = llssa.MakeRawExpr(osrSuspVal, cRetTy)
+				scExpr = llssa.MakeRawExpr(suspVal, cRetTy)
 			} else if cRetTy != p.prog.Void() {
-				p.bvals[plan.syncCall] = p.prog.Zero(cRetTy)
+				scExpr = p.prog.Zero(cRetTy)
+			}
+			if !scExpr.IsNil() {
+				p.bvals[sc.call] = scExpr
+				b.SetCoroV2ScratchBlock(osrB0TailBB)
+				p.coroV2PublishOSRSlot(b, sc.call, scExpr)
 			}
 		}
 	}
@@ -8157,23 +8567,6 @@ func (p *context) beginCoroV2OSRSlow(
 		coro.EmitCheckPanic(unwindBlk)
 		coro.EmitReturn(llvm.Value{})
 	}
-
-	p.coroV2 = &coroV2FuncState{
-		coro:             coro,
-		fn:               osrFn,
-		goFn:             f,
-		origSig:          sig,
-		lpadBlk:          lpadBlk,
-		unwindBlk:        unwindBlk,
-		osrSlowPlan:      plan,
-		osrSlowSlots:     slowSlots,
-		osrEnterRaw:      enterRaw,
-		osrSlowSePhiVals: sePhiVals,
-		osrSuspEndBB:     osrSuspEndBB,
-		osrSuspVal:       osrSuspVal,
-		osrB0TailBB:      osrB0TailBB,
-	}
-
 	if !deferPushBB.IsNil() {
 		b.SetCoroV2ScratchBlock(deferPushBB)
 		p.coroV2Defer(b, plan.plainDefer)

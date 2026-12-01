@@ -1,4 +1,4 @@
-//go:build go1.23 && !baremetal
+//go:build go1.23 && !baremetal && !((darwin || linux) && llgo_coro_v2)
 
 package runtime
 
