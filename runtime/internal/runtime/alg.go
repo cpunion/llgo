@@ -451,8 +451,11 @@ func structequal(p, q unsafe.Pointer) bool {
 		}
 		segmentStart = i + 1
 	}
-	// Remaining fields have no potentially-panicking interfaces, so a single
-	// direct pass suffices without running structFieldsHaveCheapMismatch first.
+	// Check cheap mismatches (scalars, string lengths) on remaining fields
+	// before reading string byte payloads so short-circuit order matches gc.
+	if structFieldsHaveCheapMismatch(fields[segmentStart:], p, q) {
+		return false
+	}
 	for i := segmentStart; i < len(fields); i++ {
 		ft := &fields[i]
 		if ft.Name_ == "_" {

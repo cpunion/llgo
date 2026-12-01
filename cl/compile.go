@@ -2799,10 +2799,12 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			}
 			if pos, ok := p.recvNilDerefChecks[v]; ok {
 				p.recordPanicSite(b, pos)
-				return p.compileCheckedDeref(b, v)
+				ret = p.compileCheckedDeref(b, v)
+				break
 			}
 			if _, ok := p.methodNilDerefChecks[v]; ok {
-				return p.compileCheckedDeref(b, v)
+				ret = p.compileCheckedDeref(b, v)
+				break
 			}
 			if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
 				return
@@ -2849,8 +2851,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 					fnSig := p.syscallFnSig(0)
 					cfn := b.Pkg.NewFunc(cname, fnSig, llssa.InC)
 					ret = b.Convert(p.type_(types.Typ[types.Uintptr], llssa.InGo), cfn.Expr)
-					p.bvals[iv] = ret
-					return ret
+					break
 				}
 			}
 		}
@@ -2969,8 +2970,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 					p.compileInstr(b, ins)
 				}
 			})
-			p.bvals[v] = ret
-			return
+			break
 		}
 		if st := p.coroV2; st != nil && st.syncFastPlan != nil && st.syncFastPlan.slabOutAlloc == v {
 			ret = st.syncOutLocal
