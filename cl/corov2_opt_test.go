@@ -290,8 +290,11 @@ func deferDynamic(ch chan int, fn func()) {
 	if body := extractIRDef(t, ir, `@"foo.deferPlain$async"(`); strings.Contains(body, "__llgo_coro_arm_recover") {
 		t.Fatalf("plain defer must not arm recover:\n%s", body)
 	}
-	if body := extractIRDef(t, ir, `@"foo.deferStaticAsyncNoRecover$async"(`); strings.Contains(body, "__llgo_coro_arm_recover") {
-		t.Fatalf("static non-recovering async defer must not arm recover:\n%s", body)
+	asyncBody := extractIRDef(t, ir, `@"foo.deferStaticAsyncNoRecover$async"(`)
+	asyncRes := extractIRDef(t, ir, `@"foo.deferStaticAsyncNoRecover$async.resume"(`)
+	if !strings.Contains(asyncBody, "arm_recover") && !strings.Contains(asyncRes, "arm_recover") &&
+		!strings.Contains(asyncBody, "bind_recover") && !strings.Contains(asyncRes, "bind_recover") {
+		t.Fatalf("async defer must keep recover arming to suspend g.Panicking during defer unwind:\n%s\n%s", asyncBody, asyncRes)
 	}
 	recBody := extractIRDef(t, ir, `@"foo.deferStaticAsyncWithRecover$async"(`)
 	recRes := extractIRDef(t, ir, `@"foo.deferStaticAsyncWithRecover$async.resume"(`)

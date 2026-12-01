@@ -3994,16 +3994,15 @@ func (p *context) emitCoroV2RunDefersBody(b llssa.Builder, st *coroV2FuncState, 
 		for _, site := range st.deferSites {
 			switch site.kind {
 			case coroDeferDirectPlain:
-				// Plain callees cannot call recover().
-			case coroDeferDirectAsync:
-				if site.goFn == nil || p.functionUsesRecover(site.goFn) || isCoroV2RecoverTransparent(site.goFn) {
-					needRecoverArm = true
-				}
+				// Plain callees cannot call recover() and do not poll g.Panicking.
 			case coroDeferBuiltin:
 				if site.builtinName == "recover" {
 					needRecoverArm = true
 				}
 			default:
+				// Async callees poll g.Panicking after sub-calls, so ArmRecover must
+				// temporarily save/clear g.Panicking during defer execution even if
+				// the deferred function itself does not call recover().
 				needRecoverArm = true
 			}
 			if needRecoverArm {
