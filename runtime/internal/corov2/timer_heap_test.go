@@ -22,7 +22,7 @@ func TestTimerHeapMovesAndRemoves(t *testing.T) {
 			h.update(timer, deadline)
 		}
 		for i, item := range h.items {
-			if !item.active || item.heapIdx != i || i > 0 && h.items[(i-1)/2].deadline > item.deadline {
+			if !item.active || int(item.heapIdx) != i || i > 0 && h.items[(i-1)/2].deadline > item.deadline {
 				t.Fatalf("step %d: invalid heap entry at %d", step, i)
 			}
 		}

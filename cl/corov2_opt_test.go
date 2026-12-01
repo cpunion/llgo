@@ -1,0 +1,534 @@
+//go:build !llgo
+
+package cl_test
+
+import (
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/cl"
+	llssa "github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llvm"
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+)
+
+func compileCoroV2OptIR(t *testing.T, pkgPath, src string, coroV2 bool) string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	conf := types.Config{Importer: importer.Default()}
+	mode := ssa.SanityCheckFunctions | ssa.InstantiateGenerics
+	ssaPkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage(pkgPath, file.Name.Name), []*ast.File{file}, mode)
+	if err != nil {
+		t.Fatalf("build ssa failed: %v", err)
+	}
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(coroV2)
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatalf("import runtime failed: %v", err)
+	}
+	prog.SetRuntime(rtPkg)
+
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, []*ast.File{file}, nil, false,
+		cl.Options{CoroV2: coroV2},
+	)
+	if err != nil {
+		t.Fatalf("compile failed (coroV2=%v): %v", coroV2, err)
+	}
+	if coroV2 {
+		if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+			t.Fatalf("LowerCoroV2Module failed: %v", err)
+		}
+	}
+	if err := llvm.VerifyModule(lpkg.Module(), llvm.ReturnStatusAction); err != nil {
+		t.Fatalf("VerifyModule failed (coroV2=%v): %v", coroV2, err)
+	}
+	return lpkg.String()
+}
+
+// extractIRDef finds the LLVM IR function definition whose `define ...` header contains needle.
+func extractIRDef(t *testing.T, ir, needle string) string {
+	t.Helper()
+	offset := 0
+	for {
+		idx := strings.Index(ir[offset:], "\ndefine ")
+		var lineStart int
+		if idx < 0 {
+			if offset == 0 && strings.HasPrefix(ir, "define ") {
+				lineStart = 0
+			} else {
+				t.Fatalf("missing function definition containing %q in IR", needle)
+			}
+		} else {
+			lineStart = offset + idx + 1
+		}
+		lineEnd := strings.IndexByte(ir[lineStart:], '\n')
+		if lineEnd < 0 {
+			lineEnd = len(ir) - lineStart
+		}
+		header := ir[lineStart : lineStart+lineEnd]
+		if strings.Contains(header, needle) {
+			rest := ir[lineStart:]
+			end := strings.Index(rest, "\n}\n")
+			if end < 0 {
+				return rest
+			}
+			return rest[:end+3]
+		}
+		offset = lineStart + lineEnd
+		if offset >= len(ir) {
+			t.Fatalf("missing function definition containing %q in IR", needle)
+		}
+	}
+}
+
+func irFuncAttrGroup(t *testing.T, ir, def string) string {
+	t.Helper()
+	firstLine := def
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	m := regexp.MustCompile(`#(\d+)`).FindStringSubmatch(firstLine)
+	if len(m) < 2 {
+		return ""
+	}
+	prefix := "attributes #" + m[1] + " = "
+	idx := strings.Index(ir, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := ir[idx:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		return rest[:nl]
+	}
+	return rest
+}
+
+func TestCoroV2LinkOnceODRLinkage(t *testing.T) {
+	const src = `package foo
+
+func Identity[T any](v T) T { return v }
+
+func Use(x int) int { return Identity(x) }
+`
+	irCoro := compileCoroV2OptIR(t, "foo", src, true)
+	fnCoro := extractIRDef(t, irCoro, `@"foo.Identity[int]"(`)
+	if !strings.Contains(fnCoro, "define linkonce_odr ") {
+		t.Fatalf("expected linkonce_odr linkage in CoroV2 mode, got:\n%s", fnCoro)
+	}
+
+	irPlain := compileCoroV2OptIR(t, "foo", src, false)
+	fnPlain := extractIRDef(t, irPlain, `@"foo.Identity[int]"(`)
+	if !strings.Contains(fnPlain, "define linkonce ") || strings.Contains(fnPlain, "define linkonce_odr ") {
+		t.Fatalf("expected plain linkonce linkage in non-CoroV2 mode, got:\n%s", fnPlain)
+	}
+}
+
+func TestCoroV2StaticConstVarargs(t *testing.T) {
+	const src = `package foo
+
+//go:noinline
+func readOnly(xs ...int) int {
+	if len(xs) == 0 {
+		return 0
+	}
+	return xs[0] + xs[len(xs)-1]
+}
+
+//go:noinline
+func mutates(xs ...int) int {
+	if len(xs) > 0 {
+		xs[0] = 99
+	}
+	return xs[0]
+}
+
+func CallConstRO() int {
+	return readOnly(1, 2, 3)
+}
+
+func CallConstMutated() int {
+	return mutates(1, 2, 3)
+}
+
+func CallDynamic(x int) int {
+	return readOnly(x, 2, 3)
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	ro := extractIRDef(t, ir, `@foo.CallConstRO(`)
+	if strings.Contains(ro, "AllocU") || strings.Contains(ro, "AllocZ") || strings.Contains(ro, "AllocAtomic") {
+		t.Fatalf("expected constant read-only varargs to avoid heap allocation:\n%s", ro)
+	}
+
+	mut := extractIRDef(t, ir, `@foo.CallConstMutated(`)
+	if !strings.Contains(mut, "Alloc") && !strings.Contains(mut, "alloca ") {
+		t.Fatalf("expected mutated varargs slice to materialize a writable backing array:\n%s", mut)
+	}
+	if strings.Contains(mut, "corov2.constvararg") {
+		t.Fatalf("mutated varargs must not reuse a read-only constant global:\n%s", mut)
+	}
+
+	dyn := extractIRDef(t, ir, `@foo.CallDynamic(`)
+	if strings.Contains(dyn, "corov2.constvararg") {
+		t.Fatalf("dynamic varargs must not be promoted to static constant global:\n%s", dyn)
+	}
+}
+
+func TestCoroV2SingleAllocCtorInline(t *testing.T) {
+	const src = `package foo
+
+type Box struct {
+	A int
+	B int
+	C string
+}
+
+func NewBox(a int, c string) *Box {
+	return &Box{A: a, C: c}
+}
+
+func SumNoEscape(a int) int {
+	b := NewBox(a, "ok")
+	b.B += a
+	return b.A + b.B + len(b.C)
+}
+
+func SumNoEscapeLoop(n int) int {
+	total := 0
+	for i := 0; i < n; i++ {
+		b := NewBox(i, "ok")
+		b.B += i
+		total += b.A + b.B + len(b.C)
+	}
+	return total
+}
+
+func ReturnEscapes(a int) *Box {
+	return NewBox(a, "esc")
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	noEsc := extractIRDef(t, ir, `@foo.SumNoEscape(`)
+	if strings.Contains(noEsc, "@foo.NewBox(") {
+		t.Fatalf("expected non-escaping single-alloc ctor to be inlined into stack slot:\n%s", noEsc)
+	}
+	if strings.Contains(noEsc, "AllocU") || strings.Contains(noEsc, "AllocZ") || strings.Contains(noEsc, "AllocAtomic") {
+		t.Fatalf("expected non-escaping single-alloc ctor to avoid heap allocation:\n%s", noEsc)
+	}
+
+	loopFn := extractIRDef(t, ir, `@"foo.SumNoEscapeLoop$async"(`)
+	if strings.Contains(loopFn, "@foo.NewBox(") {
+		t.Fatalf("expected non-escaping single-alloc ctor in loop to be inlined into local slot:\n%s", loopFn)
+	}
+
+	esc := extractIRDef(t, ir, `@foo.ReturnEscapes(`)
+	if !strings.Contains(esc, "@foo.NewBox(") && !strings.Contains(esc, "Alloc") {
+		t.Fatalf("escaping ctor return must remain heap-allocated:\n%s", esc)
+	}
+}
+
+func TestCoroV2DeferSkipRecoverArm(t *testing.T) {
+	const src = `package foo
+
+var sink int
+
+//go:noinline
+func plainCleanup(x int) { sink += x }
+
+//go:noinline
+func asyncCleanup(ch chan int) { ch <- 1 }
+
+//go:noinline
+func asyncRecover(ch chan int) {
+	ch <- 1
+	_ = recover()
+}
+
+func deferPlain(ch chan int) {
+	defer plainCleanup(1)
+	ch <- 2
+}
+
+func deferStaticAsyncNoRecover(ch chan int) {
+	defer asyncCleanup(ch)
+	ch <- 2
+}
+
+func deferStaticAsyncWithRecover(ch chan int) {
+	defer asyncRecover(ch)
+	ch <- 2
+}
+
+func deferDynamic(ch chan int, fn func()) {
+	defer fn()
+	ch <- 2
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	if body := extractIRDef(t, ir, `@"foo.deferPlain$async"(`); strings.Contains(body, "__llgo_coro_arm_recover") {
+		t.Fatalf("plain defer must not arm recover:\n%s", body)
+	}
+	if body := extractIRDef(t, ir, `@"foo.deferStaticAsyncNoRecover$async"(`); strings.Contains(body, "__llgo_coro_arm_recover") {
+		t.Fatalf("static non-recovering async defer must not arm recover:\n%s", body)
+	}
+	recBody := extractIRDef(t, ir, `@"foo.deferStaticAsyncWithRecover$async"(`)
+	recRes := extractIRDef(t, ir, `@"foo.deferStaticAsyncWithRecover$async.resume"(`)
+	if !strings.Contains(recBody, "arm_recover") && !strings.Contains(recRes, "arm_recover") &&
+		!strings.Contains(recBody, "bind_recover") && !strings.Contains(recRes, "bind_recover") {
+		t.Fatalf("recovering async defer must keep recover arming:\n%s\n%s", recBody, recRes)
+	}
+	dynBody := extractIRDef(t, ir, `@"foo.deferDynamic$async"(`)
+	dynRes := extractIRDef(t, ir, `@"foo.deferDynamic$async.resume"(`)
+	if !strings.Contains(dynBody, "arm_recover") && !strings.Contains(dynRes, "arm_recover") &&
+		!strings.Contains(dynBody, "bind_recover") && !strings.Contains(dynRes, "bind_recover") {
+		t.Fatalf("dynamic defer must keep recover arming:\n%s\n%s", dynBody, dynRes)
+	}
+}
+
+func TestCoroV2HeaderPreemptMerge(t *testing.T) {
+	const src = `package foo
+
+func multiBackedge(ch chan int, xs []int) int {
+	sum := 0
+	for i := 0; i < len(xs); i++ {
+		v := xs[i]
+		if v == 0 {
+			continue
+		}
+		if v < 0 {
+			sum -= v
+			continue
+		}
+		if v == 42 {
+			ch <- sum
+		}
+		sum += v
+	}
+	return sum
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+	entry := extractIRDef(t, ir, `@"foo.multiBackedge$async"(`)
+	if polls := strings.Count(entry, "__llgo_coro_poll_fair_root"); polls > 1 {
+		t.Fatalf("expected merged loop header preemption poll (<=1), got %d:\n%s", polls, entry)
+	}
+}
+
+func TestCoroV2MutexLockUnlockGuardAndOnceDo(t *testing.T) {
+	dir := t.TempDir()
+	const modSrc = "module example.com/mutexopt\n\ngo 1.24\n"
+	const goSrc = `package mutexopt
+
+import "sync"
+
+type State struct {
+	mu   sync.Mutex
+	rw   sync.RWMutex
+	once sync.Once
+	v    int
+}
+
+func (s *State) IncMutex() {
+	s.mu.Lock()
+	s.v++
+	s.mu.Unlock()
+}
+
+func (s *State) IncRWMutex() {
+	s.rw.Lock()
+	s.v++
+	s.rw.Unlock()
+}
+
+func (s *State) InitOnce(x int) int {
+	s.once.Do(func() { s.v = x })
+	return s.v
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte(goSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	cfg := &packages.Config{
+		Mode: packages.LoadAllSyntax,
+		Dir:  dir,
+		Fset: fset,
+		Env:  append(os.Environ(), "CGO_ENABLED=0"),
+	}
+	loaded, err := packages.Load(cfg, ".")
+	if err != nil {
+		t.Fatalf("packages.Load: %v", err)
+	}
+	ssaProg, ssaPkgs := ssautil.AllPackages(loaded, ssa.SanityCheckFunctions|ssa.InstantiateGenerics)
+	ssaProg.Build()
+	rtPkg, err := importer.For("source", nil).Import(llssa.PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
+	prog.EnableCoroV2(true)
+	prog.SetRuntime(rtPkg)
+	lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkgs[0], loaded[0].Syntax, nil, false,
+		cl.Options{CoroV2: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llssa.LowerCoroV2Module(prog, lpkg.Module()); err != nil {
+		t.Fatal(err)
+	}
+	if err := llvm.VerifyModule(lpkg.Module(), llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	ir := lpkg.String()
+
+	muFn := extractIRDef(t, ir, `(*State).IncMutex$async"(`)
+	if !strings.Contains(muFn, "cmpxchg ") {
+		t.Fatalf("expected inline cmpxchg fast-path for sync.Mutex.Lock/Unlock:\n%s", muFn)
+	}
+
+	rwFn := extractIRDef(t, ir, `(*State).IncRWMutex$async"(`)
+	if strings.Contains(rwFn, "cmpxchg ") {
+		t.Fatalf("sync.RWMutex must not be rewritten with sync.Mutex inline cmpxchg:\n%s", rwFn)
+	}
+
+	onceFn := extractIRDef(t, ir, `(*State).InitOnce$async"(`)
+	if !strings.Contains(onceFn, "load atomic i32") {
+		t.Fatalf("expected inline atomic load guard for sync.Once.Do:\n%s", onceFn)
+	}
+}
+
+func TestCoroV2PlainInlineLevelsAndKeepAlive(t *testing.T) {
+	const src = `package foo
+
+import "runtime"
+
+func TinyAdd(a, b int) int {
+	return a + b + 1
+}
+
+func KeepPtr(p *int) int {
+	v := *p
+	runtime.KeepAlive(p)
+	return v
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	tiny := extractIRDef(t, ir, `@foo.TinyAdd(`)
+	attrs := irFuncAttrGroup(t, ir, tiny)
+	if !strings.Contains(attrs, "alwaysinline") {
+		t.Fatalf("expected tiny acyclic Plain function to get alwaysinline attribute, got %q:\n%s", attrs, tiny)
+	}
+
+	ka := extractIRDef(t, ir, `@foo.KeepPtr(`)
+	if strings.Contains(ka, "@runtime.KeepAlive(") {
+		t.Fatalf("expected runtime.KeepAlive to lower to inline asm sideeffect:\n%s", ka)
+	}
+	if !strings.Contains(ka, "asm sideeffect") {
+		t.Fatalf("expected inline asm sideeffect in KeepPtr:\n%s", ka)
+	}
+}
+
+func TestCoroV2ReadonlyCaptureLoopSafety(t *testing.T) {
+	const src = `package foo
+
+//go:noinline
+func sink(f func() int) int { return f() }
+
+func LoopLocalReadonly(n int) int {
+	total := 0
+	for i := 0; i < n; i++ {
+		v := i * 3
+		total += sink(func() int { return v })
+	}
+	return total
+}
+
+func OuterMutatedInLoop(n int) []func() int {
+	out := make([]func() int, 0, n)
+	x := 0
+	for i := 0; i < n; i++ {
+		x += i
+		out = append(out, func() int { return x })
+	}
+	return out
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	local := extractIRDef(t, ir, `@"foo.LoopLocalReadonly$async"(`)
+	if strings.Contains(local, "AllocZ") || strings.Contains(local, "AllocAtomicZ") {
+		t.Fatalf("expected loop-local readonly capture to pack without separate var box:\n%s", local)
+	}
+
+	outer := extractIRDef(t, ir, `@"foo.OuterMutatedInLoop$async"(`)
+	if !strings.Contains(outer, "AllocZ") && !strings.Contains(outer, "AllocAtomicZ") {
+		t.Fatalf("outer variable mutated across loop iterations must keep a shared heap box:\n%s", outer)
+	}
+}
+
+func TestCoroV2LazyAndOSRFuncValuePhiCoercion(t *testing.T) {
+	// Mirrors go/build/constraint.minVersion: a Phi merging two bare *ssa.Function
+	// values across fast->slow lazy/OSR boundaries must coerce each bare function
+	// pointer into a Go closure pair {ptr, ptr} via CheckExpr.
+	const src = `package foo
+
+//go:noinline
+func fnA(ch chan int, x int) int {
+	ch <- x
+	return x + 1
+}
+
+//go:noinline
+func fnB(ch chan int, x int) int {
+	ch <- x
+	return x + 2
+}
+
+func PickAndCall(ch chan int, mode int, x int) int {
+	if mode == 0 {
+		return x
+	}
+	var f func(chan int, int) int
+	if mode == 1 {
+		f = fnA
+	} else {
+		f = fnB
+	}
+	return f(ch, x)
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+	if !strings.Contains(ir, "foo.PickAndCall$async") {
+		t.Fatalf("missing PickAndCall$async in IR")
+	}
+}

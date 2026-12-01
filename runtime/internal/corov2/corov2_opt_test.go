@@ -1,0 +1,262 @@
+package corov2
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func TestTrySendTryRecvLockFreeAndEdgeCases(t *testing.T) {
+	ch := NewChan(int(unsafe.Sizeof(int64(0))), 4, nil)
+
+	// Empty buffered channel: TryRecv returns (false, false).
+	var got int64
+	if ok, done := ch.TryRecv(unsafe.Pointer(&got), nil); done || ok {
+		t.Fatalf("empty TryRecv = (%v, %v), want (false, false)", ok, done)
+	}
+
+	// Fill buffer via TrySend.
+	for i := int64(1); i <= 4; i++ {
+		v := i * 10
+		if done, closed := ch.TrySend(unsafe.Pointer(&v), nil); !done || closed {
+			t.Fatalf("TrySend(%d) = (%v, %v), want (true, false)", v, done, closed)
+		}
+	}
+	// Full buffer: TrySend returns (false, false).
+	extra := int64(99)
+	if done, closed := ch.TrySend(unsafe.Pointer(&extra), nil); done || closed {
+		t.Fatalf("full TrySend = (%v, %v), want (false, false)", done, closed)
+	}
+
+	// Drain via TryRecv in FIFO order.
+	for i := int64(1); i <= 4; i++ {
+		got = -1
+		if ok, done := ch.TryRecv(unsafe.Pointer(&got), nil); !done || !ok || got != i*10 {
+			t.Fatalf("TryRecv[%d] = (%v, %v, %d), want (true, true, %d)", i, ok, done, got, i*10)
+		}
+	}
+
+	// Close with 1 buffered item: first TryRecv gets item, second gets zero + ok=false.
+	last := int64(777)
+	ch.TrySend(unsafe.Pointer(&last), nil)
+	if ok, errMsg := ch.Close(nil); !ok || errMsg != "" {
+		t.Fatalf("first Close = (%v, %q), want (true, \"\")", ok, errMsg)
+	}
+	if ok, _ := ch.Close(nil); ok {
+		t.Fatal("second Close returned ok=true")
+	}
+	if done, closed := ch.TrySend(unsafe.Pointer(&last), nil); done || !closed {
+		t.Fatalf("closed TrySend = (%v, %v), want (false, true)", done, closed)
+	}
+	got = -1
+	if ok, done := ch.TryRecv(unsafe.Pointer(&got), nil); !done || !ok || got != 777 {
+		t.Fatalf("drained-after-close TryRecv = (%v, %v, %d), want (true, true, 777)", ok, done, got)
+	}
+	got = 123
+	if ok, done := ch.TryRecv(unsafe.Pointer(&got), nil); !done || ok || got != 0 {
+		t.Fatalf("empty-closed TryRecv = (%v, %v, %d), want (false, true, 0)", ok, done, got)
+	}
+}
+
+func TestTrySendTryRecvConcurrentRace(t *testing.T) {
+	ch := NewChan(int(unsafe.Sizeof(int64(0))), 16, nil)
+	const n = 2000
+	var sentSum, recvSum atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := int64(1); i <= n; i++ {
+			v := i
+			for {
+				if done, _ := ch.TrySend(unsafe.Pointer(&v), nil); done {
+					sentSum.Add(v)
+					break
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for got := 0; got < n; {
+			var v int64
+			if ok, done := ch.TryRecv(unsafe.Pointer(&v), nil); done && ok {
+				recvSum.Add(v)
+				got++
+			}
+		}
+	}()
+	wg.Wait()
+	want := int64(n * (n + 1) / 2)
+	if sentSum.Load() != want || recvSum.Load() != want {
+		t.Fatalf("sent=%d recv=%d want=%d", sentSum.Load(), recvSum.Load(), want)
+	}
+}
+
+func TestInitChanSingleAlloc(t *testing.T) {
+	type box struct {
+		ch  Chan
+		buf [4]uint64
+	}
+	var b box
+	InitChan(&b.ch, int(unsafe.Sizeof(uint64(0))), 4, unsafe.Pointer(&b.buf[0]))
+	if b.ch.Cap() != 4 || b.ch.Len() != 0 {
+		t.Fatalf("InitChan cap=%d len=%d, want 4, 0", b.ch.Cap(), b.ch.Len())
+	}
+	v := uint64(0xdeadbeef)
+	if done, closed := b.ch.TrySend(unsafe.Pointer(&v), nil); !done || closed {
+		t.Fatalf("InitChan TrySend = (%v, %v)", done, closed)
+	}
+	var out uint64
+	if ok, done := b.ch.TryRecv(unsafe.Pointer(&out), nil); !done || !ok || out != v {
+		t.Fatalf("InitChan TryRecv = (%v, %v, %#x)", ok, done, out)
+	}
+}
+
+func TestSelectStart2CaseSmallAndHuge(t *testing.T) {
+	for _, numCases := range []int{2, 4, 10} {
+		t.Run("cases", func(t *testing.T) {
+			s := newTestScheduler(t, 2)
+			chans := make([]*Chan, numCases)
+			for i := range chans {
+				chans[i] = NewChan(int(unsafe.Sizeof(int64(0))), 1, nil)
+			}
+			// Immediate ready on last channel.
+			wantVal := int64(100 + numCases)
+			chans[numCases-1].TrySend(unsafe.Pointer(&wantVal), nil)
+
+			var got int64
+			ops := make([]SelectOp, numCases)
+			for i := range ops {
+				ops[i] = SelectOp{C: chans[i], Val: unsafe.Pointer(&got)}
+			}
+			var st SelectState
+			waiters := make([]Waiter, numCases)
+			g := &G{Sched: s}
+			chosen, recvOK, done, sendClosed := SelectStart(g, ops, &st, waiters)
+			if !done || !recvOK || sendClosed || chosen != numCases-1 || got != wantVal {
+				t.Fatalf("numCases=%d immediate SelectStart = (chosen=%d ok=%v done=%v closed=%v val=%d)",
+					numCases, chosen, recvOK, done, sendClosed, got)
+			}
+
+			// Blocking select woken by sender on channel 1.
+			var blockedGot int64
+			var wokeChosen atomic.Int64
+			wokeChosen.Store(-1)
+			s.RunMain(runMockCoro(s,
+				func(mg *G, _ *mockFrame) bool {
+					s.Spawn(mg, runMockCoro(s, func(sg *G, _ *mockFrame) bool {
+						v := int64(555 + numCases)
+						var sw Waiter
+						done, _ := chans[1].SendStart(sg, unsafe.Pointer(&v), &sw)
+						return !done
+					}))
+					for i := range ops {
+						ops[i] = SelectOp{C: chans[i], Val: unsafe.Pointer(&blockedGot)}
+					}
+					chIdx, ok, imm, _ := SelectStart(mg, ops, &st, waiters)
+					if imm {
+						if ok {
+							wokeChosen.Store(int64(chIdx))
+						}
+						return false
+					}
+					return true
+				},
+				func(mg *G, _ *mockFrame) bool {
+					if wokeChosen.Load() < 0 {
+						SelectCleanup(waiters)
+						wokeChosen.Store(int64(st.Chosen))
+					}
+					return false
+				},
+			))
+			if wokeChosen.Load() != 1 || blockedGot != int64(555+numCases) {
+				t.Fatalf("numCases=%d blocking select got chosen=%d val=%d, want 1, %d",
+					numCases, wokeChosen.Load(), blockedGot, 555+numCases)
+			}
+		})
+	}
+}
+
+func TestRetakeSyscallsAdvancingVsStuckTick(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	atomicStoreU32(&s.multiG, 1)
+	p := &s.ps[0]
+	var g G
+	g.Sched = s
+	g.curP = p
+	atomicStorePtr(&p.curG, unsafe.Pointer(&g))
+
+	// Enter syscall #1: tick advances from 0 -> 1.
+	s.EnterSyscall(&g)
+	lastTicks := make([]uint32, len(s.ps))
+	sameCount := make([]uint32, len(s.ps))
+
+	// First observation records tick=1 and must NOT report stuck.
+	if s.RetakeSyscalls(lastTicks, sameCount) {
+		t.Fatal("first RetakeSyscalls on fresh syscall should return false")
+	}
+	if lastTicks[0] != 1 || sameCount[0] != 1 {
+		t.Fatalf("lastTicks=%d sameCount=%d, want 1, 1", lastTicks[0], sameCount[0])
+	}
+
+	// Exit & re-enter syscall quickly: tick advances 1 -> 2, still NOT stuck!
+	s.ExitSyscall(&g)
+	s.EnterSyscall(&g)
+	if s.RetakeSyscalls(lastTicks, sameCount) {
+		t.Fatal("RetakeSyscalls on advancing syscallTick should return false")
+	}
+	if lastTicks[0] != 2 || sameCount[0] != 1 {
+		t.Fatalf("lastTicks=%d sameCount=%d, want 2, 1", lastTicks[0], sameCount[0])
+	}
+
+	// Second observation with unchanged tick=2 reports stuck=true.
+	if !s.RetakeSyscalls(lastTicks, sameCount) {
+		t.Fatal("RetakeSyscalls with unchanged syscallTick across ticks should return true")
+	}
+
+	s.ExitSyscall(&g)
+	// After exiting syscall, RetakeSyscalls must reset sameCount and return false.
+	if s.RetakeSyscalls(lastTicks, sameCount) {
+		t.Fatal("RetakeSyscalls after ExitSyscall should return false")
+	}
+	if sameCount[0] != 0 {
+		t.Fatalf("sameCount[0] after ExitSyscall = %d, want 0", sameCount[0])
+	}
+}
+
+func TestWakeForTimerDekkerEarlyDeadline(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	fired := make(chan struct{}, 1)
+	go func() {
+		s.RunMain(runMockCoro(s, func(g *G, _ *mockFrame) bool {
+			// Register a far timer first, then from an external thread register an
+			// earlier timer that must wake the parked worker via parkedTimerUntil.
+			s.AfterFunc(int64(5*time.Second), 0, func() {})
+
+			doneCh := NewChan(0, 1, nil)
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				s.AfterFunc(int64(5*time.Millisecond), 0, func() {
+					var zero struct{}
+					doneCh.TrySend(unsafe.Pointer(&zero), nil)
+				})
+			}()
+
+			var w Waiter
+			_, done := doneCh.RecvStart(g, nil, &w)
+			return !done
+		}))
+		close(fired)
+	}()
+
+	select {
+	case <-fired:
+	case <-time.After(1 * time.Second):
+		s.Stop()
+		t.Fatal("early timer failed to wake parked scheduler within 1s")
+	}
+}
