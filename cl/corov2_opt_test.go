@@ -769,3 +769,104 @@ func IsPtrErr(err error, target *myPtrErr) bool {
 		}
 	}
 }
+
+func TestCoroV2ColdSectionNoInvokeAndStringIterASCIIIR(t *testing.T) {
+	const src = `package foo
+
+type Box struct{ v int }
+
+//go:noinline
+func (b *Box) init(x int) int {
+	b.v = x
+	return b.v
+}
+
+var pkgInitCount int
+
+func init() {
+	pkgInitCount = 42
+}
+
+//go:noinline
+func asyncHelper(ch chan int) int {
+	return <-ch
+}
+
+func MultiStepWithDefer(ch chan int, m map[string]int, s string) (out int) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = -1
+		}
+	}()
+	v := m[s]
+	for k, mv := range m {
+		if k == s {
+			v += mv
+		}
+	}
+	for i, r := range s {
+		v += i + int(r)
+	}
+	a := asyncHelper(ch)
+	b := asyncHelper(ch)
+	var bx Box
+	return v + a + b + bx.init(a)
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	// 1. Cold section placement on Darwin/Linux, with cold attr only on .destroy.
+	var wantTextCold, wantConstCold string
+	switch runtime.GOOS {
+	case "darwin":
+		wantTextCold = `section "__TEXT,__text_cold,regular,pure_instructions"`
+		wantConstCold = `section "__TEXT,__const_cold"`
+	case "linux":
+		wantTextCold = `section ".text.cold"`
+		wantConstCold = `section ".rodata.cold"`
+	}
+	if wantTextCold != "" {
+		destroyDef := extractIRDef(t, ir, `@"foo.MultiStepWithDefer$async.destroy"(`)
+		if !strings.Contains(strings.SplitN(destroyDef, "\n", 2)[0], wantTextCold) {
+			t.Fatalf("expected .destroy in %s:\n%s", wantTextCold, destroyDef)
+		}
+		if !strings.Contains(irFuncAttrGroup(t, ir, destroyDef), "cold") {
+			t.Fatalf("expected .destroy to carry LLVM cold attribute:\n%s", destroyDef)
+		}
+		pkgInitDef := extractIRDef(t, ir, `@foo.init(`)
+		if !strings.Contains(strings.SplitN(pkgInitDef, "\n", 2)[0], wantTextCold) {
+			t.Fatalf("expected package foo.init in %s:\n%s", wantTextCold, pkgInitDef)
+		}
+		methodInitDef := extractIRDef(t, ir, `@"foo.(*Box).init"(`)
+		if strings.Contains(strings.SplitN(methodInitDef, "\n", 2)[0], wantTextCold) {
+			t.Fatalf("struct method (*Box).init must NOT be placed in cold text section:\n%s", methodInitDef)
+		}
+		if !strings.Contains(ir, wantConstCold) {
+			t.Fatalf("expected .corov2.str globals in %s", wantConstCold)
+		}
+		if strings.Contains(ir, `@"foo.MultiStepWithDefer$async.osr"(`) {
+			osrDef := extractIRDef(t, ir, `@"foo.MultiStepWithDefer$async.osr"(`)
+			if !strings.Contains(strings.SplitN(osrDef, "\n", 2)[0], wantTextCold) {
+				t.Fatalf("expected .osr in %s:\n%s", wantTextCold, osrDef)
+			}
+			if strings.Contains(irFuncAttrGroup(t, ir, osrDef), "cold") {
+				t.Fatalf(".osr must NOT carry LLVM cold attribute (hot I/O paths execute .osr):\n%s", osrDef)
+			}
+		}
+	}
+
+	// 2. Non-panicking runtime helpers must emit plain call, never invoke.
+	asyncDef := extractIRDef(t, ir, `@"foo.MultiStepWithDefer$async"(`)
+	for _, helper := range []string{"MapIterNext", "MapAccess1FastStr", "StringIterNext", "StringEqual", "InitStringIter", "InitMapIter"} {
+		for _, line := range strings.Split(asyncDef, "\n") {
+			if strings.Contains(line, helper) && strings.Contains(line, "invoke ") {
+				t.Fatalf("non-panicking helper %s must not use invoke in $async:\n%s", helper, line)
+			}
+		}
+	}
+
+	// 3. CoroV2 range string must inline the ASCII (< 0x80) fast path.
+	if !strings.Contains(asyncDef, "icmp ult i8 ") && !strings.Contains(asyncDef, "icmp sgt i8 ") {
+		t.Fatalf("expected inline ASCII check in MultiStepWithDefer$async:\n%s", asyncDef)
+	}
+}

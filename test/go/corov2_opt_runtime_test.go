@@ -854,3 +854,74 @@ func TestCoroV2Wave35AllocAtomicZAndFileIO(t *testing.T) {
 		t.Fatalf("dir Seek(0) = (%d, %v)", off, err)
 	}
 }
+
+// TestCoroV2StringRangeAndColdSectionStackTrace verifies Wave 36:
+//  1. CoroV2 inline ASCII fast-path for range string matches Go UTF-8 decoding
+//     across empty, pure ASCII, multi-byte UTF-8, and malformed byte sequences.
+//  2. Cold-section (.osr/.susp/.destroy/init) functions preserve runtime.Callers,
+//     FuncForPC, and panic/recover unwind semantics.
+func TestCoroV2StringRangeAndColdSectionStackTrace(t *testing.T) {
+	type step struct {
+		idx int
+		r   rune
+	}
+	cases := []struct {
+		name string
+		s    string
+		want []step
+	}{
+		{"empty", "", nil},
+		{"ascii", "aZ0!", []step{{0, 'a'}, {1, 'Z'}, {2, '0'}, {3, '!'}}},
+		{"utf8_mixed", "aé中😀b", []step{
+			{0, 'a'}, {1, 'é'}, {3, '中'}, {6, '😀'}, {10, 'b'},
+		}},
+		{"invalid_utf8", "x\xff\xc0\xafy\xe2\x82z", []step{
+			{0, 'x'}, {1, '\uFFFD'}, {2, '\uFFFD'}, {3, '\uFFFD'},
+			{4, 'y'}, {5, '\uFFFD'}, {6, '\uFFFD'}, {7, 'z'},
+		}},
+	}
+	for _, tc := range cases {
+		var got []step
+		for i, r := range tc.s {
+			got = append(got, step{i, r})
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: len=%d, want %d (%v vs %v)", tc.name, len(got), len(tc.want), got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s[%d]: got %+v, want %+v", tc.name, i, got[i], tc.want[i])
+			}
+		}
+	}
+
+	// Suspend and resume across a channel, then inspect runtime.Callers and
+	// verify panic/recover cleanup works through cold .destroy functions.
+	ch := make(chan int, 1)
+	done := make(chan string, 1)
+	go func() {
+		var recovered string
+		defer func() {
+			if r := recover(); r != nil {
+				recovered = r.(string)
+			}
+			done <- recovered
+		}()
+		v := <-ch
+		var pcs [8]uintptr
+		n := runtime.Callers(1, pcs[:])
+		if n == 0 {
+			panic("empty Callers")
+		}
+		if fn := runtime.FuncForPC(pcs[0]); fn == nil || fn.Name() == "" {
+			panic("nil FuncForPC")
+		}
+		if v == 7 {
+			panic("wave36-unwind-ok")
+		}
+	}()
+	ch <- 7
+	if got := <-done; got != "wave36-unwind-ok" {
+		t.Fatalf("recover through cold .destroy = %q, want %q", got, "wave36-unwind-ok")
+	}
+}
