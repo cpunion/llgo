@@ -569,9 +569,96 @@ func (p Package) EmitCoroV2AsyncToPlainBridge(
 	return plain
 }
 
+type coroV2DescKey struct {
+	name string
+	file string
+}
+
+func (p Program) coroV2ColdTextSection() string {
+	target := p.Target()
+	if target == nil || target.Target != "" || target.GOARCH == "wasm" {
+		return ""
+	}
+	switch target.effectiveGOOS() {
+	case "darwin", "ios":
+		return "__TEXT,__text_cold,regular,pure_instructions"
+	case "linux", "freebsd", "netbsd", "openbsd", "dragonfly", "android":
+		return ".text.cold"
+	}
+	return ""
+}
+
+func (p Program) coroV2ColdConstSection() string {
+	target := p.Target()
+	if target == nil || target.Target != "" || target.GOARCH == "wasm" {
+		return ""
+	}
+	switch target.effectiveGOOS() {
+	case "darwin", "ios":
+		return "__TEXT,__const_cold"
+	case "linux", "freebsd", "netbsd", "openbsd", "dragonfly", "android":
+		return ".rodata.cold"
+	}
+	return ""
+}
+
+// isCoroV2ColdFunctionName classifies coroutine split helpers and one-time
+// package init functions that should live in the cold text section so hot
+// functions pack densely on 16 KiB pages and L1 I-cache lines. Only true
+// unwind-only destructors (.destroy/.cleanup) receive the LLVM cold attribute,
+// because .osr/.susp continuations (e.g. internal/poll.(*FD).Read$async.osr.resume)
+// can execute on hot I/O paths and must keep full-speed CodeGen.
+func isCoroV2ColdFunctionName(name string) (coldSection, coldAttr bool) {
+	if strings.HasSuffix(name, ".destroy") || strings.HasSuffix(name, ".cleanup") {
+		return true, true
+	}
+	if strings.Contains(name, "$async.osr") ||
+		strings.Contains(name, "$async.susp") ||
+		strings.Contains(name, "$async.slow") {
+		return true, false
+	}
+	// Package-level init functions run once at startup; avoid matching struct
+	// methods named init (e.g. (*T).init).
+	if !strings.Contains(name, ").init") &&
+		(strings.HasSuffix(name, ".init") ||
+			strings.HasSuffix(name, ".init$after") ||
+			strings.Contains(name, ".init$") ||
+			strings.Contains(name, ".init#")) {
+		return true, false
+	}
+	return false, false
+}
+
+func placeCoroV2ColdFunctions(prog Program, mod llvm.Module) {
+	coldTextSect := prog.coroV2ColdTextSection()
+	coldKind := llvm.AttributeKindID("cold")
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if fn.IsDeclaration() || fn.Section() != "" {
+			continue
+		}
+		coldSect, coldAttr := isCoroV2ColdFunctionName(fn.Name())
+		if !coldSect {
+			continue
+		}
+		if coldTextSect != "" {
+			fn.SetSection(coldTextSect)
+		}
+		if coldAttr && fn.GetEnumFunctionAttribute(coldKind).IsNil() {
+			fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(coldKind, 0))
+		}
+	}
+}
+
 // EmitCoroV2FrameDesc emits a private constant corov2.FrameDesc{Name, File}
-// global in p.
+// global in p, deduplicated per (goName, fileName).
 func (p Package) EmitCoroV2FrameDesc(goName, fileName string) llvm.Value {
+	key := coroV2DescKey{name: goName, file: fileName}
+	if p.coroV2Descs == nil {
+		p.coroV2Descs = make(map[coroV2DescKey]llvm.Value, 16)
+	}
+	if cached, ok := p.coroV2Descs[key]; ok {
+		return cached
+	}
 	prog := p.Prog
 	nameVal := p.constGoString(goName)
 	fileVal := p.constGoString(fileName)
@@ -580,6 +667,7 @@ func (p Package) EmitCoroV2FrameDesc(goName, fileName string) llvm.Value {
 	g.SetInitializer(prog.ctx.ConstStruct([]llvm.Value{nameVal, fileVal}, false))
 	g.SetGlobalConstant(true)
 	g.SetLinkage(llvm.PrivateLinkage)
+	p.coroV2Descs[key] = g
 	return g
 }
 
@@ -603,6 +691,9 @@ func (p Package) constGoString(s string) llvm.Value {
 			g.SetGlobalConstant(true)
 			g.SetUnnamedAddr(true)
 			g.SetLinkage(llvm.PrivateLinkage)
+			if sect := prog.coroV2ColdConstSection(); sect != "" {
+				g.SetSection(sect)
+			}
 			p.coroV2Strs[s] = g
 			dataPtr = g
 		}
@@ -3616,6 +3707,7 @@ func LowerCoroV2Module(prog Program, mod llvm.Module) error {
 	if err := mod.RunPasses(CoroV2PostCleanupPipeline, prog.TargetMachine(), pbo); err != nil {
 		return fmt.Errorf("run corov2 post-cleanup pipeline: %w", err)
 	}
+	placeCoroV2ColdFunctions(prog, mod)
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		return fmt.Errorf("verify module after corov2 split: %w", err)
 	}
@@ -3637,23 +3729,61 @@ func (b Builder) shouldEmitCoroV2Invoke(fn Expr) bool {
 	if fn.impl.IsNil() {
 		return false
 	}
+	if !fn.impl.IsAFunction().IsNil() &&
+		!fn.impl.GetEnumFunctionAttribute(llvm.AttributeKindID("nounwind")).IsNil() {
+		return false
+	}
 	name := fn.impl.Name()
 	if strings.HasPrefix(name, "llvm.") ||
 		strings.HasPrefix(name, "__llgo_coro_") ||
 		strings.HasSuffix(name, "$async") {
 		return false
 	}
+	if name == "runtime.KeepAlive" ||
+		strings.HasPrefix(name, "internal/bytealg.") ||
+		strings.HasPrefix(name, "internal/runtime/atomic.") ||
+		strings.HasPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/sync/atomic.") {
+		return false
+	}
+	switch name {
+	case "memcmp", "memchr", "memcpy", "memmove", "memset",
+		"strlen", "strnlen", "strcmp", "strncmp",
+		"clock_gettime", "clock_gettime_nsec_np":
+		return false
+	}
 	// Non-panicking runtime allocators/helpers must remain ordinary calls so
 	// entry-block heap allocations (e.g. named results used by f.Recover)
-	// strictly dominate corov2.lpad and corov2.unwind.
+	// strictly dominate corov2.lpad and corov2.unwind, and hot loops avoid
+	// dead landing-pad edges and __gcc_except_tab LSDA bloat.
 	if strings.HasPrefix(name, PkgRuntime+".") {
 		short := strings.TrimPrefix(name, PkgRuntime+".")
 		switch short {
 		case "AllocZ", "AllocU", "AllocAtomicZ", "AllocAtomicU", "AllocRoot", "FreeRoot", "New", "NewArray",
 			"Sigsetjmp", "Setjmp",
-			"NewItab", "TryItab", "IfacePtrData", "IfacePtrDataLocal", "strequal",
+			"NewItab", "TryItab", "IfacePtrData", "IfacePtrDataLocal", "IfaceType", "EfaceType", "Implements",
+			"MatchesClosure", "Typedmemmove", "Complex128Div",
+			"strequal", "StringEqual", "StringLess", "StringCat",
+			"StringToBytes", "StringToBytesWithLocal", "StringFromBytes",
+			"StringFromRunes", "StringToRunes", "StringFrom", "StringFromCStr",
+			"StringFromRune", "StringFromInt64", "StringFromUint64",
+			"InitStringIter", "NewStringIter", "StringIterNext",
+			"InitMapIter", "NewMapIter", "MapIterNext", "MapLen", "MapClear",
+			"MapAccess1Fast32", "MapAccess2Fast32",
+			"MapAccess1Fast64", "MapAccess2Fast64",
+			"MapAccess1FastStr", "MapAccess2FastStr",
+			"MapDeleteFast32", "MapDeleteFast64", "MapDeleteFastStr",
+			"mapaccess1_faststr", "mapaccess2_faststr",
+			"mapaccess1_fast32", "mapaccess2_fast32",
+			"mapaccess1_fast64", "mapaccess2_fast64",
+			"mapaccessSmallFastStr", "mapiterinit", "mapiternext",
+			"SliceCopy", "SliceClear",
+			"ChanLen", "ChanCap",
 			"memequal", "memequal0", "memequal8", "memequal16", "memequal32",
-			"memequal64", "memequal128", "memequalptr",
+			"memequal64", "memequal128", "memequalptr", "memequalzero",
+			"memhash", "memhash0", "memhash8", "memhash16", "memhash32",
+			"memhash64", "memhash128", "strhash",
+			"fastrand", "fastrandn", "fastrand64",
+			"GoString", "GoStringN", "GoBytes", "CString", "CBytes", "CStrCopy",
 			"PrintBool", "PrintByte", "PrintInt", "PrintUint", "PrintHex",
 			"PrintFloat", "PrintComplex", "PrintString", "PrintPointer",
 			"PrintSlice", "PrintNL", "PrintSpace":

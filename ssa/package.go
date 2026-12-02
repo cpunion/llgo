@@ -957,10 +957,11 @@ type aPackage struct {
 	fns        map[string]Function
 	pyobjs     map[string]PyObjRef
 	pymods     map[string]Global
-	strs       map[string]llvm.Value
-	goStrs     map[string]llvm.Value
-	coroV2Strs map[string]llvm.Value
-	fnlink     func(string) string
+	strs        map[string]llvm.Value
+	goStrs      map[string]llvm.Value
+	coroV2Strs  map[string]llvm.Value
+	coroV2Descs map[coroV2DescKey]llvm.Value
+	fnlink      func(string) string
 
 	iRoutine int
 

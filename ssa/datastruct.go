@@ -1202,7 +1202,66 @@ func (b Builder) Range(x Expr) Expr {
 //	t1 = next t0
 func (b Builder) Next(typ Type, iter Expr, isString bool) Expr {
 	if isString {
-		return b.InlineCall(b.Pkg.rtFunc("StringIterNext"), iter)
+		fn := b.Pkg.rtFunc("StringIterNext")
+		if !b.Prog.CoroV2Enabled() {
+			return b.InlineCall(fn, iter)
+		}
+		prog := b.Prog
+		iterTy := prog.rtType("StringIter")
+		strTy := prog.String()
+		intTy := prog.Int()
+		runeTy := prog.Int32()
+		ptrTy := prog.VoidPtr()
+		i8Ty := prog.ctx.Int8Type()
+		retTy := prog.retType(fn.raw.Type.(*types.Signature))
+
+		sPtr := b.impl.CreateStructGEP(iterTy.ll, iter.impl, 0, "")
+		posPtr := b.impl.CreateStructGEP(iterTy.ll, iter.impl, 1, "")
+		pos := llvm.CreateLoad(b.impl, intTy.ll, posPtr)
+		sLenPtr := b.impl.CreateStructGEP(strTy.ll, sPtr, 1, "")
+		sLen := llvm.CreateLoad(b.impl, intTy.ll, sLenPtr)
+		inBounds := b.impl.CreateICmp(llvm.IntSLT, pos, sLen, "")
+
+		blks := b.Func.MakeBlocks(5)
+		checkBlk, doneBlk, asciiBlk, utf8Blk, mergeBlk := blks[0], blks[1], blks[2], blks[3], blks[4]
+		b.If(Expr{inBounds, prog.Bool()}, checkBlk, doneBlk)
+
+		b.SetBlockEx(checkBlk, AtEnd, false)
+		sDataPtr := b.impl.CreateStructGEP(strTy.ll, sPtr, 0, "")
+		sData := llvm.CreateLoad(b.impl, ptrTy.ll, sDataPtr)
+		bytePtr := llvm.CreateInBoundsGEP(b.impl, i8Ty, sData, []llvm.Value{pos})
+		c := llvm.CreateLoad(b.impl, i8Ty, bytePtr)
+		isASCII := b.impl.CreateICmp(llvm.IntULT, c, llvm.ConstInt(i8Ty, 0x80, false), "")
+		b.If(Expr{isASCII, prog.Bool()}, asciiBlk, utf8Blk)
+
+		b.SetBlockEx(mergeBlk, AtEnd, false)
+		phi := b.Phi(retTy)
+		phi.AddIncoming(b, []BasicBlock{doneBlk, asciiBlk, utf8Blk}, func(i int, blk BasicBlock) Expr {
+			b.SetBlockEx(blk, AtEnd, false)
+			switch i {
+			case 0: // doneBlk
+				val := b.aggregateValue(retTy,
+					prog.BoolVal(false).impl,
+					llvm.ConstNull(intTy.ll),
+					llvm.ConstNull(runeTy.ll))
+				b.Jump(mergeBlk)
+				return val
+			case 1: // asciiBlk
+				nextPos := b.impl.CreateAdd(pos, llvm.ConstInt(intTy.ll, 1, false), "")
+				b.impl.CreateStore(nextPos, posPtr)
+				r := b.impl.CreateZExt(c, runeTy.ll, "")
+				val := b.aggregateValue(retTy, prog.BoolVal(true).impl, pos, r)
+				b.Jump(mergeBlk)
+				return val
+			default: // utf8Blk
+				val := b.InlineCall(fn, iter)
+				b.Jump(mergeBlk)
+				return val
+			}
+		})
+		b.SetBlockEx(mergeBlk, AtEnd, false)
+		b.blk.last = mergeBlk.last
+		return phi.Expr
 	}
 	prog := b.Prog
 	ktyp := prog.Type(typ.raw.Type.Underlying().(*types.Map).Key(), InGo)
