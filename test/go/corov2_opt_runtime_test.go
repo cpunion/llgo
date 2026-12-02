@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -667,5 +669,111 @@ func TestCoroV2Wave33FastStrMapAndUserAcyclicOSR(t *testing.T) {
 		if got := <-done; got != tc.want {
 			t.Fatalf("suspend(%v,%v,%v) = %d, want %d", tc.w1, tc.w2, tc.w3, got, tc.want)
 		}
+	}
+}
+
+type w34PtrErr struct{ tag string }
+
+func (e *w34PtrErr) Error() string { return e.tag }
+
+func TestCoroV2Wave34FaceConcreteCmpAndNonblockIO(t *testing.T) {
+	// 1. Concrete scalar & pointer interface equality edge cases.
+	var nilErr error
+	if nilErr == syscall.EINTR || !(nilErr != syscall.EINTR) {
+		t.Fatal("nil error must not equal syscall.EINTR")
+	}
+	eintr := error(syscall.EINTR)
+	eagain := error(syscall.EAGAIN)
+	if eintr != syscall.EINTR || eintr == syscall.EAGAIN || eagain != syscall.EAGAIN {
+		t.Fatal("syscall.Errno interface comparison mismatch")
+	}
+	var anyInt any = int(42)
+	if anyInt != int(42) || anyInt == int(43) || anyInt == int64(42) {
+		t.Fatal("int concrete interface comparison mismatch")
+	}
+	var nilPtr *w34PtrErr
+	var typedNilErr error = nilPtr
+	p1 := &w34PtrErr{tag: "a"}
+	p2 := &w34PtrErr{tag: "b"}
+	if typedNilErr == nil || typedNilErr != nilPtr || typedNilErr == p1 {
+		t.Fatal("typed-nil pointer interface comparison mismatch")
+	}
+	if error(p1) != p1 || error(p1) == p2 || nilErr == nilPtr {
+		t.Fatal("pointer interface comparison mismatch")
+	}
+
+	// 2. Non-blocking TCP pollable Read/Write path + concurrent EAGAIN wakeups.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+	srvDone := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			srvDone <- err
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 128)
+		for i := 0; i < 64; i++ {
+			if _, err := io.ReadFull(c, buf); err != nil {
+				srvDone <- err
+				return
+			}
+			if _, err := c.Write(buf); err != nil {
+				srvDone <- err
+				return
+			}
+		}
+		srvDone <- nil
+	}()
+	cc, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	defer cc.Close()
+	tx := make([]byte, 128)
+	rx := make([]byte, 128)
+	for i := 0; i < 64; i++ {
+		tx[0] = byte(i)
+		tx[127] = byte(255 - i)
+		if _, err := cc.Write(tx); err != nil {
+			t.Fatalf("tcp write %d: %v", i, err)
+		}
+		if _, err := io.ReadFull(cc, rx); err != nil {
+			t.Fatalf("tcp read %d: %v", i, err)
+		}
+		if rx[0] != tx[0] || rx[127] != tx[127] {
+			t.Fatalf("tcp echo mismatch at %d", i)
+		}
+	}
+	if err := <-srvDone; err != nil {
+		t.Fatalf("tcp server: %v", err)
+	}
+
+	// 3. Unpollable regular file Read/Write + lazy runtime.Callers/FuncForPC caches.
+	f, err := os.CreateTemp(t.TempDir(), "w34io-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer f.Close()
+	msg := []byte("wave34-unpollable-file-io")
+	if n, err := f.Write(msg); err != nil || n != len(msg) {
+		t.Fatalf("file Write = (%d, %v)", n, err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("file Seek: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if n, err := io.ReadFull(f, got); err != nil || n != len(msg) || string(got) != string(msg) {
+		t.Fatalf("file ReadFull = (%q, %v)", string(got), err)
+	}
+	pcs := make([]uintptr, 8)
+	if n := runtime.Callers(1, pcs); n == 0 {
+		t.Fatal("runtime.Callers returned 0")
+	} else if fn := runtime.FuncForPC(pcs[0]); fn == nil || fn.Name() == "" {
+		t.Fatalf("runtime.FuncForPC(%#x) returned nil/empty", pcs[0])
 	}
 }

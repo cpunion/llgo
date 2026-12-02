@@ -714,3 +714,58 @@ func LoopMultiCall(wait bool, n int) error {
 		t.Fatalf("unexpected OSR companion for loop non-stdlib function LoopMultiCall")
 	}
 }
+
+func TestCoroV2FaceConcreteEqualAndNoPtrDataIR(t *testing.T) {
+	const src = `package foo
+
+type myErrno uintptr
+
+func (e myErrno) Error() string { return "e" }
+
+type myPtrErr struct{ code int }
+
+func (e *myPtrErr) Error() string { return "p" }
+
+var noPtrInitTable = [64]uint32{1, 2, 3, 4}
+var ptrInitTable = [2]*int{nil, nil}
+
+func ReadInitTables(i int) (uint32, *int) {
+	return noPtrInitTable[i&63], ptrInitTable[i&1]
+}
+
+func IsEINTR(err error) bool {
+	return err == myErrno(4)
+}
+
+func IsNotEAGAIN(err error) bool {
+	return err != myErrno(35)
+}
+
+func IsPtrErr(err error, target *myPtrErr) bool {
+	return err == target
+}
+`
+	ir := compileCoroV2OptIR(t, "foo", src, true)
+
+	for _, sym := range []string{`@foo.IsEINTR(`, `@foo.IsNotEAGAIN(`, `@foo.IsPtrErr(`} {
+		fnIR := extractIRDef(t, ir, sym)
+		if strings.Contains(fnIR, "NewItab") {
+			t.Fatalf("%s should not materialize an itab for concrete scalar/pointer interface equality:\n%s", sym, fnIR)
+		}
+		if strings.Contains(fnIR, "EfaceEqual") {
+			t.Fatalf("%s should not fall back to runtime.EfaceEqual:\n%s", sym, fnIR)
+		}
+	}
+
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		wantSec := `section "` + llssa.CoroV2DarwinNoPtrDataSection + `"`
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.HasPrefix(line, `@foo.noPtrInitTable =`) && !strings.Contains(line, wantSec) {
+				t.Fatalf("expected @foo.noPtrInitTable in %s, got:\n%s", wantSec, line)
+			}
+			if strings.HasPrefix(line, `@foo.ptrInitTable =`) && strings.Contains(line, wantSec) {
+				t.Fatalf("@foo.ptrInitTable contains pointers and must not land in %s:\n%s", wantSec, line)
+			}
+		}
+	}
+}

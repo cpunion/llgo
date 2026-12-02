@@ -546,3 +546,64 @@ func TestFindRunnableStealsBeforeNonblockingNetpoll(t *testing.T) {
 		t.Fatalf("Netpoll(0) called %d times before stealing from peer ring, want 0", calls)
 	}
 }
+
+func TestFreeSuspFrameFastZeroSizes(t *testing.T) {
+	sizes := []uintptr{16, 32, 48, 64, 80, 96, 112, 128, 144, 192, 224, 256, 304, 320, 384, 512}
+	for _, sz := range sizes {
+		var g G
+		g.InitInlineArena()
+		saved := g.SlabCur
+		ptr := g.AllocFrameSlow(sz, 16, nil)
+		// Dirty every byte of the allocated frame.
+		buf := unsafe.Slice((*byte)(ptr), sz)
+		for i := range buf {
+			buf[i] = 0xA5
+		}
+		g.FreeSuspFrame(ptr, sz, saved, nil)
+		for i, b := range buf {
+			if b != 0 {
+				t.Fatalf("size=%d byte %d not zeroed after FreeSuspFrame: got %#x", sz, i, b)
+			}
+		}
+		if g.SlabCur != saved {
+			t.Fatalf("size=%d SlabCur = %p, want saved %p", sz, g.SlabCur, saved)
+		}
+	}
+}
+
+func TestRetakeSyscallsStepCapsSingleIdleStep(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	g := &G{Sched: s, curP: &s.ps[0]}
+	atomicStoreU32(&s.multiG, 1)
+	s.EnterSyscall(g)
+	s.pushGlobal(&G{Sched: s})
+
+	lastTicks := make([]uint32, 1)
+	stuckUs := make([]uint32, 1)
+
+	// Tick 1: first observation of syscallTick records tick and returns false.
+	if s.RetakeSyscallsStep(lastTicks, stuckUs, 2000) {
+		t.Fatal("first check on fresh tick should return false")
+	}
+	// Tick 2: a single 2000us wakeup must cap credit at 250us (< 500us) so it
+	// reports stuck without prematurely retaking P0 on a lone idle tick.
+	if !s.RetakeSyscallsStep(lastTicks, stuckUs, 2000) {
+		t.Fatal("second check on same tick should return true")
+	}
+	if got := atomicLoadU32(&s.ps[0].inSyscall); got != 1 {
+		t.Fatalf("premature retake on single 2000us step: inSyscall=%d (stuckUs=%d)", got, stuckUs[0])
+	}
+	if stuckUs[0] != 251 {
+		t.Fatalf("stuckUs after capped 2000us step = %d, want 251", stuckUs[0])
+	}
+	// Tick 3: a follow-up check confirming the syscall is genuinely stuck
+	// crosses 500us and retakes P0.
+	if !s.RetakeSyscallsStep(lastTicks, stuckUs, 250) {
+		t.Fatal("third check on same tick should return true")
+	}
+	if got := atomicLoadU32(&s.ps[0].inSyscall); got != 2 {
+		t.Fatalf("inSyscall after confirmed stuck tick = %d, want 2", got)
+	}
+	atomicStoreU32(&s.ps[0].inSyscall, 0)
+	s.Stop()
+}
