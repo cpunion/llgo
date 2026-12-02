@@ -477,3 +477,44 @@ func TestSchedulerHasIdleWorkers(t *testing.T) {
 		t.Fatal("HasIdleWorkers() = true after idleMs returned to 0")
 	}
 }
+
+func TestRetakeSyscallsStepExponentialBackoff(t *testing.T) {
+	s := newTestScheduler(t, 1)
+	g := &G{Sched: s, curP: &s.ps[0]}
+	atomicStoreU32(&s.multiG, 1)
+	s.EnterSyscall(g)
+	// Queue a runnable goroutine so hasRetakeReason(&s.ps[0]) is true.
+	s.pushGlobal(&G{Sched: s})
+
+	lastTicks := make([]uint32, 1)
+	stuckUs := make([]uint32, 1)
+
+	// First check observes the fresh syscall tick and must not report stuck.
+	if s.RetakeSyscallsStep(lastTicks, stuckUs, 20) {
+		t.Fatal("first RetakeSyscallsStep on fresh tick should return false")
+	}
+	if atomicLoadU32(&s.ps[0].inSyscall) != 1 {
+		t.Fatalf("unexpected retake on fresh tick: inSyscall=%d", atomicLoadU32(&s.ps[0].inSyscall))
+	}
+
+	// Exponential backoff steps: 20 + 40 + 80 + 160 = 300 (< 500 -> still inSyscall==1).
+	for _, step := range []uint32{20, 40, 80, 160} {
+		if !s.RetakeSyscallsStep(lastTicks, stuckUs, step) {
+			t.Fatalf("RetakeSyscallsStep(step=%d) = false, want true", step)
+		}
+		if atomicLoadU32(&s.ps[0].inSyscall) != 1 {
+			t.Fatalf("premature retake after step=%d (stuckUs=%d)", step, stuckUs[0])
+		}
+	}
+
+	// Next 200 us step crosses 500 us (1+300+200 = 501) and retakes P0 (inSyscall -> 2).
+	if !s.RetakeSyscallsStep(lastTicks, stuckUs, 200) {
+		t.Fatal("RetakeSyscallsStep(step=200) = false, want true")
+	}
+	if got := atomicLoadU32(&s.ps[0].inSyscall); got != 2 {
+		t.Fatalf("inSyscall after >=500us cumulative stuck time = %d, want 2", got)
+	}
+	// Cleanly release P0 back so compWorkerLoop doesn't linger.
+	atomicStoreU32(&s.ps[0].inSyscall, 0)
+	s.Stop()
+}

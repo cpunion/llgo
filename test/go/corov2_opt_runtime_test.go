@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -487,4 +489,66 @@ func TestCoroV2MultiCallOSRJSONSuspendPanicAndTimers(t *testing.T) {
 		}(w)
 	}
 	swg.Wait()
+}
+
+func TestCoroV2Wave32ProcPinSmall4AndPollOSR(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	// 1. Concurrent atomic.Value.Store (exercises lock-free CoroV2 procPin).
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				var v atomic.Value
+				v.Store(id*1000 + i)
+				if got := v.Load().(int); got != id*1000+i {
+					t.Errorf("atomic.Value.Load = %d, want %d", got, id*1000+i)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// 2. Hint=4 map[string][]string (HTTP Header shape) stays valid at 4 entries
+	// and promotes cleanly at 5+ entries.
+	hdr := make(map[string][]string, 4)
+	hdr["Host"] = []string{"localhost"}
+	hdr["User-Agent"] = []string{"llgo-test"}
+	hdr["Content-Type"] = []string{"application/json"}
+	hdr["Content-Length"] = []string{"42"}
+	if len(hdr) != 4 || hdr["Content-Type"][0] != "application/json" {
+		t.Fatalf("hint=4 small4 header mismatch: %v", hdr)
+	}
+	hdr["X-Extra"] = []string{"promoted"}
+	if len(hdr) != 5 || hdr["Host"][0] != "localhost" || hdr["X-Extra"][0] != "promoted" {
+		t.Fatalf("promoted header mismatch: %v", hdr)
+	}
+
+	// 3. os.File Seek + Write + Read (exercises internal/poll FD.Read/FD.Seek OSR).
+	f, err := os.CreateTemp("", "corov2-w32-poll-osr-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	path := f.Name()
+	defer os.Remove(path)
+	defer f.Close()
+
+	payload := []byte("hello-corov2-wave32-fd-read-seek-osr")
+	if n, err := f.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("Write = (%d, %v)", n, err)
+	}
+	if off, err := f.Seek(0, io.SeekStart); err != nil || off != 0 {
+		t.Fatalf("Seek = (%d, %v)", off, err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(f, got); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("ReadFull got %q, want %q", got, payload)
+	}
 }

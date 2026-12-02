@@ -385,3 +385,76 @@ func TestIsBoundedStdlibLoopPkg(t *testing.T) {
 		}
 	}
 }
+
+func TestIsKnownNonPanickingPollReadAndSeek(t *testing.T) {
+	pollSrc := `package poll
+
+func prepareRead(isFile bool) error { return nil }
+func prepareWrite(isFile bool) error { return nil }
+func ignoringEINTRIO(fn func(int, []byte) (int, error), fd int, p []byte) (int, error) {
+	return fn(fd, p)
+}
+func caller(fd int, p []byte) (int, error) {
+	if err := prepareRead(true); err != nil {
+		return 0, err
+	}
+	return ignoringEINTRIO(func(int, []byte) (int, error) { return 0, nil }, fd, p)
+}
+`
+	pollPkg := buildNamedTestSSAPkg(t, "internal/poll", "poll", pollSrc)
+	callerFn := pollPkg.Func("caller")
+	if callerFn == nil {
+		t.Fatal("missing internal/poll.caller")
+	}
+	sawPrepareRead := false
+	for _, blk := range callerFn.Blocks {
+		for _, ins := range blk.Instrs {
+			c, ok := ins.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			if fn, ok := c.Call.Value.(*ssa.Function); ok && fn.Name() == "prepareRead" {
+				sawPrepareRead = true
+				if !IsProvablyNonPanickingInstr(ins, nil, 0) {
+					t.Fatal("internal/poll.prepareRead must be provably non-panicking")
+				}
+			}
+		}
+	}
+	if !sawPrepareRead {
+		t.Fatal("did not observe prepareRead call in SSA")
+	}
+
+	sysSrc := `package syscall
+
+func Seek(fd int, offset int64, whence int) (int64, error) { return 0, nil }
+func Read(fd int, p []byte) (int, error) { return 0, nil }
+func caller(fd int, p []byte) (int64, error) {
+	_, _ = Read(fd, p)
+	return Seek(fd, 0, 0)
+}
+`
+	sysPkg := buildNamedTestSSAPkg(t, "syscall", "syscall", sysSrc)
+	sysCaller := sysPkg.Func("caller")
+	if sysCaller == nil {
+		t.Fatal("missing syscall.caller")
+	}
+	sawSeek := false
+	for _, blk := range sysCaller.Blocks {
+		for _, ins := range blk.Instrs {
+			c, ok := ins.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			if fn, ok := c.Call.Value.(*ssa.Function); ok && fn.Name() == "Seek" {
+				sawSeek = true
+				if !IsProvablyNonPanickingInstr(ins, nil, 0) {
+					t.Fatal("syscall.Seek must be provably non-panicking")
+				}
+			}
+		}
+	}
+	if !sawSeek {
+		t.Fatal("did not observe syscall.Seek call in SSA")
+	}
+}
