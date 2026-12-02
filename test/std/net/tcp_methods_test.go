@@ -10,6 +10,46 @@ import (
 	"time"
 )
 
+func TestTCPNonblockingSliceWindow(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.DialTimeout("tcp4", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	if err := client.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
+	send := []byte("xhello!")
+	if n, err := client.Write(send[1:1]); n != 0 || err != nil {
+		t.Fatalf("write empty slice = %d, %v", n, err)
+	}
+	if n, err := client.Write(send[1:6]); n != 5 || err != nil {
+		t.Fatalf("write subslice = %d, %v", n, err)
+	}
+	recv := []byte("_______")
+	if n, err := io.ReadFull(server, recv[1:6]); n != 5 || err != nil {
+		t.Fatalf("read subslice = %d, %v", n, err)
+	}
+	if got := string(recv); got != "_hello_" {
+		t.Fatalf("read changed the wrong bytes: %q", got)
+	}
+}
+
 func TestTCPConnMethodCoverage(t *testing.T) {
 	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {

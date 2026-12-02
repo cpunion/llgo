@@ -7,10 +7,13 @@ import (
 	"io"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 )
 
-func runtime_corov2_nonblockRead(fd int, p []byte) (int, uintptr)
-func runtime_corov2_nonblockWrite(fd int, p []byte) (int, uintptr)
+// Pass scalar arguments to the runtime's nonblocking syscall entry points.
+// The capacity is irrelevant, and passing a slice spills it to the C ABI stack.
+func runtime_corov2_nonblockRead(fd int, data *byte, size uintptr) (int, uintptr)
+func runtime_corov2_nonblockWrite(fd int, data *byte, size uintptr) (int, uintptr)
 
 // tryRWLock attempts an uncontended read or write lock acquisition on mu
 // without crossing into an async semaphore wait.
@@ -199,7 +202,7 @@ func (fd *FD) Read(p []byte) (int, error) {
 	}
 	for {
 		var errno uintptr
-		n, errno = runtime_corov2_nonblockRead(fd.Sysfd, p)
+		n, errno = runtime_corov2_nonblockRead(fd.Sysfd, unsafe.SliceData(p), uintptr(len(p)))
 		if errno == 0 {
 			err = fd.eofError(n, nil)
 			break
@@ -263,7 +266,8 @@ func (fd *FD) Write(p []byte) (int, error) {
 		if fd.IsStream && max-nn > maxRW {
 			max = nn + maxRW
 		}
-		n, errno := runtime_corov2_nonblockWrite(fd.Sysfd, p[nn:max])
+		chunk := p[nn:max]
+		n, errno := runtime_corov2_nonblockWrite(fd.Sysfd, unsafe.SliceData(chunk), uintptr(len(chunk)))
 		if errno == uintptr(syscall.EINTR) {
 			continue
 		}
