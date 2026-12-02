@@ -327,6 +327,31 @@ func TestAdaptiveOverflowSlabSize(t *testing.T) {
 	}
 }
 
+func TestExternalOverflowSlabLeavesRoomForAllocator(t *testing.T) {
+	for _, tc := range []struct {
+		size, align, want uintptr
+	}{
+		{272, 16, 4096 - 16},
+		{4064, 16, 4096 - 16},
+		{4080, 16, 4096},
+		{4032, 64, 4096},
+	} {
+		var g G
+		g.InitInlineArena()
+		g.SlabCur = unsafe.Add(g.SlabCur, 64)
+		var backing []byte
+		p := g.AllocFrameSlow(tc.size, tc.align, func(n uintptr) unsafe.Pointer {
+			backing = make([]byte, n)
+			return unsafe.Pointer(&backing[0])
+		})
+		if uintptr(len(backing)) != tc.want || uintptr(p)%tc.align != 0 ||
+			uintptr(p)+tc.size > g.SlabEnd || g.ovfNextCap != 8192 {
+			t.Fatalf("size=%d align=%d slab=%d ptr=%p next=%d, want slab=%d and aligned fit",
+				tc.size, tc.align, len(backing), p, g.ovfNextCap, tc.want)
+		}
+	}
+}
+
 func TestFireDueTimersPeerTryLockAndSinglePBatch(t *testing.T) {
 	s := newTestScheduler(t, 2)
 	owner := &s.ps[1]

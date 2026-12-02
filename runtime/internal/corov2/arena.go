@@ -407,6 +407,13 @@ func (g *G) AllocFrameSlow(size, align uintptr, allocFn func(uintptr) unsafe.Poi
 		}
 		g.ovfNextCap = uint16(next)
 
+		// External slabs can come from BDWGC. Its interior-pointer byte
+		// would push a page-multiple request into another heap block.
+		// Preserve the growth target above and trim only unused space.
+		if allocFn != nil && slabCap >= 4096 && slabCap&4095 == 0 && need <= slabCap-16 {
+			slabCap -= 16
+		}
+
 		s = &arenaSlab{
 			cap:  slabCap,
 			prev: g.ovfCur,
