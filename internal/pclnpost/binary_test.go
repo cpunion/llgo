@@ -178,3 +178,18 @@ func TestLoadBindTargetsFormatsAndInvalidImports(t *testing.T) {
 		})
 	}
 }
+
+func TestExtendTextRangeColdSection(t *testing.T) {
+	var start, end uint64
+	extendTextRange(&start, &end, 0x100004000, 0x20000)
+	extendTextRange(&start, &end, 0x100024000, 0x8000)
+	extendTextRange(&start, &end, 0x100090000, 0) // zero-sized section ignored
+	if start != 0x100004000 || end != 0x10002c000 {
+		t.Fatalf("extendTextRange = [%#x, %#x), want [0x100004000, 0x10002c000)", start, end)
+	}
+	// Cold section placed before hot text also extends lower bound.
+	extendTextRange(&start, &end, 0x100002000, 0x1000)
+	if start != 0x100002000 || end != 0x10002c000 {
+		t.Fatalf("extendTextRange(low) = [%#x, %#x), want [0x100002000, 0x10002c000)", start, end)
+	}
+}

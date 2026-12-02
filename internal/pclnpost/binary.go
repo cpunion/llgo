@@ -134,7 +134,10 @@ func load(path string) (*binaryInfo, error) {
 			info.identityVMSize, info.identityFileOff = s.Size, uint64(s.Offset)
 		}
 		if s := mf.Section("__text"); s != nil {
-			info.textStart, info.textEnd = s.Addr, s.Addr+s.Size
+			extendTextRange(&info.textStart, &info.textEnd, s.Addr, s.Size)
+		}
+		if s := mf.Section("__text_cold"); s != nil {
+			extendTextRange(&info.textStart, &info.textEnd, s.Addr, s.Size)
 		}
 		if mf.Symtab != nil {
 			for _, sym := range mf.Symtab.Syms {
@@ -217,7 +220,10 @@ func load(path string) (*binaryInfo, error) {
 		info.identityVMSize, info.identityFileOff = s.Size, s.Offset
 	}
 	if s := ef.Section(".text"); s != nil {
-		info.textStart, info.textEnd = s.Addr, s.Addr+s.Size
+		extendTextRange(&info.textStart, &info.textEnd, s.Addr, s.Size)
+	}
+	if s := ef.Section(".text.cold"); s != nil {
+		extendTextRange(&info.textStart, &info.textEnd, s.Addr, s.Size)
 	}
 	syms, _ := ef.Symbols()
 	for _, sym := range syms {
@@ -227,6 +233,19 @@ func load(path string) (*binaryInfo, error) {
 	}
 	finish(info)
 	return info, nil
+}
+
+func extendTextRange(start, end *uint64, addr, size uint64) {
+	if size == 0 {
+		return
+	}
+	sEnd := addr + size
+	if *end == 0 || addr < *start {
+		*start = addr
+	}
+	if sEnd > *end {
+		*end = sEnd
+	}
 }
 
 func sectionInFile(raw []byte, off, size uint64) bool {
