@@ -55,6 +55,11 @@ func (p Program) EnableCoroV2(v bool) {
 // proven to hold no GC pointers.
 const CoroV2DarwinNoPtrBSSSection = "__DATA,__llgo_noptrbss,zerofill"
 
+// CoroV2DarwinNoPtrDataSection is the Mach-O regular data section used on
+// Darwin arm64 native CoroV2 builds for compiler-owned, statically initialized
+// globals proven to hold no GC pointers.
+const CoroV2DarwinNoPtrDataSection = "__DATA,__llgo_noptrdata"
+
 // CoroV2Enabled reports whether Route B minimal stackless coroutines are active.
 func (p Program) CoroV2Enabled() bool {
 	return p.enableCoroV2

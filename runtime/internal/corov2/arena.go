@@ -504,6 +504,17 @@ func (g *G) FreeFrameSlow(ptr unsafe.Pointer, size uintptr, freeFn func(unsafe.P
 	}
 }
 
+func zero64(p unsafe.Pointer) {
+	*(*uint64)(p) = 0
+	*(*uint64)(unsafe.Add(p, 8)) = 0
+	*(*uint64)(unsafe.Add(p, 16)) = 0
+	*(*uint64)(unsafe.Add(p, 24)) = 0
+	*(*uint64)(unsafe.Add(p, 32)) = 0
+	*(*uint64)(unsafe.Add(p, 40)) = 0
+	*(*uint64)(unsafe.Add(p, 48)) = 0
+	*(*uint64)(unsafe.Add(p, 56)) = 0
+}
+
 // FreeSuspFrame releases a cold .susp continuation frame allocated lazily
 // after a suspending child call returned non-nil. When this frame sits at the
 // top of g's slab stack (i.e. it is the outermost .susp wrapper for the
@@ -515,25 +526,111 @@ func (g *G) FreeSuspFrame(ptr unsafe.Pointer, size uintptr, savedCur unsafe.Poin
 		return
 	}
 	size = (size + 15) &^ 15
+	if size > 320 || uintptr(ptr)&7 != 0 {
+		g.freeSuspFullSlow(ptr, size, savedCur, freeFn)
+		return
+	}
+	// Unrolled <=64B zeroing blocks keep the common .susp/.osr path a pure leaf
+	// function (0 callee-saved spills) with inline stp q0, q0 instead of PLT _bzero.
+	p := ptr
+	rem := size
+	if rem >= 64 {
+		zero64(p)
+		p = unsafe.Add(p, 64)
+		rem -= 64
+	}
+	if rem >= 64 {
+		zero64(p)
+		p = unsafe.Add(p, 64)
+		rem -= 64
+	}
+	if rem >= 64 {
+		zero64(p)
+		p = unsafe.Add(p, 64)
+		rem -= 64
+	}
+	if rem >= 64 {
+		zero64(p)
+		p = unsafe.Add(p, 64)
+		rem -= 64
+	}
+	if rem >= 64 {
+		zero64(p)
+		p = unsafe.Add(p, 64)
+		rem -= 64
+	}
+	if rem >= 32 {
+		*(*uint64)(p) = 0
+		*(*uint64)(unsafe.Add(p, 8)) = 0
+		*(*uint64)(unsafe.Add(p, 16)) = 0
+		*(*uint64)(unsafe.Add(p, 24)) = 0
+		p = unsafe.Add(p, 32)
+		rem -= 32
+	}
+	if rem >= 16 {
+		*(*uint64)(p) = 0
+		*(*uint64)(unsafe.Add(p, 8)) = 0
+	}
+	cur := g.SlabCur
+	if cur == nil {
+		return
+	}
+	s := g.ovfCur
+	if s != nil && uintptr(cur) == uintptr(s.start) {
+		g.freeSuspRewindSlow(ptr, size, savedCur, freeFn)
+		return
+	}
+	addr := uintptr(ptr)
+	if addr+size != uintptr(cur) {
+		// An outer .susp wrapper sits above us on the slab; it will rewind the
+		// entire subtree back to savedCur when it finishes.
+		return
+	}
+	if savedCur == nil {
+		g.SlabCur = ptr
+		if s != nil {
+			s.top = addr - uintptr(s.base)
+		}
+		return
+	}
+	savedAddr := uintptr(savedCur)
+	if s != nil {
+		if savedAddr >= uintptr(s.start) && savedAddr <= s.end {
+			g.SlabCur = savedCur
+			s.top = savedAddr - uintptr(s.base)
+			return
+		}
+		g.freeSuspRewindSlow(ptr, size, savedCur, freeFn)
+		return
+	}
+	base, start, _, endAddr := g.inlineBounds()
+	if savedAddr >= uintptr(start) && savedAddr <= endAddr {
+		g.SlabCur = savedCur
+		g.SlabEnd = endAddr
+		g.inlineTop = uint8(savedAddr - uintptr(base))
+	}
+}
+
+//go:noinline
+func (g *G) freeSuspFullSlow(ptr unsafe.Pointer, size uintptr, savedCur unsafe.Pointer, freeFn func(unsafe.Pointer)) {
 	memZero(ptr, size)
 	if g.SlabCur == nil {
 		return
 	}
+	g.freeSuspRewindSlow(ptr, size, savedCur, freeFn)
+}
+
+//go:noinline
+func (g *G) freeSuspRewindSlow(ptr unsafe.Pointer, size uintptr, savedCur unsafe.Pointer, freeFn func(unsafe.Pointer)) {
 	// Pop any empty overflow slabs left above ptr by inner LIFO fast-frees.
 	for g.ovfCur != nil && uintptr(g.SlabCur) == uintptr(g.ovfCur.start) {
 		g.popOvfSlab(freeFn)
 	}
 	addr := uintptr(ptr)
 	if addr+size != uintptr(g.SlabCur) {
-		// An outer .susp wrapper sits above us on the slab; it will rewind the
-		// entire subtree back to savedCur when it finishes.
 		return
 	}
 	if savedCur == nil {
-		// ptr is already zeroed above and verified to sit at LIFO top
-		// (addr+size == g.SlabCur), with any empty overflow slabs above it
-		// already popped. Rewind g.SlabCur directly without a redundant
-		// FreeFrameSlow call or second memZero.
 		g.SlabCur = ptr
 		if s := g.ovfCur; s != nil {
 			s.top = addr - uintptr(s.base)

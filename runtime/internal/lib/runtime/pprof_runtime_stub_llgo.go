@@ -96,10 +96,26 @@ const funcForPCCacheWays = 4
 
 // Cache immutable Func pointers as single atomic words. The queried pc lives
 // in Func itself, so concurrent replacement cannot combine fields from two
-// different cache entries.
-var funcForPCCache [funcForPCCacheSets][funcForPCCacheWays]unsafe.Pointer
-var funcForPCCacheNext [funcForPCCacheSets]uint32
+// different cache entries. Lazily allocated so binaries that never symbolize
+// PCs avoid faulting 36 KiB of static BSS into RSS or GC root scans.
+type funcForPCCacheTable struct {
+	entries [funcForPCCacheSets][funcForPCCacheWays]unsafe.Pointer
+	next    [funcForPCCacheSets]uint32
+}
+
+var funcForPCCachePtr unsafe.Pointer // *funcForPCCacheTable
 var funcForPCLast unsafe.Pointer
+
+func ensureFuncForPCCache() *funcForPCCacheTable {
+	if p := latomic.LoadPointer(&funcForPCCachePtr); p != nil {
+		return (*funcForPCCacheTable)(p)
+	}
+	tbl := new(funcForPCCacheTable)
+	if latomic.CompareAndSwapPointer(&funcForPCCachePtr, nil, unsafe.Pointer(tbl)) {
+		return tbl
+	}
+	return (*funcForPCCacheTable)(latomic.LoadPointer(&funcForPCCachePtr))
+}
 
 func cachedFuncForPC(entry *unsafe.Pointer, pc uintptr) *Func {
 	p := latomic.LoadPointer(entry)
@@ -120,11 +136,13 @@ func FuncForPC(pc uintptr) *Func {
 	if fn := cachedFuncForPC(&funcForPCLast, pc); fn != nil {
 		return fn
 	}
-	set := &funcForPCCache[funcForPCCacheIndex(pc)]
-	for i := 0; i < funcForPCCacheWays; i++ {
-		if fn := cachedFuncForPC(&set[i], pc); fn != nil {
-			latomic.StorePointer(&funcForPCLast, unsafe.Pointer(fn))
-			return fn
+	if p := latomic.LoadPointer(&funcForPCCachePtr); p != nil {
+		set := &(*funcForPCCacheTable)(p).entries[funcForPCCacheIndex(pc)]
+		for i := 0; i < funcForPCCacheWays; i++ {
+			if fn := cachedFuncForPC(&set[i], pc); fn != nil {
+				latomic.StorePointer(&funcForPCLast, unsafe.Pointer(fn))
+				return fn
+			}
 		}
 	}
 	return funcForPCSlow(pc)
@@ -244,10 +262,12 @@ func frameFuncForPC(pc uintptr, sym pcSymbol, name string) *Func {
 	if fn := cachedFuncForPC(&funcForPCLast, pc); fn != nil {
 		return fn
 	}
-	set := &funcForPCCache[funcForPCCacheIndex(pc)]
-	for i := 0; i < funcForPCCacheWays; i++ {
-		if fn := cachedFuncForPC(&set[i], pc); fn != nil {
-			return fn
+	if p := latomic.LoadPointer(&funcForPCCachePtr); p != nil {
+		set := &(*funcForPCCacheTable)(p).entries[funcForPCCacheIndex(pc)]
+		for i := 0; i < funcForPCCacheWays; i++ {
+			if fn := cachedFuncForPC(&set[i], pc); fn != nil {
+				return fn
+			}
 		}
 	}
 	fn := &Func{
@@ -267,8 +287,9 @@ func frameFuncForPC(pc uintptr, sym pcSymbol, name string) *Func {
 }
 
 func cacheFuncForPC(pc uintptr, fn *Func) {
+	tbl := ensureFuncForPCCache()
 	setIndex := funcForPCCacheIndex(pc)
-	set := &funcForPCCache[setIndex]
+	set := &tbl.entries[setIndex]
 	for i := 0; i < funcForPCCacheWays; i++ {
 		p := latomic.LoadPointer(&set[i])
 		if p == nil || (*Func)(p).pc == pc {
@@ -277,7 +298,7 @@ func cacheFuncForPC(pc uintptr, fn *Func) {
 			return
 		}
 	}
-	way := (latomic.AddUint32(&funcForPCCacheNext[setIndex], 1) - 1) & (funcForPCCacheWays - 1)
+	way := (latomic.AddUint32(&tbl.next[setIndex], 1) - 1) & (funcForPCCacheWays - 1)
 	latomic.StorePointer(&set[way], unsafe.Pointer(fn))
 	latomic.StorePointer(&funcForPCLast, unsafe.Pointer(fn))
 }

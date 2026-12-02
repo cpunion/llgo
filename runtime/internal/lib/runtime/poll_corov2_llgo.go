@@ -3,9 +3,10 @@
 package runtime
 
 import (
-	_ "unsafe"
+	"unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+	cliteos "github.com/xgo-dev/llgo/runtime/internal/clite/os"
 	csyscall "github.com/xgo-dev/llgo/runtime/internal/clite/syscall"
 	internalruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 )
@@ -61,6 +62,34 @@ func poll_runtime_pollUnblock(ctx uintptr) {
 //go:linkname poll_runtime_isPollServerDescriptor internal/poll.runtime_isPollServerDescriptor
 func poll_runtime_isPollServerDescriptor(fd uintptr) bool {
 	return internalruntime.CoroV2IsPollServerDescriptor(fd)
+}
+
+var coroV2NonblockZeroByte byte
+
+//go:linkname poll_runtime_nonblockRead internal/poll.runtime_corov2_nonblockRead
+func poll_runtime_nonblockRead(fd int, p []byte) (int, uintptr) {
+	ptr := unsafe.Pointer(&coroV2NonblockZeroByte)
+	if len(p) > 0 {
+		ptr = unsafe.Pointer(&p[0])
+	}
+	n := cliteos.Read(c.Int(fd), c.Pointer(ptr), uintptr(len(p)))
+	if n < 0 {
+		return 0, uintptr(cliteos.Errno())
+	}
+	return n, 0
+}
+
+//go:linkname poll_runtime_nonblockWrite internal/poll.runtime_corov2_nonblockWrite
+func poll_runtime_nonblockWrite(fd int, p []byte) (int, uintptr) {
+	ptr := unsafe.Pointer(&coroV2NonblockZeroByte)
+	if len(p) > 0 {
+		ptr = unsafe.Pointer(&p[0])
+	}
+	n := cliteos.Write(c.Int(fd), c.Pointer(ptr), uintptr(len(p)))
+	if n < 0 {
+		return 0, uintptr(cliteos.Errno())
+	}
+	return n, 0
 }
 
 func nanotime() int64 { return runtimeNano() }

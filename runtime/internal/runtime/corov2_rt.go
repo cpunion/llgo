@@ -584,6 +584,7 @@ func RunCoroV2Main(mainEntry unsafe.Pointer) {
 		UseDirectHooks: true,
 	})
 	coroSched = sched
+	corov2.SetActiveDarwinScheduler(sched)
 	coroNetpoller = corov2.NewNetpoller(sched)
 	sched.SetNetpollHooks(coroNetpoller.Poll, coroNetpoller.Wake, coroNetpoller.HasWaiters)
 	sched.SetNetpollMultiWaiters(coroNetpoller.HasMultiWaiters)

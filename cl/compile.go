@@ -457,6 +457,10 @@ func (p *context) compileGlobal(pkg llssa.Package, gbl *ssa.Global) {
 		}
 	} else if init, ok := p.staticGlobalInits[gbl]; ok {
 		g.Init(init)
+		if minAlign, ok := p.coroV2NoPtrBSSPlacement(gbl, name, vtype, define, g); ok {
+			g.SetSection(llssa.CoroV2DarwinNoPtrDataSection)
+			g.SetMinAlignment(minAlign)
+		}
 	} else if define {
 		g.InitNil()
 		if minAlign, ok := p.coroV2NoPtrBSSPlacement(gbl, name, vtype, define, g); ok {
@@ -2781,6 +2785,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				y = p.compileValueAs(b, v.Y, v.X.Type())
 			}
 			ret = b.StructBinOp(v.Op, x, y, xaddr, yaddr)
+		} else if ifaceVal, mi, ok := p.coroV2FaceConcreteCmpOperands(v); ok {
+			face := p.compileValue(b, ifaceVal)
+			concrete := p.compileValue(b, mi.X)
+			ret = b.CoroV2FaceConcreteEqual(v.Op, face, concrete)
 		} else {
 			x := p.compileValueAs(b, v.X, v.Y.Type())
 			y := p.compileValueAs(b, v.Y, v.X.Type())
@@ -3074,6 +3082,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 					if _, _, ftype := p.funcOf(fn); ftype == llgoFuncAddr || ftype == llgoFuncPCABI0 { // llgo.funcAddr/funcPCABI0
 						return
 					}
+				}
+			case *ssa.BinOp:
+				if _, mi, ok := p.coroV2FaceConcreteCmpOperands(ref); ok && mi == v {
+					return
 				}
 			}
 		}
@@ -3417,6 +3429,84 @@ func isInterfaceCompareDeref(v *ssa.UnOp) bool {
 	}
 	bin, ok := refs[0].(*ssa.BinOp)
 	return ok && (bin.Op == token.EQL || bin.Op == token.NEQ)
+}
+
+func isCoroV2ComparableConcreteScalar(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Basic:
+		switch u.Kind() {
+		case types.Bool,
+			types.Int, types.Int8, types.Int16, types.Int32, types.Int64,
+			types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr,
+			types.UnsafePointer:
+			return true
+		default:
+			return false
+		}
+	case *types.Pointer, *types.Chan:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *context) coroV2FaceConcreteCmpOperands(binop *ssa.BinOp) (ssa.Value, *ssa.MakeInterface, bool) {
+	if !p.coroV2Enabled() || binop == nil || (binop.Op != token.EQL && binop.Op != token.NEQ) {
+		return nil, nil, false
+	}
+	if _, ok := binop.X.Type().Underlying().(*types.Interface); !ok {
+		return nil, nil, false
+	}
+	if _, ok := binop.Y.Type().Underlying().(*types.Interface); !ok {
+		return nil, nil, false
+	}
+	trySide := func(ifaceVal, other ssa.Value) (ssa.Value, *ssa.MakeInterface, bool) {
+		mi, ok := other.(*ssa.MakeInterface)
+		if !ok || mi.Block() != binop.Block() || isUntypedNilConst(mi.X) {
+			return nil, nil, false
+		}
+		if !isCoroV2ComparableConcreteScalar(p.patchType(mi.X.Type())) {
+			return nil, nil, false
+		}
+		refs, _ := nonDebugReferrers(mi)
+		if len(refs) != 1 || refs[0] != binop {
+			return nil, nil, false
+		}
+		// Ensure no potentially-suspending instruction lies between mi and binop
+		// so OSR/CoroV2 liveness never differs between mi and mi.X.
+		inSpan := false
+		for _, instr := range binop.Block().Instrs {
+			if instr == mi {
+				inSpan = true
+				continue
+			}
+			if instr == binop {
+				if !inSpan {
+					return nil, nil, false
+				}
+				return ifaceVal, mi, true
+			}
+			if !inSpan {
+				continue
+			}
+			switch ins := instr.(type) {
+			case *ssa.Call, *ssa.Send, *ssa.Select, *ssa.Defer, *ssa.Go:
+				return nil, nil, false
+			case *ssa.UnOp:
+				if ins.Op == token.ARROW {
+					return nil, nil, false
+				}
+			}
+		}
+		return nil, nil, false
+	}
+	if ifaceVal, mi, ok := trySide(binop.X, binop.Y); ok {
+		return ifaceVal, mi, true
+	}
+	return trySide(binop.Y, binop.X)
 }
 
 func isUntypedNilConst(v ssa.Value) bool {

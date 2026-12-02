@@ -131,14 +131,28 @@ type frameSymbolCacheEntry struct {
 // paid a pcline search per frame per walk).
 const frameSymbolCacheSize = 4096
 
-var frameSymbolCache [frameSymbolCacheSize]frameSymbolCacheEntry
+type frameSymbolCacheTable [frameSymbolCacheSize]frameSymbolCacheEntry
+
+var frameSymbolCachePtr unsafe.Pointer // *frameSymbolCacheTable, lazily allocated on first symbolization
+
+func ensureFrameSymbolCache() *frameSymbolCacheTable {
+	if p := latomic.LoadPointer(&frameSymbolCachePtr); p != nil {
+		return (*frameSymbolCacheTable)(p)
+	}
+	tbl := new(frameSymbolCacheTable)
+	if latomic.CompareAndSwapPointer(&frameSymbolCachePtr, nil, unsafe.Pointer(tbl)) {
+		return tbl
+	}
+	return (*frameSymbolCacheTable)(latomic.LoadPointer(&frameSymbolCachePtr))
+}
 
 func recordFrameSymbol(pc, offset uintptr, name string) {
 	if pc == 0 || name == "" || isPCSiteSymbol(name) {
 		return
 	}
+	tbl := ensureFrameSymbolCache()
 	i := (pc >> 4) & (frameSymbolCacheSize - 1)
-	frameSymbolCache[i] = frameSymbolCacheEntry{pc: pc, offset: offset, name: name}
+	tbl[i] = frameSymbolCacheEntry{pc: pc, offset: offset, name: name}
 }
 
 type runtimeFuncInfoRecord struct {
@@ -574,8 +588,12 @@ func applyFuncInfo(sym *pcSymbol, rawFunction string) {
 }
 
 func cachedFrameSymbol(pc uintptr) pcSymbol {
+	p := latomic.LoadPointer(&frameSymbolCachePtr)
+	if p == nil {
+		return pcSymbol{pc: pc}
+	}
 	i := (pc >> 4) & (frameSymbolCacheSize - 1)
-	entry := frameSymbolCache[i]
+	entry := (*frameSymbolCacheTable)(p)[i]
 	if entry.pc != pc || entry.name == "" {
 		return pcSymbol{pc: pc}
 	}
@@ -2162,7 +2180,20 @@ type frameSymbolResult struct {
 
 const frameSymbolResultCacheSize = 4096
 
-var frameSymbolResultCache [frameSymbolResultCacheSize]*frameSymbolResult
+type frameSymbolResultTable [frameSymbolResultCacheSize]*frameSymbolResult
+
+var frameSymbolResultCachePtr unsafe.Pointer // *frameSymbolResultTable, lazily allocated on first symbolization
+
+func ensureFrameSymbolResultCache() *frameSymbolResultTable {
+	if p := latomic.LoadPointer(&frameSymbolResultCachePtr); p != nil {
+		return (*frameSymbolResultTable)(p)
+	}
+	tbl := new(frameSymbolResultTable)
+	if latomic.CompareAndSwapPointer(&frameSymbolResultCachePtr, nil, unsafe.Pointer(tbl)) {
+		return tbl
+	}
+	return (*frameSymbolResultTable)(latomic.LoadPointer(&frameSymbolResultCachePtr))
+}
 
 // minLegalPC: nothing below the zero page can be code. Values under it are
 // null-ish slots or shadow-stack synthetic markers, never return addresses.
@@ -2170,12 +2201,14 @@ const minLegalPC = 4096
 
 func frameSymbol(pc uintptr) pcSymbol {
 	if pc > minLegalPC {
-		i := (pc >> 2) & uintptr(len(frameSymbolResultCache)-1)
-		if e := frameSymbolResultCache[i]; e != nil && e.pc == pc {
-			return e.sym
+		i := (pc >> 2) & uintptr(frameSymbolResultCacheSize-1)
+		if p := latomic.LoadPointer(&frameSymbolResultCachePtr); p != nil {
+			if e := (*frameSymbolResultTable)(p)[i]; e != nil && e.pc == pc {
+				return e.sym
+			}
 		}
 		sym := frameSymbolUncached(pc)
-		frameSymbolResultCache[i] = &frameSymbolResult{pc: pc, sym: sym}
+		ensureFrameSymbolResultCache()[i] = &frameSymbolResult{pc: pc, sym: sym}
 		return sym
 	}
 	return frameSymbolUncached(pc)

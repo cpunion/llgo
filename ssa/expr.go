@@ -1024,6 +1024,75 @@ func (b Builder) IndexByteMemchr(seq, ch Expr) Expr {
 	return Expr{phi, tret}
 }
 
+// CoroV2FaceConcreteEqual compares an interface value face against a concrete
+// comparable scalar/pointer value concrete without materializing an itab or
+// boxing concrete into an interface.
+func (b Builder) CoroV2FaceConcreteEqual(op token.Token, face, concrete Expr) Expr {
+	prog := b.Prog
+	tret := prog.Bool()
+	abiTypePtr := prog.AbiTypePtr()
+
+	typ := concrete.Type
+	b.recordUseIface(typ)
+	tabi := b.abiType(typ.raw.Type)
+
+	orig := b.impl.GetInsertBlock()
+	updateTail := b.blk != nil && b.blk.last == orig
+	var savedLast llvm.BasicBlock
+	if b.blk != nil && !updateTail {
+		savedLast = b.blk.last
+	}
+
+	fHead := b.faceItab(face.impl)
+	nullPtr := llvm.ConstNull(fHead.Type())
+	fNotNil := b.impl.CreateICmp(llvm.IntNE, fHead, nullPtr, "")
+
+	blks := b.Func.MakeBlocks(3) // 0: type check, 1: value check, 2: done
+	b.If(Expr{fNotNil, tret}, blks[0], blks[2])
+
+	b.SetBlockEx(blks[0], AtEnd, false)
+	fTyp := fHead
+	if face.kind == vkIface {
+		p := b.impl.CreateInBoundsGEP(
+			prog.rtType("Itab").ll, fHead,
+			[]llvm.Value{prog.IntVal(0, prog.Int32()).impl, prog.IntVal(1, prog.Int32()).impl}, "",
+		)
+		fTyp = b.impl.CreateLoad(abiTypePtr.ll, p, "")
+	}
+	sameTyp := b.impl.CreateICmp(llvm.IntEQ, fTyp, tabi.impl, "")
+	typChkBlk := b.impl.GetInsertBlock()
+	b.If(Expr{sameTyp, tret}, blks[1], blks[2])
+
+	b.SetBlockEx(blks[1], AtEnd, false)
+	fData := b.faceData(face.impl)
+	var valEq llvm.Value
+	if directIfaceType(typ.raw.Type) {
+		valEq = b.impl.CreateICmp(llvm.IntEQ, fData, concrete.impl, "")
+	} else {
+		fVal := b.impl.CreateLoad(typ.ll, fData, "")
+		valEq = b.impl.CreateICmp(llvm.IntEQ, fVal, concrete.impl, "")
+	}
+	valBlk := b.impl.GetInsertBlock()
+	b.Jump(blks[2])
+
+	b.SetBlockEx(blks[2], AtEnd, false)
+	phi := b.impl.CreatePHI(tret.ll, "")
+	falseVal := llvm.ConstInt(tret.ll, 0, false)
+	phi.AddIncoming(
+		[]llvm.Value{falseVal, falseVal, valEq},
+		[]llvm.BasicBlock{orig, typChkBlk, valBlk},
+	)
+	if updateTail {
+		b.blk.last = blks[2].last
+	} else if b.blk != nil {
+		b.blk.last = savedLast
+	}
+	if op == token.NEQ {
+		return Expr{b.impl.CreateNot(phi, ""), tret}
+	}
+	return Expr{phi, tret}
+}
+
 // coroV2FaceEqual fast-paths interface equality inline for nil operands,
 // concrete type mismatches, and pointer concrete types (which are always
 // comparable and direct-iface), falling back to runtime.EfaceEqual only for

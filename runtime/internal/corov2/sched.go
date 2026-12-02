@@ -1107,7 +1107,15 @@ func (s *Scheduler) RetakeSyscallsStep(lastTicks, stuckUs []uint32, stepUs uint3
 		}
 		anyStuck = true
 		if i < len(stuckUs) {
-			stuckUs[i] += stepUs
+			// Cap single-tick credit at 250 us so a lone wakeup from an idle
+			// 2 ms sleep (e.g. straddling a GC STW pause or brief OS preemption)
+			// cannot falsely retake P without confirming the syscall is still
+			// stuck on a follow-up short check.
+			credit := stepUs
+			if credit > 250 {
+				credit = 250
+			}
+			stuckUs[i] += credit
 			// Wait ~500us of cumulative stuck time before dispatching a
 			// compensation M: still 20x faster than Go's 10ms sysmon retake
 			// for genuinely blocked syscalls while avoiding false retakes on

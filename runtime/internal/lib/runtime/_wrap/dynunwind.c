@@ -52,7 +52,13 @@
 static uintptr_t dynunw_pcs[DYNUNW_MAX];
 static int dynunw_count;
 static uintptr_t dynunw_end_fp; /* fp at the frame the unwind stopped on */
-static char dynunw_names[DYNUNW_MAX][DYNUNW_NAME_LEN];
+#if defined(__APPLE__) && defined(__aarch64__)
+#define LLGO_NOPTRBSS_ATTR __attribute__((section("__DATA,__llgo_noptrbss,zerofill")))
+#else
+#define LLGO_NOPTRBSS_ATTR
+#endif
+
+static char dynunw_names[DYNUNW_MAX][DYNUNW_NAME_LEN] LLGO_NOPTRBSS_ATTR;
 static uintptr_t dynunw_offs[DYNUNW_MAX];
 static long long dynunw_ns; /* handler-path cost of the dynamic unwind */
 
@@ -90,8 +96,8 @@ const char *llgo_dynunwind_flavor = "none";
  * 4096 words (33KB); LLVM's is ~1.5KB. Static so the signal stack does not
  * pay for them (the fault path is not reentrant: the runtime converts the
  * fault to a panic and never returns to the handler). */
-static uint64_t dynunw_cursor[8192];
-static uint64_t dynunw_ctx[1024];
+static uint64_t dynunw_cursor[8192] LLGO_NOPTRBSS_ATTR;
+static uint64_t dynunw_ctx[1024] LLGO_NOPTRBSS_ATTR;
 
 #define UNW_INIT_SIGNAL_FRAME 1
 

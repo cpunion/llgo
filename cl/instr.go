@@ -515,7 +515,11 @@ func (p *context) tryDarwinSyscall3(b llssa.Builder, fn *ssa.Function, call *ssa
 	for i := range 3 {
 		args[i+1] = b.Load(b.IndexAddr(address, p.prog.IntVal(uint64(i), p.prog.Int())))
 	}
-	helper := b.Pkg.RuntimeFunc("CoroV2DarwinSyscall3")
+	uptrVar := types.NewVar(token.NoPos, nil, "", types.Typ[types.Uintptr])
+	sig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(uptrVar, uptrVar, uptrVar, uptrVar),
+		types.NewTuple(uptrVar, uptrVar, uptrVar), false)
+	helper := b.Pkg.NewFunc("__llgo_coro_darwin_syscall3", sig, llssa.InGo).Expr
 	result := p.emitDo(b, llssa.Call, nil, p.callMayRecover(fn), helper, llssa.Builder.Call, args...)
 	// The stdlib names its third result syscall.Errno. Its LLVM representation
 	// is the same as the runtime helper's uintptr result.
