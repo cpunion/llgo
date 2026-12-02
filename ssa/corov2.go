@@ -602,19 +602,18 @@ func (p Program) coroV2ColdConstSection() string {
 	return ""
 }
 
-// isCoroV2ColdFunctionName classifies coroutine split helpers and one-time
-// package init functions that should live in the cold text section so hot
-// functions pack densely on 16 KiB pages and L1 I-cache lines. Only true
-// unwind-only destructors (.destroy/.cleanup) receive the LLVM cold attribute,
-// because .osr/.susp continuations (e.g. internal/poll.(*FD).Read$async.osr.resume)
-// can execute on hot I/O paths and must keep full-speed CodeGen.
+// isCoroV2ColdFunctionName classifies strictly cold coroutine split helpers
+// (.destroy/.cleanup/.slow) and one-time package init functions that should
+// live in the cold text section so hot functions pack densely on 16 KiB pages
+// and L1 I-cache lines. Hot-I/O .osr and .susp continuations (e.g.
+// internal/poll.(*FD).Read$async.osr.resume, net.(*conn).Read$async.susp.resume)
+// remain in the hot text section alongside their $async parents to avoid
+// cross-section iTLB misses.
 func isCoroV2ColdFunctionName(name string) (coldSection, coldAttr bool) {
 	if strings.HasSuffix(name, ".destroy") || strings.HasSuffix(name, ".cleanup") {
 		return true, true
 	}
-	if strings.Contains(name, "$async.osr") ||
-		strings.Contains(name, "$async.susp") ||
-		strings.Contains(name, "$async.slow") {
+	if strings.Contains(name, "$async.slow") {
 		return true, false
 	}
 	// Package-level init functions run once at startup; avoid matching struct

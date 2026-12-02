@@ -846,11 +846,11 @@ func MultiStepWithDefer(ch chan int, m map[string]int, s string) (out int) {
 		}
 		if strings.Contains(ir, `@"foo.MultiStepWithDefer$async.osr"(`) {
 			osrDef := extractIRDef(t, ir, `@"foo.MultiStepWithDefer$async.osr"(`)
-			if !strings.Contains(strings.SplitN(osrDef, "\n", 2)[0], wantTextCold) {
-				t.Fatalf("expected .osr in %s:\n%s", wantTextCold, osrDef)
+			if strings.Contains(strings.SplitN(osrDef, "\n", 2)[0], wantTextCold) {
+				t.Fatalf(".osr must remain in hot text section alongside $async parent (not %s):\n%s", wantTextCold, osrDef)
 			}
 			if strings.Contains(irFuncAttrGroup(t, ir, osrDef), "cold") {
-				t.Fatalf(".osr must NOT carry LLVM cold attribute (hot I/O paths execute .osr):\n%s", osrDef)
+				t.Fatalf(".osr must NOT carry LLVM cold attribute:\n%s", osrDef)
 			}
 		}
 	}
