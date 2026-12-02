@@ -50,8 +50,12 @@ func atomicSwapU32(p *uint32, new uint32) uint32 { return atomic.Exchange(p, new
 func atomicAddU32(p *uint32, d uint32) uint32    { return atomic.Add(p, d) + d }
 func atomicOrU32(p *uint32, v uint32)            { atomic.Or(p, v) }
 
-func atomicLoadI64(p *int64) int64            { return atomic.Load(p) }
-func atomicStoreI64(p *int64, v int64)        { atomic.Store(p, v) }
+func atomicLoadI64(p *int64) int64     { return atomic.Load(p) }
+func atomicStoreI64(p *int64, v int64) { atomic.Store(p, v) }
+func atomicCasI64(p *int64, old, new int64) bool {
+	_, ok := atomic.CompareAndExchange(p, old, new)
+	return ok
+}
 func atomicAddI64(p *int64, d int64) int64    { return atomic.Add(p, d) + d }
 func atomicAddU64(p *uint64, d uint64) uint64 { return atomic.Add(p, d) + d }
 func atomicLoadU64(p *uint64) uint64          { return atomic.Load(p) }

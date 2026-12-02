@@ -7,6 +7,7 @@ import (
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/clite/bdwgc"
+	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
 const (
@@ -153,18 +154,163 @@ func allocAtomicUSlow(size uintptr) unsafe.Pointer {
 	return ret
 }
 
-// AllocAtomicZ allocates zero-initialized pointer-free memory.
-// Small allocations (<= maxAllocCacheBytes) use AllocU's lock-free per-P
-// GC_malloc_many cache (since Homebrew libgc's GC_malloc_atomic lacks
-// thread-local allocation and contends on GC_ALLOC_LOCK across Ps) while
-// preserving an individual GC_base per object for SetFinalizer/AddCleanup.
-// Larger allocations use GC_malloc_atomic + memset so big byte buffers remain
-// unscanned by BDWGC.
+// coroAtomicZLists holds per-P lock-free GC_I_PTRFREE freelists populated via
+// GC_generic_malloc_many(..., KindPtrFree, slot). Because PTRFREE objects are
+// not traced by BDWGC, coroV2PushAtomicZRoots walks these freelists during STW
+// GC and pushes every unpopped entry via GC_push_all_eager.
+var (
+	coroAtomicZLists     [maxAllocCacheP][numAllocCacheClasses]unsafe.Pointer
+	coroAtomicZPushBuf   [64]unsafe.Pointer
+	coroAtomicZMaxP      uint32
+	coroAtomicZRootsOnce uint32
+	coroPrevPushRoots    bdwgc.PushOtherRootsFunc
+)
+
+func coroV2InitAtomicZRoots() {
+	if _, ok := atomic.CompareAndExchange(&coroAtomicZRootsOnce, 0, 1); !ok {
+		return
+	}
+	coroPrevPushRoots = bdwgc.GetPushOtherRoots()
+	bdwgc.SetPushOtherRoots(coroV2PushAtomicZRoots)
+}
+
+// coroV2PushAtomicZRoots is invoked by BDWGC during STW root scanning to keep
+// all unpopped per-P PTRFREE freelist entries live without scanning their
+// contents once allocated. Uses static coroAtomicZPushBuf so it never allocates
+// while BDWGC holds GC_lock.
+func coroV2PushAtomicZRoots() {
+	if coroPrevPushRoots != nil {
+		coroPrevPushRoots()
+	}
+	maxP := atomic.Load(&coroAtomicZMaxP)
+	if maxP == 0 {
+		return
+	}
+	if maxP > maxAllocCacheP {
+		maxP = maxAllocCacheP
+	}
+	n := 0
+	for p := uint32(0); p < maxP; p++ {
+		for cls := 0; cls < numAllocCacheClasses; cls++ {
+			cur := coroAtomicZLists[p][cls]
+			for cur != nil {
+				coroAtomicZPushBuf[n] = cur
+				n++
+				if n == len(coroAtomicZPushBuf) {
+					bdwgc.PushAllEager(
+						c.Pointer(&coroAtomicZPushBuf[0]),
+						c.Pointer(unsafe.Add(unsafe.Pointer(&coroAtomicZPushBuf[0]), uintptr(n)*unsafe.Sizeof(uintptr(0)))),
+					)
+					n = 0
+				}
+				cur = *(*unsafe.Pointer)(cur)
+			}
+		}
+	}
+	if n > 0 {
+		bdwgc.PushAllEager(
+			c.Pointer(&coroAtomicZPushBuf[0]),
+			c.Pointer(unsafe.Add(unsafe.Pointer(&coroAtomicZPushBuf[0]), uintptr(n)*unsafe.Sizeof(uintptr(0)))),
+		)
+	}
+	for i := range coroAtomicZPushBuf {
+		coroAtomicZPushBuf[i] = nil
+	}
+}
+
+func zeroSmallAtomic(ptr unsafe.Pointer, size uintptr) {
+	if size <= 16 {
+		*(*uint64)(ptr) = 0
+		if size > 8 {
+			*(*uint64)(unsafe.Add(ptr, 8)) = 0
+		}
+		return
+	}
+	if size <= 32 {
+		*(*uint64)(ptr) = 0
+		*(*uint64)(unsafe.Add(ptr, 8)) = 0
+		*(*uint64)(unsafe.Add(ptr, 16)) = 0
+		if size > 24 {
+			*(*uint64)(unsafe.Add(ptr, 24)) = 0
+		}
+		return
+	}
+	if size <= 64 {
+		*(*uint64)(ptr) = 0
+		*(*uint64)(unsafe.Add(ptr, 8)) = 0
+		*(*uint64)(unsafe.Add(ptr, 16)) = 0
+		*(*uint64)(unsafe.Add(ptr, 24)) = 0
+		*(*uint64)(unsafe.Add(ptr, 32)) = 0
+		if size > 40 {
+			*(*uint64)(unsafe.Add(ptr, 40)) = 0
+		}
+		if size > 48 {
+			*(*uint64)(unsafe.Add(ptr, 48)) = 0
+		}
+		if size > 56 {
+			*(*uint64)(unsafe.Add(ptr, 56)) = 0
+		}
+		return
+	}
+	c.Memset(ptr, 0, size)
+}
+
+// AllocAtomicZ allocates zero-initialized pointer-free memory (not scanned by
+// BDWGC) while preserving an individual GC_base per object for SetFinalizer and
+// AddCleanup. Small allocations (<= maxAllocCacheBytes) pop lock-free from a
+// per-P GC_I_PTRFREE freelist refilled via GC_generic_malloc_many.
 func AllocAtomicZ(size uintptr) unsafe.Pointer {
+	if size == 0 {
+		return unsafe.Pointer(&zerobase)
+	}
 	if size <= maxAllocCacheBytes {
-		return AllocU(size)
+		pid := currentCoroPIDPlus1 - 1
+		if uint32(pid) < maxAllocCacheP {
+			p := memProfileRatePtr
+			if p == nil || uint64(*p-1) >= maxAllocCacheBytes {
+				cls := uintptr(allocClassLUT[size>>4])
+				base := unsafe.Pointer(&coroAtomicZLists[0][0])
+				slot := (*unsafe.Pointer)(unsafe.Add(base, (uintptr(pid)*numAllocCacheClasses+cls)*unsafe.Sizeof(uintptr(0))))
+				if obj := *slot; obj != nil {
+					*slot = *(*unsafe.Pointer)(obj)
+					zeroSmallAtomic(obj, size)
+					return obj
+				}
+				if obj := allocAtomicZRefill(pid, slot, allocClassSizes[cls], size); obj != nil {
+					return obj
+				}
+			}
+		}
 	}
 	ret := allocAtomicUSlow(size)
 	c.Memset(ret, 0, size)
 	return ret
+}
+
+//go:noinline
+func allocAtomicZRefill(pid int32, slot *unsafe.Pointer, classSize, size uintptr) unsafe.Pointer {
+	if atomic.Load(&coroAtomicZRootsOnce) == 0 {
+		coroV2InitAtomicZRoots()
+	}
+	need := uint32(pid) + 1
+	for {
+		cur := atomic.Load(&coroAtomicZMaxP)
+		if cur >= need {
+			break
+		}
+		if _, ok := atomic.CompareAndExchange(&coroAtomicZMaxP, cur, need); ok {
+			break
+		}
+	}
+	// GC_generic_malloc_many expects lb_adjusted already rounded up to a
+	// granule multiple (granules = lb_adjusted >> 4) including the 1-byte
+	// interior-pointer slack, i.e. classSize+1 (16, 32, 48, ..., 400).
+	bdwgc.GenericMallocMany(classSize+1, bdwgc.KindPtrFree, (*c.Pointer)(unsafe.Pointer(slot)))
+	head := *slot
+	if head == nil {
+		return nil
+	}
+	*slot = *(*unsafe.Pointer)(head)
+	zeroSmallAtomic(head, size)
+	return head
 }

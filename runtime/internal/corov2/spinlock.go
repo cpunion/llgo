@@ -22,26 +22,26 @@ func (l *spinLock) tryLock() bool {
 var spinSink uint32
 
 func (l *spinLock) lockSlow() {
-	// Brief exponential non-atomic backoff avoids flooding arm64/x86 L2
-	// coherency traffic while the lock holder updates adjacent fields on the
-	// same cache line; fall back to osYield() quickly under heavy contention
-	// (e.g. 4 cores hammering one channel in a fan-out pipeline).
-	delay := 8
+	// Brief bounded hardware-pause backoff (ARM64 isb / amd64 pause) avoids
+	// trapping into kernel swtch_pri on short 10-100ns critical sections (P
+	// runq, timer heap, AddrSemaTable) while still yielding promptly under
+	// sustained contention or oversubscription.
+	delay := 1
 	for spins := 0; ; spins++ {
 		if atomicLoadU32(&l.state) == 0 && atomicCasU32(&l.state, 0, 1) {
 			return
 		}
-		if spins < 4 {
-			x := uint32(delay)
+		if spins < 8 {
 			for i := 0; i < delay; i++ {
-				x = x*1664525 + 1013904223
+				cpuPause()
 			}
-			if x == 0xdeadbeef {
-				spinSink = x
+			if delay < 4 {
+				delay <<= 1
 			}
-			delay <<= 1
 		} else {
 			osYield()
+			spins = 0
+			delay = 1
 		}
 	}
 }

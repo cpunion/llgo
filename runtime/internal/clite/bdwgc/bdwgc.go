@@ -69,10 +69,33 @@ func UnregisterMyThread() c.Int
 //go:linkname Malloc C.GC_malloc
 func Malloc(size uintptr) c.Pointer
 
+// Object kinds for GenericMallocMany (must match GC_I_PTRFREE / GC_I_NORMAL in gc_inline.h).
+const (
+	KindPtrFree c.Int = 0
+	KindNormal  c.Int = 1
+)
+
 // MallocMany returns zeroed scanned objects linked through their first word.
 //
 //go:linkname MallocMany C.GC_malloc_many
 func MallocMany(size uintptr) c.Pointer
+
+// GenericMallocMany stores a linked list of objects of the given kind into *result.
+//
+//go:linkname GenericMallocMany C.GC_generic_malloc_many
+func GenericMallocMany(size uintptr, kind c.Int, result *c.Pointer)
+
+//llgo:type C
+type PushOtherRootsFunc func()
+
+//go:linkname GetPushOtherRoots C.GC_get_push_other_roots
+func GetPushOtherRoots() PushOtherRootsFunc
+
+//go:linkname SetPushOtherRoots C.GC_set_push_other_roots
+func SetPushOtherRoots(fn PushOtherRootsFunc)
+
+//go:linkname PushAllEager C.GC_push_all_eager
+func PushAllEager(bottom, top c.Pointer)
 
 // MallocAtomic allocates uninitialized pointer-free memory (not scanned by GC).
 //

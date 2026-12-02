@@ -35,8 +35,19 @@ func (mu *fdMutex) tryRWLock(read bool) (locked bool, closed bool) {
 
 // readUnpollable handles Read on FDs without a netpoll descriptor (regular
 // files and blocking pipes) as a Plain function with zero coroutine overhead.
+// Calling syscall.Read directly keeps readUnpollable strictly Plain during
+// CoroV2 classification (avoiding forcing callers onto an async/OSR path).
 func (fd *FD) readUnpollable(p []byte) (int, error) {
-	n, err := ignoringEINTRIO(syscall.Read, fd.Sysfd, p)
+	var (
+		n   int
+		err error
+	)
+	for {
+		n, err = syscall.Read(fd.Sysfd, p)
+		if err != syscall.EINTR {
+			break
+		}
+	}
 	if err != nil {
 		n = 0
 	}
@@ -52,7 +63,16 @@ func (fd *FD) writeUnpollable(p []byte) (int, error, int, int) {
 		if fd.IsStream && max-nn > maxRW {
 			max = nn + maxRW
 		}
-		n, err := ignoringEINTRIO(syscall.Write, fd.Sysfd, p[nn:max])
+		var (
+			n   int
+			err error
+		)
+		for {
+			n, err = syscall.Write(fd.Sysfd, p[nn:max])
+			if err != syscall.EINTR {
+				break
+			}
+		}
 		if n > 0 {
 			if n > max-nn {
 				return nn, nil, n, max - nn
@@ -69,6 +89,20 @@ func (fd *FD) writeUnpollable(p []byte) (int, error, int, int) {
 			return nn, io.ErrUnexpectedEOF, 0, 0
 		}
 	}
+}
+
+// Seek wraps syscall.Seek with Plain fdMutex incref/decref fast paths so
+// uncontended file seeks avoid async incref/decref coroutine overhead while
+// preserving deferred destroy semantics on concurrent Close.
+func (fd *FD) Seek(offset int64, whence int) (int64, error) {
+	if !fd.fdmu.incref() {
+		return 0, errClosing(fd.isFile)
+	}
+	n, err := syscall.Seek(fd.Sysfd, offset, whence)
+	if fd.fdmu.decref() {
+		fd.destroy()
+	}
+	return n, err
 }
 
 // readBlocking handles Read for pollable FDs switched to blocking mode via

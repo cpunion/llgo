@@ -3531,6 +3531,12 @@ func (p *context) coroV2InstrIsReadOnly(ins ssa.Instruction, depth int) bool {
 				return false
 			}
 		case *ssa.Function:
+			if cv.Pkg != nil && cv.Pkg.Pkg != nil {
+				pp := cv.Pkg.Pkg.Path()
+				if pp == "sync/atomic" || pp == "internal/runtime/atomic" {
+					return strings.HasPrefix(cv.Name(), "Load")
+				}
+			}
 			_, _, ftype := p.funcName(cv)
 			if ftype != goFunc {
 				return false

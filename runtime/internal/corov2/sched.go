@@ -336,7 +336,9 @@ func (p *P) stealHalf(victim *P, stealRunNext bool) *G {
 	if atomicLoadU32(&victim.ringCount) == 0 && (!stealRunNext || atomicLoadU32(&victim.hasRunnext) == 0) {
 		return nil
 	}
-	victim.mu.lock()
+	if !victim.mu.tryLock() {
+		return nil
+	}
 	n := victim.tail - victim.head
 	if n == 0 {
 		if stealRunNext {
@@ -575,6 +577,7 @@ const (
 	wakeOnBacklog enqueueWake = iota
 	wakeForSpawn
 	wakeAlways
+	wakeNone
 )
 
 func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wake enqueueWake) {
@@ -584,7 +587,7 @@ func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wake enqueueWake) {
 		if on > 0 {
 			s.pushGlobalBatch(oh, ot, on)
 		}
-		if len(s.ps) > 1 && (hadExtra || wake == wakeAlways) {
+		if wake != wakeNone && len(s.ps) > 1 && (hadExtra || wake == wakeAlways) {
 			// The idle loop publishes idleMs before rechecking all rings.
 			// Newly spawned work is already visible through ringCount.
 			if wake != wakeForSpawn {
@@ -595,8 +598,10 @@ func (s *Scheduler) enqueue(g *G, p *P, preferNext bool, wake enqueueWake) {
 		return
 	}
 	s.pushGlobal(g)
-	atomicStoreU32(&s.pendingWake, 1)
-	s.wakeWorker(true)
+	if wake != wakeNone {
+		atomicStoreU32(&s.pendingWake, 1)
+		s.wakeWorker(true)
+	}
 }
 
 type wakeBatch struct {
@@ -654,7 +659,7 @@ func (s *Scheduler) enqueueWakeBatch(p *P, head, tail *G, count int) {
 	}
 }
 
-func (s *Scheduler) pushGlobal(g *G) {
+func (s *Scheduler) pushGlobal(g *G) int {
 	g.next = nil
 	s.mu.lock()
 	if s.globalTail == nil {
@@ -664,8 +669,10 @@ func (s *Scheduler) pushGlobal(g *G) {
 	}
 	s.globalTail = g
 	s.globalLen++
-	atomicStoreI64(&s.globalCount, int64(s.globalLen))
+	n := s.globalLen
+	atomicStoreI64(&s.globalCount, int64(n))
 	s.mu.unlock()
+	return n
 }
 
 func (s *Scheduler) pushGlobalBatch(head, tail *G, n int) {
@@ -802,14 +809,21 @@ func (s *Scheduler) WakeForNetpoll() {
 const maxTimerUntil = int64(1<<63 - 1)
 
 // wakeForTimer wakes a parked worker or blocking netpoller only when at least
-// one worker is sleeping past deadlineNs (or indefinitely).
+// one worker is sleeping past deadlineNs (or indefinitely). Lowering
+// parkedTimerUntil via CAS deduplicates concurrent SetDeadline storms so only
+// strictly earlier deadlines contend on s.mu.
 func (s *Scheduler) wakeForTimer(deadlineNs int64) {
 	if atomicLoadI64(&s.idleMs) == 0 && atomicLoadU32(&s.netpollState) != netpollBlocking {
 		return
 	}
-	until := atomicLoadI64(&s.parkedTimerUntil)
-	if until == 0 || (until != maxTimerUntil && deadlineNs >= until) {
-		return
+	for {
+		until := atomicLoadI64(&s.parkedTimerUntil)
+		if until == 0 || (until != maxTimerUntil && deadlineNs >= until) {
+			return
+		}
+		if atomicCasI64(&s.parkedTimerUntil, until, deadlineNs) {
+			break
+		}
 	}
 	s.wakeWorker(true)
 }
@@ -1339,14 +1353,15 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 				readyList := s.hooks.Netpoll(0)
 				atomicStoreU32(&s.netpollState, netpollIdle)
 				if readyList != nil {
+					needWake := false
 					if atomicLoadI64(&s.idleMs) > 0 {
 						missed := atomicSwapU32(&s.netpollWaiterMissed, 0) != 0
 						if (missed && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters())) ||
 							(s.hooks.NetpollHasMultiWaiters != nil && s.hooks.NetpollHasMultiWaiters()) {
-							s.wakeWorker(false)
+							needWake = true
 						}
 					}
-					return s.injectReadyList(p, readyList)
+					return s.injectReadyList(p, readyList, needWake)
 				}
 				if atomicSwapU32(&s.netpollWaiterMissed, 0) != 0 && atomicLoadI64(&s.idleMs) > 0 && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
 					s.wakeWorker(false)
@@ -1468,7 +1483,7 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 				atomicStoreU32(&s.netpollState, netpollIdle)
 				s.updateParkedTimerOnWake()
 				if readyList != nil {
-					return s.injectReadyList(p, readyList)
+					return s.injectReadyList(p, readyList, false)
 				}
 				continue
 			}
@@ -1484,7 +1499,7 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 					atomicStoreU32(&s.netpollState, netpollIdle)
 					s.updateParkedTimerOnWake()
 					if readyList != nil {
-						return s.injectReadyList(p, readyList)
+						return s.injectReadyList(p, readyList, false)
 					}
 					continue
 				}
@@ -1496,7 +1511,7 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 	}
 }
 
-func (s *Scheduler) injectReadyList(p *P, head *G) *G {
+func (s *Scheduler) injectReadyList(p *P, head *G, forceWake bool) *G {
 	var first *G
 	extra := 0
 	for g := head; g != nil; {
@@ -1505,12 +1520,12 @@ func (s *Scheduler) injectReadyList(p *P, head *G) *G {
 		if first == nil {
 			first = g
 		} else {
-			s.enqueue(g, p, false, wakeOnBacklog)
+			s.enqueue(g, p, false, wakeNone)
 			extra++
 		}
 		g = next
 	}
-	if extra > 0 && len(s.ps) > 1 {
+	if len(s.ps) > 1 && (extra > 0 || forceWake) {
 		atomicStoreU32(&s.pendingWake, 1)
 		s.wakeWorker(false)
 	}
@@ -1704,8 +1719,8 @@ func (s *Scheduler) finishYieldG(p *P, g *G) {
 		s.fireDueTimers(p, false)
 	}
 	g.Status = GRunnable
-	s.pushGlobal(g)
-	if len(s.ps) > 1 {
+	n := s.pushGlobal(g)
+	if len(s.ps) > 1 && (n > 1 || atomicLoadU32(&p.ringCount) > 0 || atomicLoadU32(&p.hasRunnext) != 0) {
 		atomicStoreU32(&s.pendingWake, 1)
 		s.wakeWorker(false)
 	}

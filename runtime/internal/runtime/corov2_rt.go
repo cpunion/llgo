@@ -550,8 +550,10 @@ func coroV2InitGC(maxProcs int) {
 		}
 		coroV2ExcludeNoPtrBSS()
 		bdwgc.Init()
+		coroV2InitAtomicZRoots()
 	} else {
 		coroV2ExcludeNoPtrBSS()
+		coroV2InitAtomicZRoots()
 		if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
 			bdwgc.SetFreeSpaceDivisor(2)
 		}

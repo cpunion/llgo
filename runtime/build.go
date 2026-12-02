@@ -88,6 +88,7 @@ var sourcePatchPkgs = map[string]struct{}{
 	"internal/runtime/sys":         {},
 	"internal/sync":                {},
 	"iter":                         {},
+	"os":                           {},
 	"runtime":                      {},
 	"runtime/metrics":              {},
 	"sync":                         {},
