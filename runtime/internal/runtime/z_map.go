@@ -112,37 +112,50 @@ func MapDeleteFast64(t *maptype, h *hmap, key uint64) {
 	mapdelete_fast64(t, h, key)
 }
 
-func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, cnt uintptr) (unsafe.Pointer, bool) {
+// mapaccessSmallFastStr searches a single-bucket (h.B == 0) string map for a
+// short key (n <= 16). Returning a single pointer (&zeroVal[0] on miss) lets
+// MapAccess1FastStr tail-call directly with zero stack frame; keeping this
+// helper free of calls (no memequal) lets LLVM compile it without spilling
+// callee-saved registers, and loading all 8 tophash bytes once eliminates
+// per-slot bounds/nil checks.
+func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, cnt uintptr) unsafe.Pointer {
 	elemBase := dataOffset + cnt*2*goarch.PtrSize
-	if n >= 8 {
-		tailOff := n - 8
-		kw0 := readUnaligned64(kstr)
-		kw1 := readUnaligned64(add(kstr, tailOff))
-		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
-			top := b.tophash[i]
-			if top < minTopHash {
-				if top == emptyRest {
-					break
-				}
-				continue
-			}
-			k := (*stringStruct)(kptr)
-			if uintptr(k.len) != n {
-				continue
-			}
-			ks := k.str
-			if ks == kstr || (readUnaligned64(ks) == kw0 && readUnaligned64(add(ks, tailOff)) == kw1 && (n <= 16 || memequal(add(ks, 8), add(kstr, 8), n-16))) {
-				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
-			}
-		}
-		return unsafe.Pointer(&zeroVal[0]), false
+	tops := readUnaligned64(unsafe.Pointer(b))
+	if goarch.BigEndian {
+		tops = (tops&0xff)<<56 | (tops&0xff00)<<40 | (tops&0xff0000)<<24 | (tops&0xff000000)<<8 |
+			(tops>>8)&0xff000000 | (tops>>24)&0xff0000 | (tops>>40)&0xff00 | (tops>>56)&0xff
 	}
 	if n >= 4 {
+		if n >= 8 {
+			tailOff := n - 8
+			kw0 := readUnaligned64(kstr)
+			kw1 := readUnaligned64(add(kstr, tailOff))
+			for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+				top := byte(tops)
+				tops >>= 8
+				if top < minTopHash {
+					if top == emptyRest {
+						break
+					}
+					continue
+				}
+				k := (*stringStruct)(kptr)
+				if uintptr(k.len) != n {
+					continue
+				}
+				ks := k.str
+				if ks == kstr || (readUnaligned64(ks) == kw0 && readUnaligned64(add(ks, tailOff)) == kw1) {
+					return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+				}
+			}
+			return unsafe.Pointer(&zeroVal[0])
+		}
 		tailOff := n - 4
 		kw0 := readUnaligned32(kstr)
 		kw1 := readUnaligned32(add(kstr, tailOff))
 		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
-			top := b.tophash[i]
+			top := byte(tops)
+			tops >>= 8
 			if top < minTopHash {
 				if top == emptyRest {
 					break
@@ -155,19 +168,41 @@ func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, 
 			}
 			ks := k.str
 			if ks == kstr || (readUnaligned32(ks) == kw0 && readUnaligned32(add(ks, tailOff)) == kw1) {
-				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
 			}
 		}
-		return unsafe.Pointer(&zeroVal[0]), false
+		return unsafe.Pointer(&zeroVal[0])
+	}
+	if n == 1 {
+		kb0 := *(*byte)(kstr)
+		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
+			top := byte(tops)
+			tops >>= 8
+			if top < minTopHash {
+				if top == emptyRest {
+					break
+				}
+				continue
+			}
+			k := (*stringStruct)(kptr)
+			if uintptr(k.len) != 1 {
+				continue
+			}
+			ks := k.str
+			if ks == kstr || *(*byte)(ks) == kb0 {
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
+			}
+		}
+		return unsafe.Pointer(&zeroVal[0])
 	}
 	if n > 0 {
 		lastOff := n - 1
-		midOff := n >> 1
 		kb0 := *(*byte)(kstr)
 		kbLast := *(*byte)(add(kstr, lastOff))
-		kbMid := *(*byte)(add(kstr, midOff))
+		kbMid := *(*byte)(add(kstr, 1))
 		for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
-			top := b.tophash[i]
+			top := byte(tops)
+			tops >>= 8
 			if top < minTopHash {
 				if top == emptyRest {
 					break
@@ -179,14 +214,15 @@ func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, 
 				continue
 			}
 			ks := k.str
-			if ks == kstr || (*(*byte)(ks) == kb0 && *(*byte)(add(ks, lastOff)) == kbLast && *(*byte)(add(ks, midOff)) == kbMid) {
-				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+			if ks == kstr || (*(*byte)(ks) == kb0 && *(*byte)(add(ks, lastOff)) == kbLast && *(*byte)(add(ks, 1)) == kbMid) {
+				return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
 			}
 		}
-		return unsafe.Pointer(&zeroVal[0]), false
+		return unsafe.Pointer(&zeroVal[0])
 	}
 	for i, kptr := uintptr(0), b.keys(); i < cnt; i, kptr = i+1, add(kptr, 2*goarch.PtrSize) {
-		top := b.tophash[i]
+		top := byte(tops)
+		tops >>= 8
 		if top < minTopHash {
 			if top == emptyRest {
 				break
@@ -194,10 +230,10 @@ func mapaccessSmallFastStr(t *maptype, b *bmap, kstr unsafe.Pointer, n uintptr, 
 			continue
 		}
 		if (*stringStruct)(kptr).len == 0 {
-			return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize)), true
+			return add(unsafe.Pointer(b), elemBase+i*uintptr(t.ValueSize))
 		}
 	}
-	return unsafe.Pointer(&zeroVal[0]), false
+	return unsafe.Pointer(&zeroVal[0])
 }
 
 func MapAccess1FastStr(t *maptype, h *hmap, ky string) unsafe.Pointer {
@@ -211,8 +247,7 @@ func MapAccess1FastStr(t *maptype, h *hmap, ky string) unsafe.Pointer {
 			if h.flags&small4 != 0 {
 				cnt = small4BucketCnt
 			}
-			v, _ := mapaccessSmallFastStr(t, (*bmap)(h.buckets), key.str, uintptr(key.len), cnt)
-			return v
+			return mapaccessSmallFastStr(t, (*bmap)(h.buckets), key.str, uintptr(key.len), cnt)
 		}
 	}
 	return mapaccess1_faststr(t, h, ky)
@@ -229,7 +264,8 @@ func MapAccess2FastStr(t *maptype, h *hmap, ky string) (unsafe.Pointer, bool) {
 			if h.flags&small4 != 0 {
 				cnt = small4BucketCnt
 			}
-			return mapaccessSmallFastStr(t, (*bmap)(h.buckets), key.str, uintptr(key.len), cnt)
+			v := mapaccessSmallFastStr(t, (*bmap)(h.buckets), key.str, uintptr(key.len), cnt)
+			return v, v != unsafe.Pointer(&zeroVal[0])
 		}
 	}
 	return mapaccess2_faststr(t, h, ky)

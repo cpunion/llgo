@@ -1307,6 +1307,24 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 			return g
 		}
 
+		// 2b. Fast single-pass work steal before non-blocking netpoll: when
+		// another P just injected a batch of ready I/O goroutines into its
+		// local ring, stealing in memory avoids redundant kevent(0)/epoll_wait(0)
+		// syscalls and kernel kq lock contention across Ps.
+		n := len(s.ps)
+		if n > 1 {
+			start := int(p.nextRand() % uint32(n))
+			for i := 0; i < n; i++ {
+				victim := &s.ps[(start+i)%n]
+				if victim == p {
+					continue
+				}
+				if g := p.stealHalf(victim, false); g != nil {
+					return g
+				}
+			}
+		}
+
 		// 3. Non-blocking netpoll (skipped completely when no I/O waiters exist).
 		if s.hooks.Netpoll != nil && (s.hooks.NetpollHasWaiters == nil || s.hooks.NetpollHasWaiters()) {
 			if atomicCasU32(&s.netpollState, netpollIdle, netpollNonblocking) {
@@ -1335,7 +1353,6 @@ func (s *Scheduler) findRunnableSlow(p *P, isComp bool) *G {
 
 		// 5. Work stealing from random peers with bounded spinning to absorb
 		// short channel handoffs without kernel condvar wakeups.
-		n := len(s.ps)
 		if n > 1 {
 			atomicStoreU32(&s.pendingWake, 0)
 			spinning := false

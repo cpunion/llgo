@@ -2405,17 +2405,75 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 				}
 			}
 		}
+		errType := types.Universe.Lookup("error").Type()
+		isErrOnlyPostRet := func(blk *ssa.BasicBlock, ret *ssa.Return) bool {
+			if len(ret.Results) == 0 || fRes == nil || fRes.Len() == 0 {
+				return false
+			}
+			last := len(ret.Results) - 1
+			if !types.Identical(fRes.At(last).Type(), errType) {
+				return false
+			}
+			ev := ret.Results[last]
+			if c, ok := ev.(*ssa.Const); ok && c.IsNil() {
+				return false
+			}
+			// If every live fast predecessor enters blk strictly when ev != nil,
+			// this return only fires on the error path (never on success).
+			checked := false
+			for _, pred := range blk.Preds {
+				if !live[pred.Index] || !corov2.LiveEdge(pred, blk) {
+					continue
+				}
+				if pred != callBlk && !reachFP[pred.Index] {
+					continue
+				}
+				if len(pred.Instrs) == 0 {
+					return false
+				}
+				br, ok := pred.Instrs[len(pred.Instrs)-1].(*ssa.If)
+				if !ok {
+					return false
+				}
+				bin, ok := br.Cond.(*ssa.BinOp)
+				if !ok || (bin.Op != token.NEQ && bin.Op != token.EQL) {
+					return false
+				}
+				var tested ssa.Value
+				if c, ok := bin.Y.(*ssa.Const); ok && c.IsNil() {
+					tested = bin.X
+				} else if c, ok := bin.X.(*ssa.Const); ok && c.IsNil() {
+					tested = bin.Y
+				} else {
+					return false
+				}
+				if tested != ev {
+					return false
+				}
+				isNonNilEdge := (bin.Op == token.NEQ && len(pred.Succs) > 0 && pred.Succs[0] == blk) ||
+					(bin.Op == token.EQL && len(pred.Succs) > 1 && pred.Succs[1] == blk)
+				if !isNonNilEdge {
+					return false
+				}
+				checked = true
+			}
+			return checked
+		}
 		usefulFP := make([]bool, n)
 		hasFastRet := false
+		hasNonErrFastRet := false
 		for _, blk := range f.Blocks {
 			if reachFP[blk.Index] && postCommit[blk.Index] && len(blk.Instrs) > 0 {
-				if _, isRet := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return); isRet {
+				if ret, isRet := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return); isRet {
 					usefulFP[blk.Index] = true
 					hasFastRet = true
+					if !isErrOnlyPostRet(blk, ret) {
+						hasNonErrFastRet = true
+					}
 				}
 			}
 		}
-		if !hasFastRet {
+		if !hasFastRet || !hasNonErrFastRet {
 			return nil
 		}
 		changed = true
@@ -6242,7 +6300,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 	}
 	allowPureFastLoops := corov2.IsLeafLoopPlainPkg(pkgPath)
 	allowStdlibOSR := allowPureFastLoops || pkgPath == "io"
-	if !allowStdlibOSR {
+	if !allowStdlibOSR && len(f.Blocks) > 48 {
 		return nil
 	}
 	if hasDefer && !allowPureFastLoops {
@@ -7211,7 +7269,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 	// reaches a success fast return.
 	needSyncCall := !hasSuccessFastRet && !hasFastTail
 	allowCompactLoopSync := allowPureFastLoops && len(f.Blocks) <= 12
-	if len(syncCalls) == 0 && plainDefer == nil && (needSyncCall || (pkgPath == "io" && len(f.Blocks) <= 32) || allowCompactLoopSync) {
+	if allowStdlibOSR && len(syncCalls) == 0 && plainDefer == nil && (needSyncCall || (pkgPath == "io" && len(f.Blocks) <= 32) || allowCompactLoopSync) {
 		var chosen *ssa.BasicBlock
 		var chosenBlks []bool
 		var chosenLoop, chosenTail, chosenReenters bool
@@ -7326,6 +7384,9 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 		}
 	}
 	if !hasSuccessFastRet && !hasFastTail {
+		return nil
+	}
+	if !allowStdlibOSR && len(syncCalls) < 2 {
 		return nil
 	}
 	var excludedCycleBlk *ssa.BasicBlock

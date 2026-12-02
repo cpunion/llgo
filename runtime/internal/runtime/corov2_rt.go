@@ -541,15 +541,19 @@ func coroV2InitGC(maxProcs int) {
 			}
 			bdwgc.SetMarkersCount(c.Uint(n))
 		}
+		// Use free_space_divisor=2 (matching Go's ~2x live target): BDWGC's
+		// default 3 triggers extra single-thread GC cycles on allocation-heavy
+		// HTTP workloads, while 1 forces min_bytes_allocd == heap_size which
+		// blindly doubles the heap to ~5x live whenever live > 0.
 		if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
-			bdwgc.SetFreeSpaceDivisor(1)
+			bdwgc.SetFreeSpaceDivisor(2)
 		}
 		coroV2ExcludeNoPtrBSS()
 		bdwgc.Init()
 	} else {
 		coroV2ExcludeNoPtrBSS()
 		if c_getenv(c.Str("GC_FREE_SPACE_DIVISOR")) == nil && bdwgc.GetFreeSpaceDivisor() == 3 {
-			bdwgc.SetFreeSpaceDivisor(1)
+			bdwgc.SetFreeSpaceDivisor(2)
 		}
 	}
 }
