@@ -607,3 +607,68 @@ func TestRetakeSyscallsStepCapsSingleIdleStep(t *testing.T) {
 	atomicStoreU32(&s.ps[0].inSyscall, 0)
 	s.Stop()
 }
+
+func TestFinishYieldGSkipsWakeWhenSoloRunnable(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	defer s.Stop()
+	p := &s.ps[0]
+	atomicStoreU32(&s.pendingWake, 0)
+
+	g1 := &G{Sched: s, curP: p, yielded: true}
+	s.finishYieldG(p, g1)
+	if atomicLoadU32(&s.pendingWake) != 0 {
+		t.Fatal("finishYieldG set pendingWake when g1 was the sole runnable G")
+	}
+
+	g2 := &G{Sched: s, curP: p, yielded: true}
+	s.finishYieldG(p, g2)
+	if atomicLoadU32(&s.pendingWake) == 0 {
+		t.Fatal("finishYieldG did not set pendingWake when multiple Gs were queued")
+	}
+}
+
+func TestWakeForTimerCASDeduplicatesDeadlines(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	defer s.Stop()
+	atomicStoreI64(&s.idleMs, 1)
+	atomicStoreI64(&s.parkedTimerUntil, maxTimerUntil)
+
+	// First earlier deadline lowers parkedTimerUntil via CAS.
+	s.wakeForTimer(5_000_000_000)
+	if got := atomicLoadI64(&s.parkedTimerUntil); got != 5_000_000_000 {
+		t.Fatalf("parkedTimerUntil = %d, want 5000000000", got)
+	}
+	// Later or equal deadline must leave parkedTimerUntil unchanged.
+	s.wakeForTimer(6_000_000_000)
+	if got := atomicLoadI64(&s.parkedTimerUntil); got != 5_000_000_000 {
+		t.Fatalf("parkedTimerUntil changed on later deadline: %d", got)
+	}
+	// Strictly earlier deadline lowers it further.
+	s.wakeForTimer(2_000_000_000)
+	if got := atomicLoadI64(&s.parkedTimerUntil); got != 2_000_000_000 {
+		t.Fatalf("parkedTimerUntil = %d, want 2000000000", got)
+	}
+	atomicStoreI64(&s.idleMs, 0)
+}
+
+func TestStealHalfTryLockSkipsContendedVictim(t *testing.T) {
+	s := newTestScheduler(t, 2)
+	defer s.Stop()
+	p0, p1 := &s.ps[0], &s.ps[1]
+	g1 := &G{Sched: s}
+	g2 := &G{Sched: s}
+	p1.pushLocal(g1, false)
+	p1.pushLocal(g2, false)
+
+	// Hold victim's spinLock; stealHalf must immediately return nil via tryLock.
+	p1.mu.lock()
+	got := p0.stealHalf(p1, true)
+	p1.mu.unlock()
+	if got != nil {
+		t.Fatalf("stealHalf stole %v while victim.mu was held", got)
+	}
+	// Once released, stealHalf succeeds normally.
+	if got := p0.stealHalf(p1, true); got == nil {
+		t.Fatal("stealHalf failed to steal after victim.mu was released")
+	}
+}

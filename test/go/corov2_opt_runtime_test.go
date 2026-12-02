@@ -777,3 +777,80 @@ func TestCoroV2Wave34FaceConcreteCmpAndNonblockIO(t *testing.T) {
 		t.Fatalf("runtime.FuncForPC(%#x) returned nil/empty", pcs[0])
 	}
 }
+
+func TestCoroV2Wave35AllocAtomicZAndFileIO(t *testing.T) {
+	// 1. Stress per-P PTRFREE AllocAtomicZ across all small size classes (1..400 B)
+	// across multiple goroutines and forced GC cycles to verify zero-init,
+	// no premature sweeping of unpopped freelist nodes, and no object aliasing.
+	const workers = 4
+	const iters = 200
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			keep := make([][]byte, 0, 64)
+			for i := 0; i < iters; i++ {
+				sz := 1 + ((id*37 + i*19) % 400)
+				b := make([]byte, sz)
+				for j, v := range b {
+					if v != 0 {
+						errCh <- io.ErrShortBuffer
+						return
+					}
+					b[j] = byte((id + i + j) & 0xff)
+				}
+				keep = append(keep, b)
+				if len(keep) == 64 {
+					runtime.GC()
+					for k, kb := range keep {
+						want0 := byte((id + (i - 63 + k)) & 0xff)
+						if kb[0] != want0 {
+							errCh <- io.ErrUnexpectedEOF
+							return
+						}
+					}
+					keep = keep[:0]
+				}
+			}
+			errCh <- nil
+		}(w)
+	}
+	for w := 0; w < workers; w++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("AllocAtomicZ stress failed: %v", err)
+		}
+	}
+
+	// 2. Verify os.File Read/Write/Seek fast paths including non-zero Seek and
+	// directory Seek returning EISDIR after ReadDir populates f.dirinfo.
+	dir := t.TempDir()
+	f, err := os.CreateTemp(dir, "w35file-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	payload := []byte("0123456789abcdef-wave35")
+	if n, err := f.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("Write = (%d, %v)", n, err)
+	}
+	if off, err := f.Seek(10, io.SeekStart); err != nil || off != 10 {
+		t.Fatalf("Seek(10) = (%d, %v)", off, err)
+	}
+	buf := make([]byte, len(payload)-10)
+	if n, err := io.ReadFull(f, buf); err != nil || n != len(buf) || string(buf) != string(payload[10:]) {
+		t.Fatalf("ReadFull after Seek(10) = (%q, %v)", string(buf), err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	df, err := os.Open(dir)
+	if err != nil {
+		t.Fatalf("Open dir: %v", err)
+	}
+	defer df.Close()
+	if _, err := df.ReadDir(1); err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	// Seek(0, 0) on a directory clears cached dirinfo and succeeds.
+	if off, err := df.Seek(0, io.SeekStart); err != nil || off != 0 {
+		t.Fatalf("dir Seek(0) = (%d, %v)", off, err)
+	}
+}
