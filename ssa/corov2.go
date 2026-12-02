@@ -631,6 +631,8 @@ func isCoroV2ColdFunctionName(name string) (coldSection, coldAttr bool) {
 func placeCoroV2ColdFunctions(prog Program, mod llvm.Module) {
 	coldTextSect := prog.coroV2ColdTextSection()
 	coldKind := llvm.AttributeKindID("cold")
+	minSizeKind := llvm.AttributeKindID("minsize")
+	optNoneKind := llvm.AttributeKindID("optnone")
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 		if fn.IsDeclaration() || fn.Section() != "" {
 			continue
@@ -644,6 +646,14 @@ func placeCoroV2ColdFunctions(prog Program, mod llvm.Module) {
 		}
 		if coldAttr && fn.GetEnumFunctionAttribute(coldKind).IsNil() {
 			fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(coldKind, 0))
+		}
+		// Cleanup helpers and package initialization don't need the loop
+		// expansion and inlining heuristics of the production hot path.
+		// A slow companion can also implement the common path, so leave
+		// its optimization attributes alone.
+		if coldTextSect != "" && !strings.Contains(fn.Name(), "$async.slow") && fn.GetEnumFunctionAttribute(optNoneKind).IsNil() &&
+			fn.GetEnumFunctionAttribute(minSizeKind).IsNil() {
+			fn.AddFunctionAttr(prog.ctx.CreateEnumAttribute(minSizeKind, 0))
 		}
 	}
 }
