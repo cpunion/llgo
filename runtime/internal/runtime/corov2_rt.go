@@ -486,14 +486,21 @@ func coroV2SysmonLoop(arg unsafe.Pointer) unsafe.Pointer {
 			continue
 		}
 		elapsedUs += uint32(sleepUs)
-		anySyscall := sched.RetakeSyscalls(lastTicks, sameCount)
+		anyStuck := sched.RetakeSyscallsStep(lastTicks, sameCount, uint32(sleepUs))
 		maxSleep := c.Uint(2_000)
 		live := sched.LiveGoroutines()
 		if nProcs > 1 && live > 1 && sched.HasIdleWorkers() {
 			maxSleep = 500
 		}
-		if anySyscall {
-			sleepUs = 20
+		if anyStuck {
+			if sleepUs < 20 || sleepUs > 200 {
+				sleepUs = 20
+			} else if sleepUs < 200 {
+				sleepUs *= 2
+				if sleepUs > 200 {
+					sleepUs = 200
+				}
+			}
 		} else if sleepUs < maxSleep {
 			sleepUs *= 2
 			if sleepUs > maxSleep {

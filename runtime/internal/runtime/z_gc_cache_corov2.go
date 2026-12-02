@@ -14,7 +14,7 @@ const (
 	numAllocCacheClasses = 17
 	maxAllocCacheBytes   = 399
 	maxAtomicSlabBytes   = 256
-	atomicSlabSize       = 2048
+	atomicSlabSize       = 4096
 )
 
 // allocClassSizes aligns each per-P freelist class to BDWGC's exact

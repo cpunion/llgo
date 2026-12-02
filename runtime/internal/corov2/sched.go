@@ -1075,31 +1075,44 @@ func (s *Scheduler) hasRetakeReason(p *P) bool {
 // ticks (same syscallTick seen again) so rapid non-blocking I/O does not keep
 // sysmon pinned at its 20us minimum sleep interval.
 func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
+	return s.RetakeSyscallsStep(lastTicks, sameCount, 20)
+}
+
+// RetakeSyscallsStep inspects all Ps for blocking syscalls that have remained
+// on the same syscallTick for at least 500 us of cumulative sysmon elapsed
+// time (stepUs per call). It returns true when at least one P is currently
+// stuck on the same syscallTick across checks so sysmon can back off
+// exponentially (20 -> 40 -> 80 -> 160 -> 200 us) instead of waking every 20 us
+// for 25 ticks, while fast advancing non-blocking syscalls never wake sysmon.
+func (s *Scheduler) RetakeSyscallsStep(lastTicks, stuckUs []uint32, stepUs uint32) bool {
+	if stepUs == 0 {
+		stepUs = 20
+	}
 	anyStuck := false
 	for i := range s.ps {
 		p := &s.ps[i]
 		if atomicLoadU32(&p.inSyscall) != 1 {
-			if i < len(sameCount) {
-				sameCount[i] = 0
+			if i < len(stuckUs) {
+				stuckUs[i] = 0
 			}
 			continue
 		}
 		tick := atomicLoadU32(&p.syscallTick)
 		if i < len(lastTicks) && tick != lastTicks[i] {
 			lastTicks[i] = tick
-			if i < len(sameCount) {
-				sameCount[i] = 1
+			if i < len(stuckUs) {
+				stuckUs[i] = 1
 			}
 			continue
 		}
 		anyStuck = true
-		if i < len(sameCount) {
-			sameCount[i]++
-			// Wait ~500us (25 x 20us sysmon ticks) before spawning a
+		if i < len(stuckUs) {
+			stuckUs[i] += stepUs
+			// Wait ~500us of cumulative stuck time before dispatching a
 			// compensation M: still 20x faster than Go's 10ms sysmon retake
 			// for genuinely blocked syscalls while avoiding false retakes on
 			// brief non-blocking socket read/write kernel stalls.
-			if sameCount[i] < 25 {
+			if stuckUs[i] < 500 {
 				continue
 			}
 		}
@@ -1107,8 +1120,8 @@ func (s *Scheduler) RetakeSyscalls(lastTicks, sameCount []uint32) bool {
 			continue
 		}
 		if atomicCasU32(&p.inSyscall, 1, 2) {
-			if i < len(sameCount) {
-				sameCount[i] = 0
+			if i < len(stuckUs) {
+				stuckUs[i] = 0
 			}
 			p.syscallG = (*G)(atomicLoadPtr(&p.curG))
 			atomicStorePtr(&p.curG, nil)

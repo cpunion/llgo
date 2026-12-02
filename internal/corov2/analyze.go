@@ -1198,13 +1198,13 @@ func isKnownNonPanickingCall(call *ssa.CallCommon, nonNil map[ssa.Value]bool, de
 		switch cv.Name() {
 		case "runtime_pollReset", "runtime_pollSetDeadline", "runtime_pollUnblock",
 			"runtime_pollClose", "runtime_isPollServerDescriptor",
-			"prepare", "prepareWrite", "pollable":
+			"prepare", "prepareRead", "prepareWrite", "pollable":
 			return true
 		case "ignoringEINTRIO":
 			if len(call.Args) >= 1 {
 				if fnArg, ok := call.Args[0].(*ssa.Function); ok {
 					fpkg := strings.TrimPrefix(funcPkgPath(fnArg), "github.com/xgo-dev/llgo/runtime/internal/lib/")
-					if fpkg == "syscall" && fnArg.Name() == "Write" {
+					if fpkg == "syscall" && (fnArg.Name() == "Read" || fnArg.Name() == "Write") {
 						return true
 					}
 				}
@@ -1212,7 +1212,7 @@ func isKnownNonPanickingCall(call *ssa.CallCommon, nonNil map[ssa.Value]bool, de
 		}
 	case "syscall":
 		switch cv.Name() {
-		case "Read", "Write", "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
+		case "Read", "Write", "Seek", "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
 			return true
 		}
 	case "runtime":
