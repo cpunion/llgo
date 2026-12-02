@@ -15,9 +15,9 @@ const (
 	numAllocCacheClasses = 17
 	maxAllocCacheBytes   = 399
 	maxAtomicSlabBytes   = 256
-	// Leave room for BDWGC's interior-pointer byte while keeping the
-	// bump cursor and remaining capacity aligned to 8 bytes.
-	atomicSlabSize = 4096 - 8
+	// Amortize refills over two BDWGC blocks. Leave room for the
+	// interior-pointer byte while keeping the bump cursor aligned.
+	atomicSlabSize = 2*4096 - 8
 )
 
 // allocClassSizes aligns each per-P freelist class to BDWGC's exact
@@ -103,7 +103,7 @@ func allocUSlow(size uintptr) unsafe.Pointer {
 // AllocAtomicU allocates uninitialized pointer-free memory (not scanned by
 // BDWGC) for callers that immediately overwrite every byte (e.g. strings).
 // Small requests (<= 256 B) on a P-bound CoroV2 worker thread bump-allocate
-// lock-free out of a per-P pointer-free BDWGC slab that fits one 4 KiB block.
+// lock-free out of a per-P pointer-free slab that fits two BDWGC heap blocks.
 func AllocAtomicU(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
