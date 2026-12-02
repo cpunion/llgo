@@ -642,3 +642,75 @@ func ClosureFreeVarDominance(a, b int) func(bool) int {
 		t.Fatalf("MultiCallWithPlainDefer fast wrapper missing osrDeferActive landingpad cleanup:\n%s", deferFast)
 	}
 }
+
+func TestCoroV2NonStdlibAcyclicMultiCallOSR(t *testing.T) {
+	const src = `package userapp
+
+var ch chan int
+
+//go:noinline
+func writePart(wait bool, v int) error {
+	if wait {
+		<-ch
+	}
+	if v < 0 {
+		return nil
+	}
+	return nil
+}
+
+//go:noinline
+func flushPart(wait bool) error {
+	if wait {
+		<-ch
+	}
+	return nil
+}
+
+// AcyclicMultiCall has 2 acyclic direct sync calls + tail call: must get .osr
+// even in a non-stdlib user package.
+func AcyclicMultiCall(wait bool, a, b int) error {
+	if err := writePart(wait, a); err != nil {
+		return err
+	}
+	if err := writePart(wait, b); err != nil {
+		return err
+	}
+	return flushPart(wait)
+}
+
+// SingleCallOnly has only 1 sync call (+ tail call) and must NOT emit .osr in
+// non-stdlib packages.
+func SingleCallOnly(wait bool, a int) error {
+	if err := writePart(wait, a); err != nil {
+		return err
+	}
+	return flushPart(wait)
+}
+
+// LoopMultiCall has a loop and must NOT emit .osr in non-stdlib packages.
+func LoopMultiCall(wait bool, n int) error {
+	for i := 0; i < n; i++ {
+		if err := writePart(wait, i); err != nil {
+			return err
+		}
+	}
+	return flushPart(wait)
+}
+`
+	ir := compileCoroV2OptIR(t, "userapp", src, true)
+
+	fast := extractIRDef(t, ir, `@"userapp.AcyclicMultiCall$async"(`)
+	if strings.Contains(fast, "@llvm.coro.begin") {
+		t.Fatalf("userapp.AcyclicMultiCall$async should use OSR fast wrapper, not eager coroutine:\n%s", fast)
+	}
+	if !strings.Contains(ir, `@"userapp.AcyclicMultiCall$async.osr"(`) {
+		t.Fatalf("expected OSR companion userapp.AcyclicMultiCall$async.osr in IR; got fast:\n%s", fast)
+	}
+	if strings.Contains(ir, `@"userapp.SingleCallOnly$async.osr"(`) {
+		t.Fatalf("unexpected OSR companion for single-call non-stdlib function SingleCallOnly")
+	}
+	if strings.Contains(ir, `@"userapp.LoopMultiCall$async.osr"(`) {
+		t.Fatalf("unexpected OSR companion for loop non-stdlib function LoopMultiCall")
+	}
+}

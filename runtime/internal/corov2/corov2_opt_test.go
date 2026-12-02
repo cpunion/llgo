@@ -518,3 +518,31 @@ func TestRetakeSyscallsStepExponentialBackoff(t *testing.T) {
 	atomicStoreU32(&s.ps[0].inSyscall, 0)
 	s.Stop()
 }
+
+func TestFindRunnableStealsBeforeNonblockingNetpoll(t *testing.T) {
+	var netpollCalls atomic.Int64
+	s := NewScheduler(2, Hooks{
+		NetpollHasWaiters: func() bool { return true },
+		Netpoll: func(delayNs int64) *G {
+			netpollCalls.Add(1)
+			return nil
+		},
+	})
+	defer s.Stop()
+
+	// Seed P0's local ring with two runnable goroutines.
+	g1 := &G{Sched: s}
+	g2 := &G{Sched: s}
+	s.ps[0].pushLocal(g1, false)
+	s.ps[0].pushLocal(g2, false)
+
+	// P1 has an empty local ring and global queue is empty; findRunnableSlow
+	// must steal from P0's ring before issuing a non-blocking Netpoll(0).
+	got := s.findRunnableSlow(&s.ps[1], false)
+	if got != g1 && got != g2 {
+		t.Fatalf("findRunnableSlow returned %v, want g1 or g2 from P0 ring", got)
+	}
+	if calls := netpollCalls.Load(); calls != 0 {
+		t.Fatalf("Netpoll(0) called %d times before stealing from peer ring, want 0", calls)
+	}
+}

@@ -552,3 +552,120 @@ func TestCoroV2Wave32ProcPinSmall4AndPollOSR(t *testing.T) {
 		t.Fatalf("ReadFull got %q, want %q", got, payload)
 	}
 }
+
+//go:noinline
+func w33OSRStep(ch chan int, wait bool, v int) (int, error) {
+	if wait {
+		v += <-ch
+	}
+	return v + 1, nil
+}
+
+//go:noinline
+func w33OSRTail(ch chan int, wait bool, v int) (int, error) {
+	if wait {
+		v += <-ch
+	}
+	return v * 2, nil
+}
+
+//go:noinline
+func w33UserAcyclicMultiCall(ch chan int, w1, w2, w3 bool, base int) (int, error) {
+	a, err := w33OSRStep(ch, w1, base)
+	if err != nil {
+		return 0, err
+	}
+	b, err := w33OSRStep(ch, w2, a)
+	if err != nil {
+		return 0, err
+	}
+	return w33OSRTail(ch, w3, b)
+}
+
+func TestCoroV2Wave33FastStrMapAndUserAcyclicOSR(t *testing.T) {
+	// 1. Exercise leaf/tail-call mapaccessSmallFastStr across all length classes
+	// (0, 1, 2, 3, 4, 5, 7, 8, 12, 16, 17, 32) on both small4 and 8-slot maps,
+	// including deleted-slot tombstones and misses.
+	checkMap := func(keys []string) {
+		m := make(map[string]int, len(keys))
+		for i, k := range keys {
+			m[k] = i + 100
+		}
+		// Delete one key (if >= 3) to create an emptyOne tombstone before live keys.
+		deleted := ""
+		if len(keys) >= 3 {
+			deleted = keys[1]
+			delete(m, deleted)
+		}
+		for i, k := range keys {
+			// Fresh heap copy prevents pointer-equality shortcut (ks == kstr).
+			fresh := string([]byte(k))
+			v1 := m[fresh]
+			v2, ok := m[fresh]
+			if k == deleted {
+				if v1 != 0 || ok || v2 != 0 {
+					t.Fatalf("deleted key %q: v1=%d v2=%d ok=%v", k, v1, v2, ok)
+				}
+				continue
+			}
+			want := i + 100
+			if v1 != want || !ok || v2 != want {
+				t.Fatalf("key %q (len=%d): v1=%d v2=%d ok=%v, want %d", k, len(k), v1, v2, ok, want)
+			}
+		}
+		// Misses across every length class (skip any key present in this map).
+		present := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			if k != deleted {
+				present[k] = true
+			}
+		}
+		for _, miss := range []string{"", "z", "zz", "zzz", "zzzz", "zzzzz", "zzzzzzz", "zzzzzzzz", "zzzzzzzzzzzz", "0123456789abcdeZ", "0123456789abcdefZ"} {
+			if present[miss] {
+				continue
+			}
+			if v, ok := m[miss]; ok || v != 0 || m[miss] != 0 {
+				t.Fatalf("miss key %q matched: v=%d ok=%v", miss, v, ok)
+			}
+		}
+	}
+	// small4 (<= 4 entries)
+	checkMap([]string{"", "m", "id", "seq"})
+	checkMap([]string{"side", "price", "symbol", "12345678"})
+	// B=0 full 8-slot bucket (5..8 entries) covering 1..16B and >16B fallback
+	checkMap([]string{"m", "k", "v", "p", "seq", "side", "symbol", "Content-Type"})
+	checkMap([]string{"0123456789abcdef", "0123456789abcdefX", "01234567890123456789012345678901", "a", "ab", "abc"})
+
+	// 2. User-package acyclic multi-call OSR: synchronous fast path and every
+	// suspending call point (call 1, call 2, tail call 3).
+	ch := make(chan int)
+	if got, err := w33UserAcyclicMultiCall(ch, false, false, false, 10); err != nil || got != 24 {
+		t.Fatalf("sync path = (%d, %v), want (24, nil)", got, err)
+	}
+	for _, tc := range []struct {
+		w1, w2, w3 bool
+		send       []int
+		want       int
+	}{
+		{true, false, false, []int{5}, 34},
+		{false, true, false, []int{7}, 38},
+		{false, false, true, []int{9}, 42},
+		{true, true, true, []int{3, 4, 5}, 48},
+	} {
+		done := make(chan int, 1)
+		go func() {
+			got, err := w33UserAcyclicMultiCall(ch, tc.w1, tc.w2, tc.w3, 10)
+			if err != nil {
+				done <- -1
+				return
+			}
+			done <- got
+		}()
+		for _, v := range tc.send {
+			ch <- v
+		}
+		if got := <-done; got != tc.want {
+			t.Fatalf("suspend(%v,%v,%v) = %d, want %d", tc.w1, tc.w2, tc.w3, got, tc.want)
+		}
+	}
+}
