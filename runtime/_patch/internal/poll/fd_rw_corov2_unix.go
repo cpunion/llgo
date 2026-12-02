@@ -14,6 +14,13 @@ import (
 // The capacity is irrelevant, and passing a slice spills it to the C ABI stack.
 func runtime_corov2_nonblockRead(fd int, data *byte, size uintptr) (int, uintptr)
 func runtime_corov2_nonblockWrite(fd int, data *byte, size uintptr) (int, uintptr)
+func runtime_corov2_pollWaitStart(ctx uintptr, mode int) (int, bool)
+func runtime_corov2_pollWaitErr(ctx uintptr, mode int) int
+
+// runtime_corov2_pollSuspend is lowered directly by the CoroV2 compiler into
+// an inline coroutine suspend point inside FD.Read/FD.Write, avoiding extra
+// pollDesc.wait and runtime_pollWait child coroutine frames on every EAGAIN.
+func runtime_corov2_pollSuspend() {}
 
 // tryRWLock attempts an uncontended read or write lock acquisition on mu
 // without crossing into an async semaphore wait.
@@ -211,11 +218,16 @@ func (fd *FD) Read(p []byte) (int, error) {
 			continue
 		}
 		if errno == uintptr(syscall.EAGAIN) {
-			if err = fd.pd.waitRead(fd.isFile); err == nil {
+			res, needPark := runtime_corov2_pollWaitStart(fd.pd.runtimeCtx, 'r')
+			if needPark {
+				runtime_corov2_pollSuspend()
+				res = runtime_corov2_pollWaitErr(fd.pd.runtimeCtx, 'r')
+			}
+			if res == 0 {
 				continue
 			}
 			n = 0
-			err = fd.eofError(0, err)
+			err = fd.eofError(0, convertErr(res, fd.isFile))
 			break
 		}
 		n = 0
@@ -287,9 +299,15 @@ func (fd *FD) Write(p []byte) (int, error) {
 			break
 		}
 		if errno == uintptr(syscall.EAGAIN) {
-			if err = fd.pd.waitWrite(fd.isFile); err == nil {
+			res, needPark := runtime_corov2_pollWaitStart(fd.pd.runtimeCtx, 'w')
+			if needPark {
+				runtime_corov2_pollSuspend()
+				res = runtime_corov2_pollWaitErr(fd.pd.runtimeCtx, 'w')
+			}
+			if res == 0 {
 				continue
 			}
+			err = convertErr(res, fd.isFile)
 			break
 		}
 		if errno != 0 {

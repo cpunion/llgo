@@ -37,6 +37,16 @@ func poll_runtime_pollWait(ctx uintptr, mode int) int {
 	return internalruntime.CoroV2PollWaitErr(ctx, mode)
 }
 
+//go:linkname poll_runtime_corov2_pollWaitStart internal/poll.runtime_corov2_pollWaitStart
+func poll_runtime_corov2_pollWaitStart(ctx uintptr, mode int) (int, bool) {
+	return internalruntime.CoroV2PollWaitStart(ctx, mode)
+}
+
+//go:linkname poll_runtime_corov2_pollWaitErr internal/poll.runtime_corov2_pollWaitErr
+func poll_runtime_corov2_pollWaitErr(ctx uintptr, mode int) int {
+	return internalruntime.CoroV2PollWaitErr(ctx, mode)
+}
+
 //go:linkname poll_runtime_pollWaitCanceled internal/poll.runtime_pollWaitCanceled
 func poll_runtime_pollWaitCanceled(ctx uintptr, mode int) {
 	if !internalruntime.CoroV2PollWaitCanceledStart(ctx, mode) {

@@ -1039,6 +1039,24 @@ func (b Builder) EmitCoroV2OSRCall(fn, osrFn Function, entryID int, extraArgs []
 // inside the cold suspension block with (savedCur, slot) to tail-call the OSR
 // companion at its suspend-resume entry. If the callee panics synchronously
 // (g.panicking != 0), onPanic (if non-nil) runs before returning null.
+// CoroV2CanReuseCallerResSlot reports whether an OSR fast wrapper with
+// callerSig may pass its own non-null $res slot directly to an async callee
+// with calleeSig instead of bump-allocating, zeroing, and freeing a slab temp.
+func (p Program) CoroV2CanReuseCallerResSlot(callerSig, calleeSig *types.Signature) bool {
+	if callerSig == nil || calleeSig == nil {
+		return false
+	}
+	calleeRet := p.RetType(calleeSig)
+	if calleeRet == p.Void() || p.SizeOf(calleeRet) <= 0 {
+		return false
+	}
+	callerRet := p.RetType(callerSig)
+	if callerRet == p.Void() || p.SizeOf(callerRet) <= 0 {
+		return false
+	}
+	return p.SizeOf(calleeRet) <= p.SizeOf(callerRet) && p.AlignOf(calleeRet) <= p.AlignOf(callerRet)
+}
+
 func (b Builder) EmitCoroV2OSRSyncCall(
 	fn Function,
 	callee llvm.Value,
@@ -1063,6 +1081,7 @@ func (b Builder) EmitCoroV2OSRSyncCall(
 	gParam := fn.CoroV2GParam().impl
 	retTy := prog.RetType(origSig)
 	hasNonZeroRet := retTy != prog.Void() && prog.SizeOf(retTy) > 0
+	reuseCaller := hasNonZeroRet && prog.CoroV2CanReuseCallerResSlot(fn.CoroV2OrigSig(), origSig)
 
 	slabCurPtr := b.impl.CreateInBoundsGEP(i8Ty, gParam, []llvm.Value{
 		llvm.ConstInt(i32Ty, CoroV2OffsetSlabCur, false),
@@ -1071,39 +1090,62 @@ func (b Builder) EmitCoroV2OSRSyncCall(
 
 	slot := nullPtr
 	var sz16 uint64
+	var reuseResNN llvm.Value
 	if hasNonZeroRet {
 		sz16 = (uint64(prog.SizeOf(retTy)) + 15) &^ 15
 		szVal := llvm.ConstInt(uptrTy, sz16, false)
-		slabEndPtr := b.impl.CreateInBoundsGEP(i8Ty, gParam, []llvm.Value{
-			llvm.ConstInt(i32Ty, uint64(CoroV2OffsetSlabCur+prog.PointerSize()), false),
-		}, "corov2.osrf.send.ptr")
-		endVal := b.impl.CreateLoad(ptrTy, slabEndPtr, "corov2.osrf.send")
-		curNN := b.impl.CreateICmp(llvm.IntNE, savedCur, nullPtr, "corov2.osrf.scur.nn")
-		nxtVal := b.impl.CreateGEP(i8Ty, savedCur, []llvm.Value{szVal}, "corov2.osrf.snxt")
-		fits := b.impl.CreateICmp(llvm.IntULE, nxtVal, endVal, "corov2.osrf.sfits")
-		fastOK := b.impl.CreateAnd(curNN, fits, "corov2.osrf.fastok")
+		if reuseCaller {
+			resParam := fn.CoroV2ResParam().impl
+			curBlk := b.impl.GetInsertBlock()
+			reuseResNN = b.impl.CreateICmp(llvm.IntNE, resParam, nullPtr, "corov2.osrf.res.nn")
+			allocSlow := ctx.AddBasicBlock(fn.impl, "corov2.osrf.alloc_nullres")
+			haveBlk := ctx.AddBasicBlock(fn.impl, "corov2.osrf.have_slot")
+			b.impl.CreateCondBr(reuseResNN, haveBlk, allocSlow)
 
-		bumpFast := ctx.AddBasicBlock(fn.impl, "corov2.osrf.bump_fast")
-		bumpSlow := ctx.AddBasicBlock(fn.impl, "corov2.osrf.bump_slow")
-		haveBlk := ctx.AddBasicBlock(fn.impl, "corov2.osrf.have_slot")
-		b.impl.CreateCondBr(fastOK, bumpFast, bumpSlow)
+			b.impl.SetInsertPointAtEnd(allocSlow)
+			allocFn, allocFnTy := b.Pkg.coroV2AllocHook()
+			smem := b.impl.CreateCall(allocFnTy, allocFn, []llvm.Value{gParam, szVal, llvm.ConstInt(uptrTy, 16, false)}, "corov2.osrf.smem")
+			b.impl.CreateBr(haveBlk)
 
-		b.impl.SetInsertPointAtEnd(bumpFast)
-		b.impl.CreateStore(nxtVal, slabCurPtr)
-		b.impl.CreateBr(haveBlk)
+			b.impl.SetInsertPointAtEnd(haveBlk)
+			if b.blk != nil {
+				b.blk.last = haveBlk
+			}
+			phi := b.impl.CreatePHI(ptrTy, "corov2.osrf.slot")
+			phi.AddIncoming([]llvm.Value{resParam, smem}, []llvm.BasicBlock{curBlk, allocSlow})
+			slot = phi
+		} else {
+			slabEndPtr := b.impl.CreateInBoundsGEP(i8Ty, gParam, []llvm.Value{
+				llvm.ConstInt(i32Ty, uint64(CoroV2OffsetSlabCur+prog.PointerSize()), false),
+			}, "corov2.osrf.send.ptr")
+			endVal := b.impl.CreateLoad(ptrTy, slabEndPtr, "corov2.osrf.send")
+			curNN := b.impl.CreateICmp(llvm.IntNE, savedCur, nullPtr, "corov2.osrf.scur.nn")
+			nxtVal := b.impl.CreateGEP(i8Ty, savedCur, []llvm.Value{szVal}, "corov2.osrf.snxt")
+			fits := b.impl.CreateICmp(llvm.IntULE, nxtVal, endVal, "corov2.osrf.sfits")
+			fastOK := b.impl.CreateAnd(curNN, fits, "corov2.osrf.fastok")
 
-		b.impl.SetInsertPointAtEnd(bumpSlow)
-		allocFn, allocFnTy := b.Pkg.coroV2AllocHook()
-		smem := b.impl.CreateCall(allocFnTy, allocFn, []llvm.Value{gParam, szVal, llvm.ConstInt(uptrTy, 16, false)}, "corov2.osrf.smem")
-		b.impl.CreateBr(haveBlk)
+			bumpFast := ctx.AddBasicBlock(fn.impl, "corov2.osrf.bump_fast")
+			bumpSlow := ctx.AddBasicBlock(fn.impl, "corov2.osrf.bump_slow")
+			haveBlk := ctx.AddBasicBlock(fn.impl, "corov2.osrf.have_slot")
+			b.impl.CreateCondBr(fastOK, bumpFast, bumpSlow)
 
-		b.impl.SetInsertPointAtEnd(haveBlk)
-		if b.blk != nil {
-			b.blk.last = haveBlk
+			b.impl.SetInsertPointAtEnd(bumpFast)
+			b.impl.CreateStore(nxtVal, slabCurPtr)
+			b.impl.CreateBr(haveBlk)
+
+			b.impl.SetInsertPointAtEnd(bumpSlow)
+			allocFn, allocFnTy := b.Pkg.coroV2AllocHook()
+			smem := b.impl.CreateCall(allocFnTy, allocFn, []llvm.Value{gParam, szVal, llvm.ConstInt(uptrTy, 16, false)}, "corov2.osrf.smem")
+			b.impl.CreateBr(haveBlk)
+
+			b.impl.SetInsertPointAtEnd(haveBlk)
+			if b.blk != nil {
+				b.blk.last = haveBlk
+			}
+			phi := b.impl.CreatePHI(ptrTy, "corov2.osrf.slot")
+			phi.AddIncoming([]llvm.Value{savedCur, smem}, []llvm.BasicBlock{bumpFast, bumpSlow})
+			slot = phi
 		}
-		phi := b.impl.CreatePHI(ptrTy, "corov2.osrf.slot")
-		phi.AddIncoming([]llvm.Value{savedCur, smem}, []llvm.BasicBlock{bumpFast, bumpSlow})
-		slot = phi
 	}
 
 	asyncSig := CoroV2AsyncSig(origSig)
@@ -1152,30 +1194,49 @@ func (b Builder) EmitCoroV2OSRSyncCall(
 			memsetFn = llvm.AddFunction(b.Pkg.mod, memsetName, memsetFnTy)
 		}
 		szVal := llvm.ConstInt(uptrTy, sz16, false)
-		b.impl.CreateCall(memsetFnTy, memsetFn, []llvm.Value{
-			slot,
-			llvm.ConstInt(i8Ty, 0, false),
-			szVal,
-			llvm.ConstInt(i1Ty, 0, false),
-		}, "")
-		fcur := b.impl.CreateLoad(ptrTy, slabCurPtr, "corov2.osrf.fcur")
-		fexp := b.impl.CreateGEP(i8Ty, slot, []llvm.Value{szVal}, "corov2.osrf.fexp")
-		flifo := b.impl.CreateICmp(llvm.IntEQ, fcur, fexp, "corov2.osrf.flifo")
-		popFast := ctx.AddBasicBlock(fn.impl, "corov2.osrf.pop_fast")
-		popSlow := ctx.AddBasicBlock(fn.impl, "corov2.osrf.pop_slow")
-		afterPop := ctx.AddBasicBlock(fn.impl, "corov2.osrf.after_pop")
-		b.impl.CreateCondBr(flifo, popFast, popSlow)
+		if reuseCaller {
+			freeNullRes := ctx.AddBasicBlock(fn.impl, "corov2.osrf.free_nullres")
+			afterPop := ctx.AddBasicBlock(fn.impl, "corov2.osrf.after_pop")
+			b.impl.CreateCondBr(reuseResNN, afterPop, freeNullRes)
 
-		b.impl.SetInsertPointAtEnd(popFast)
-		b.impl.CreateStore(slot, slabCurPtr)
-		b.impl.CreateBr(afterPop)
+			b.impl.SetInsertPointAtEnd(freeNullRes)
+			b.impl.CreateCall(memsetFnTy, memsetFn, []llvm.Value{
+				slot,
+				llvm.ConstInt(i8Ty, 0, false),
+				szVal,
+				llvm.ConstInt(i1Ty, 0, false),
+			}, "")
+			freeFn, freeFnTy := b.Pkg.coroV2FreeHook()
+			b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{gParam, slot, szVal}, "")
+			b.impl.CreateBr(afterPop)
 
-		b.impl.SetInsertPointAtEnd(popSlow)
-		freeFn, freeFnTy := b.Pkg.coroV2FreeHook()
-		b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{gParam, slot, szVal}, "")
-		b.impl.CreateBr(afterPop)
+			b.impl.SetInsertPointAtEnd(afterPop)
+		} else {
+			b.impl.CreateCall(memsetFnTy, memsetFn, []llvm.Value{
+				slot,
+				llvm.ConstInt(i8Ty, 0, false),
+				szVal,
+				llvm.ConstInt(i1Ty, 0, false),
+			}, "")
+			fcur := b.impl.CreateLoad(ptrTy, slabCurPtr, "corov2.osrf.fcur")
+			fexp := b.impl.CreateGEP(i8Ty, slot, []llvm.Value{szVal}, "corov2.osrf.fexp")
+			flifo := b.impl.CreateICmp(llvm.IntEQ, fcur, fexp, "corov2.osrf.flifo")
+			popFast := ctx.AddBasicBlock(fn.impl, "corov2.osrf.pop_fast")
+			popSlow := ctx.AddBasicBlock(fn.impl, "corov2.osrf.pop_slow")
+			afterPop := ctx.AddBasicBlock(fn.impl, "corov2.osrf.after_pop")
+			b.impl.CreateCondBr(flifo, popFast, popSlow)
 
-		b.impl.SetInsertPointAtEnd(afterPop)
+			b.impl.SetInsertPointAtEnd(popFast)
+			b.impl.CreateStore(slot, slabCurPtr)
+			b.impl.CreateBr(afterPop)
+
+			b.impl.SetInsertPointAtEnd(popSlow)
+			freeFn, freeFnTy := b.Pkg.coroV2FreeHook()
+			b.impl.CreateCall(freeFnTy, freeFn, []llvm.Value{gParam, slot, szVal}, "")
+			b.impl.CreateBr(afterPop)
+
+			b.impl.SetInsertPointAtEnd(afterPop)
+		}
 	}
 	panPtr := b.impl.CreateInBoundsGEP(i8Ty, gParam, []llvm.Value{
 		llvm.ConstInt(i32Ty, CoroV2OffsetPanicking, false),

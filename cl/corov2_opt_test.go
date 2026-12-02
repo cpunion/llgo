@@ -870,3 +870,189 @@ func MultiStepWithDefer(ch chan int, m map[string]int, s string) (out int) {
 		t.Fatalf("expected inline ASCII check in MultiStepWithDefer$async:\n%s", asyncDef)
 	}
 }
+
+func TestCoroV2PollWaitStartStaysInOSRAndPollSuspendInlines(t *testing.T) {
+	const src = `package poll
+
+//go:noinline
+func runtime_corov2_nonblockRead(fd int) (int, uintptr) {
+	if fd < 0 {
+		return 0, 35
+	}
+	return fd, 0
+}
+
+//go:noinline
+func runtime_corov2_pollWaitStart(ctx uintptr, mode int) (int, bool) {
+	return int(ctx) + mode, ctx != 0
+}
+
+//go:noinline
+func runtime_corov2_pollWaitErr(ctx uintptr, mode int) int {
+	return int(ctx) - mode
+}
+
+func runtime_corov2_pollSuspend() {}
+
+func FastRead(fd int, ctx uintptr) (int, int) {
+	for {
+		n, errno := runtime_corov2_nonblockRead(fd)
+		if errno == 0 {
+			return n, 0
+		}
+		if errno == 35 {
+			res, needPark := runtime_corov2_pollWaitStart(ctx, 'r')
+			if needPark {
+				runtime_corov2_pollSuspend()
+				res = runtime_corov2_pollWaitErr(ctx, 'r')
+			}
+			if res == 0 {
+				continue
+			}
+			return 0, res
+		}
+		return 0, int(errno)
+	}
+}
+`
+	ir := compileCoroV2OptIR(t, "internal/poll", src, true)
+	fast := extractIRDef(t, ir, `@"internal/poll.FastRead$async"(`)
+	osr := extractIRDef(t, ir, `@"internal/poll.FastRead$async.osr"(`)
+	if strings.Contains(fast, "@llvm.coro.begin") {
+		t.Fatalf("FastRead$async should remain an OSR fast wrapper:\n%s", fast)
+	}
+	if strings.Contains(fast, "runtime_corov2_pollWaitStart") {
+		t.Fatalf("FastRead$async must NOT call runtime_corov2_pollWaitStart before entering .osr (would race with slowPreemptBlk):\n%s", fast)
+	}
+	if !strings.Contains(osr, "runtime_corov2_pollWaitStart") {
+		t.Fatalf("FastRead$async.osr must call runtime_corov2_pollWaitStart inside coroutine body:\n%s", osr)
+	}
+	if strings.Contains(osr, "runtime_corov2_pollSuspend") {
+		t.Fatalf("runtime_corov2_pollSuspend must be lowered inline to llvm.coro.suspend, not called:\n%s", osr)
+	}
+}
+
+func TestCoroV2OSRReuseCallerSlotBoundedLoopAndMakeClosure(t *testing.T) {
+	const jsonSrc = `package v2
+
+var ch chan int
+
+//go:noinline
+func subErr(wait bool, x int) error {
+	if wait {
+		<-ch
+	}
+	if x < 0 {
+		return nil
+	}
+	return nil
+}
+
+// SixSyncCalls models encoding/json/v2.marshalEncode with 6 acyclic sync calls
+// returning error (same return size/align as caller): all 6 must fit in the
+// OSR fast wrapper and reuse caller's $res slot without bumping SlabEnd.
+func SixSyncCalls(wait bool, mode int) error {
+	if mode == 1 {
+		if err := subErr(wait, 1); err != nil {
+			return err
+		}
+	}
+	if mode == 2 {
+		if err := subErr(wait, 2); err != nil {
+			return err
+		}
+	}
+	if mode == 3 {
+		if err := subErr(wait, 3); err != nil {
+			return err
+		}
+	}
+	if mode == 4 {
+		if err := subErr(wait, 4); err != nil {
+			return err
+		}
+	}
+	if mode == 5 {
+		if err := subErr(wait, 5); err != nil {
+			return err
+		}
+	}
+	if err := subErr(wait, 6); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MultiContinueStructLoop models makeStructArshaler in a bounded stdlib package:
+// multi-backedge loop header must NOT emit __llgo_coro_poll_fair_root.
+func MultiContinueStructLoop(wait bool, xs []int) error {
+	for _, x := range xs {
+		if x == 0 {
+			continue
+		}
+		if x == 1 {
+			continue
+		}
+		if err := subErr(wait, x); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+`
+	jsonIR := compileCoroV2OptIR(t, "encoding/json/v2", jsonSrc, true)
+	fast := extractIRDef(t, jsonIR, `@"encoding/json/v2.SixSyncCalls$async"(`)
+	osrResume := extractIRDef(t, jsonIR, `@"encoding/json/v2.SixSyncCalls$async.osr.resume"(`)
+	if strings.Contains(fast, "@llvm.coro.begin") {
+		t.Fatalf("SixSyncCalls$async must use OSR fast wrapper:\n%s", fast)
+	}
+	if calls := strings.Count(fast, `@"encoding/json/v2.subErr$async"(`); calls < 6 {
+		t.Fatalf("expected all 6 sync calls in SixSyncCalls$async fast wrapper, got %d:\n%s", calls, fast)
+	}
+	if strings.Contains(fast, "corov2.osrf.bump_fast") {
+		t.Fatalf("SixSyncCalls$async should reuse caller $res slot instead of bumping SlabCur:\n%s", fast)
+	}
+	if !strings.Contains(osrResume, "corov2.osr.zero_slot.") {
+		t.Fatalf("SixSyncCalls$async.osr.resume should guard slab temp zeroing on null $res:\n%s", osrResume)
+	}
+
+	loopIR := extractIRDef(t, jsonIR, `@"encoding/json/v2.MultiContinueStructLoop$async"(`)
+	if strings.Contains(loopIR, "__llgo_coro_poll_fair_root") {
+		t.Fatalf("bounded stdlib loop must not emit header __llgo_coro_poll_fair_root:\n%s", loopIR)
+	}
+
+	const ctxSrc = `package context
+
+var ch chan int
+
+type box struct{ x int }
+
+//go:noinline
+func (b *box) unlock() { b.x = 0 }
+
+//go:noinline
+func propagate(wait bool, b *box) {
+	if wait {
+		<-ch
+	}
+	b.x++
+}
+
+// WithClosureAndDefer models context.WithDeadlineCause: plain defer +
+// MakeClosure + async call must use an OSR fast wrapper.
+func WithClosureAndDefer(wait bool, b *box) func() {
+	propagate(wait, b)
+	b.x = 1
+	defer b.unlock()
+	return func() { b.x = 2 }
+}
+`
+	ctxIR := compileCoroV2OptIR(t, "context", ctxSrc, true)
+	ctxFast := extractIRDef(t, ctxIR, `@"context.WithClosureAndDefer$async"(`)
+	if strings.Contains(ctxFast, "@llvm.coro.begin") {
+		t.Fatalf("WithClosureAndDefer$async should use OSR fast wrapper:\n%s", ctxFast)
+	}
+	if !strings.Contains(ctxIR, `@"context.WithClosureAndDefer$async.osr"(`) {
+		t.Fatalf("expected context.WithClosureAndDefer$async.osr in IR")
+	}
+}

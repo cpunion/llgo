@@ -688,6 +688,10 @@ func (p *context) coroV2TailOnlyCalls(f *ssa.Function) (map[*ssa.Call]bool, map[
 			if cv.Name() == "Sleep" {
 				return true
 			}
+		case "internal/poll":
+			if cv.Name() == "runtime_corov2_pollSuspend" || cv.Name() == "runtime_corov2_pollWaitStart" {
+				return true
+			}
 		}
 		return false
 	}
@@ -1150,6 +1154,10 @@ func (p *context) coroV2LazyEntryPlan(f *ssa.Function) ([]bool, []*ssa.BasicBloc
 			}
 		case "time", "github.com/xgo-dev/llgo/runtime/internal/lib/time":
 			if cv.Name() == "Sleep" {
+				return true
+			}
+		case "internal/poll":
+			if cv.Name() == "runtime_corov2_pollSuspend" || cv.Name() == "runtime_corov2_pollWaitStart" {
 				return true
 			}
 		}
@@ -1667,6 +1675,10 @@ func (p *context) coroV2SingleCallSyncFastPlan(f *ssa.Function) *coroV2SyncFastC
 			}
 		case "time", "github.com/xgo-dev/llgo/runtime/internal/lib/time":
 			if cv.Name() == "Sleep" {
+				return true
+			}
+		case "internal/poll":
+			if cv.Name() == "runtime_corov2_pollSuspend" || cv.Name() == "runtime_corov2_pollWaitStart" {
 				return true
 			}
 		}
@@ -3189,6 +3201,10 @@ func (p *context) coroV2FastWrapperPlan(f *ssa.Function) []bool {
 			}
 		case "time", "github.com/xgo-dev/llgo/runtime/internal/lib/time":
 			if cv.Name() == "Sleep" {
+				return true
+			}
+		case "internal/poll":
+			if cv.Name() == "runtime_corov2_pollSuspend" || cv.Name() == "runtime_corov2_pollWaitStart" {
 				return true
 			}
 		}
@@ -5032,6 +5048,11 @@ func (p *context) coroV2TrySpecialRuntimeCall(b llssa.Builder, cv *ssa.Function,
 			st.coro.EmitSleep(durI64, line)
 			return true, llssa.Nil
 		}
+	case "internal/poll":
+		if name == "runtime_corov2_pollSuspend" {
+			st.coro.EmitSuspendPoint(line)
+			return true, llssa.Nil
+		}
 	}
 	return false, llssa.Nil
 }
@@ -5411,6 +5432,9 @@ func unwrapBoundNoArgPtrMethod(boundFn *ssa.Function, mc *ssa.MakeClosure) *ssa.
 // loops (e.g. encoding/json/v2.makeStructArshaler, net/http.Header.writeSubset).
 func coroV2ComputeHeaderPreempt(f *ssa.Function, fastBlks, fastWrapBlks []bool) map[*ssa.BasicBlock]bool {
 	if f == nil || len(f.Blocks) < 2 {
+		return nil
+	}
+	if f.Pkg != nil && f.Pkg.Pkg != nil && corov2.IsBoundedStdlibLoopPkg(llssa.PathOf(f.Pkg.Pkg)) {
 		return nil
 	}
 	counts := make(map[*ssa.BasicBlock]int, 4)
@@ -6444,6 +6468,10 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 			if cv.Name() == "Sleep" {
 				return true
 			}
+		case "internal/poll":
+			if cv.Name() == "runtime_corov2_pollSuspend" || cv.Name() == "runtime_corov2_pollWaitStart" {
+				return true
+			}
 		}
 		return false
 	}
@@ -6716,9 +6744,22 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 				}
 			}
 			switch iv := ins.(type) {
-			case *ssa.Defer, *ssa.Go, *ssa.Send, *ssa.Select, *ssa.MakeClosure:
+			case *ssa.Defer, *ssa.Go, *ssa.Send, *ssa.Select:
 				isPure = false
 				canSyncCand = false
+			case *ssa.MakeClosure:
+				if !allowPureFastLoops {
+					isPure = false
+					canSyncCand = false
+				} else {
+					for _, bind := range iv.Bindings {
+						if argUsesLocalAlloca(bind) {
+							isPure = false
+							canSyncCand = false
+							break
+						}
+					}
+				}
 			case *ssa.RunDefers:
 				if plainDefer == nil {
 					isPure = false
@@ -7147,10 +7188,10 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 		return dfs(f.Blocks[0])
 	}
 
-	// First, greedily expand fastBlks across up to 5 acyclic sync-call blocks
+	// First, greedily expand fastBlks across up to 8 acyclic sync-call blocks
 	// that can reach a success return or tail call (e.g. marshalEncode,
-	// unmarshalDecode, CheckNextValue).
-	const maxOSRSyncCalls = 5
+	// unmarshalDecode, CheckNextValue, context.WithDeadlineCause).
+	const maxOSRSyncCalls = 8
 	if !plainDeferAsync && len(syncCalls) < maxOSRSyncCalls {
 		candAllowed := func(cands []osrSyncCand) bool {
 			return len(cands) > 0 && !cands[0].inLoop
@@ -8602,7 +8643,21 @@ func (p *context) beginCoroV2OSRSlow(
 		var suspVal llvm.Value
 		if cRetTy != p.prog.Void() && p.prog.SizeOf(cRetTy) > 0 {
 			suspVal = ib.CreateLoad(cRetTy.LLVMType(), slotVal, "corov2.osr.susp_val."+strconv.Itoa(k))
-			coro.EmitZeroSlabTemp(slotVal, uint64(p.prog.SizeOf(cRetTy)))
+			if p.prog.CoroV2CanReuseCallerResSlot(sig, sc.sig) {
+				nullPtr := llvm.ConstNull(p.prog.VoidPtr().LLVMType())
+				resIsNull := ib.CreateICmp(llvm.IntEQ, coro.ResPtr(), nullPtr, "corov2.osr.res_null."+strconv.Itoa(k))
+				zeroBB := ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.zero_slot."+strconv.Itoa(k))
+				afterZeroBB := ctx.AddBasicBlock(osrFn.LLVMValue(), "corov2.osr.after_zero."+strconv.Itoa(k))
+				ib.CreateCondBr(resIsNull, zeroBB, afterZeroBB)
+
+				b.SetCoroV2ScratchBlock(zeroBB)
+				coro.EmitZeroSlabTemp(slotVal, uint64(p.prog.SizeOf(cRetTy)))
+				ib.CreateBr(afterZeroBB)
+
+				b.SetCoroV2ScratchBlock(afterZeroBB)
+			} else {
+				coro.EmitZeroSlabTemp(slotVal, uint64(p.prog.SizeOf(cRetTy)))
+			}
 		}
 		coro.EmitCheckPanic(unwindBlk)
 		st.osrSuspEndBBs[k] = ib.GetInsertBlock()
