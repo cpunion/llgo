@@ -144,9 +144,10 @@ type coroV2OSRPlan struct {
 	osrValIdx        map[ssa.Value]int
 	osrValShared     []bool
 	osrValUsedByExit [][]bool
-	osrCopyAllocs    []*ssa.Alloc
-	osrCopyAllocSet  map[*ssa.Alloc]bool
-	sePhis           []*ssa.Phi
+	osrCopyAllocs         []*ssa.Alloc
+	osrCopyAllocSet       map[*ssa.Alloc]bool
+	osrReadonlyCopyAllocs map[*ssa.Alloc]*ssa.Store
+	sePhis                []*ssa.Phi
 	sePhiIdx         map[*ssa.Phi]int
 	osrSig           *types.Signature
 }
@@ -7728,6 +7729,7 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 		syncBlkInstrIdx[scBlk] = im
 	}
 
+	var osrReadonlyCopyAllocs map[*ssa.Alloc]*ssa.Store
 	canOSRCopyAlloc := func(al *ssa.Alloc) bool {
 		if al == nil || al.Block() == nil {
 			return false
@@ -7736,7 +7738,26 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 		if !fastBlks[db.Index] || isBlockInLoop(db) {
 			return false
 		}
-		if !al.Heap {
+		ptrT, ok := al.Type().(*types.Pointer)
+		if !ok {
+			return false
+		}
+		elemTy := p.type_(p.patchType(ptrT.Elem()), llssa.InGo)
+		if sz := p.prog.SizeOf(elemTy); sz == 0 || sz > 64 {
+			return false
+		}
+		if al.Heap {
+			if init, ok := p.coroV2ReadonlyCaptureInit(al, elemTy); ok {
+				if osrReadonlyCopyAllocs == nil {
+					osrReadonlyCopyAllocs = make(map[*ssa.Alloc]*ssa.Store, 2)
+				}
+				osrReadonlyCopyAllocs[al] = init
+				return true
+			}
+			if slowReach[db.Index] {
+				return false
+			}
+		} else {
 			// Allow non-heap entry-block local slots (e.g. go/ssa's named
 			// return slots in functions with defer) to be copied by value on
 			// OSR exits when all uses across the function are direct loads/stores
@@ -7749,16 +7770,6 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 					return false
 				}
 			}
-		} else if slowReach[db.Index] {
-			return false
-		}
-		ptrT, ok := al.Type().(*types.Pointer)
-		if !ok {
-			return false
-		}
-		elemTy := p.type_(p.patchType(ptrT.Elem()), llssa.InGo)
-		if sz := p.prog.SizeOf(elemTy); sz == 0 || sz > 64 {
-			return false
 		}
 		refs, ok := nonDebugReferrers(al)
 		if !ok {
@@ -8140,9 +8151,10 @@ func (p *context) coroV2OSRFastWrapperPlan(f *ssa.Function, noTailCalls bool) *c
 		osrValIdx:        osrValIdx,
 		osrValShared:     osrValShared,
 		osrValUsedByExit: osrValUsedByExit,
-		osrCopyAllocs:    osrCopyAllocs,
-		osrCopyAllocSet:  osrCopyAllocSet,
-		sePhis:           sePhis,
+		osrCopyAllocs:         osrCopyAllocs,
+		osrCopyAllocSet:       osrCopyAllocSet,
+		osrReadonlyCopyAllocs: osrReadonlyCopyAllocs,
+		sePhis:                sePhis,
 		sePhiIdx:         sePhiIdx,
 		osrSig:           osrSig,
 	}
@@ -8193,6 +8205,19 @@ func (p *context) beginCoroV2OSRFastWrapper(
 			slot := ib.CreateAlloca(llTy, "corov2.osr.ca"+strconv.Itoa(i))
 			ib.CreateStore(llvm.ConstNull(llTy), slot)
 			copyAllocs[al] = coroV2OSRSlot{ptr: slot, ty: elemTy}
+		}
+	}
+	if len(plan.osrReadonlyCopyAllocs) > 0 {
+		if p.readonlyCaptured == nil {
+			p.readonlyCaptured = make(map[*ssa.Alloc]readonlyCaptureInfo, len(plan.osrReadonlyCopyAllocs))
+		}
+		for al, init := range plan.osrReadonlyCopyAllocs {
+			if plan.osrCopyAllocSet[al] {
+				p.readonlyCaptured[al] = readonlyCaptureInfo{
+					initVal:    init.Val,
+					elideAlloc: false,
+				}
+			}
 		}
 	}
 
@@ -8514,6 +8539,19 @@ func (p *context) beginCoroV2OSRSlow(
 		slotPtr := coro.EntryAlloca(pExpr.LLVMType(), "corov2.osr.ca"+strconv.Itoa(i))
 		ib.CreateStore(pExpr.LLVMValue(), slotPtr)
 		p.bvals[al] = llssa.MakeRawExpr(slotPtr, p.prog.Pointer(pExpr.Type))
+	}
+	if len(plan.osrReadonlyCopyAllocs) > 0 {
+		if p.readonlyCaptured == nil {
+			p.readonlyCaptured = make(map[*ssa.Alloc]readonlyCaptureInfo, len(plan.osrReadonlyCopyAllocs))
+		}
+		for al, init := range plan.osrReadonlyCopyAllocs {
+			if plan.osrCopyAllocSet[al] {
+				p.readonlyCaptured[al] = readonlyCaptureInfo{
+					initVal:    init.Val,
+					elideAlloc: false,
+				}
+			}
+		}
 	}
 
 	for i, al := range plan.osrZeroAllocs {

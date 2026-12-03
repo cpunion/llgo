@@ -1809,15 +1809,100 @@ func coroV2SyncFastHasLive(plan *coroV2SyncFastCallPlan, v ssa.Value) bool {
 	return false
 }
 
+// coroV2ReadonlyCaptureInit checks whether v is a single-init, read-only
+// captured local alloc (up to 128 bytes) whose address never escapes beyond
+// loads and MakeClosure bindings whose child FreeVars only load it.
+func (p *context) coroV2ReadonlyCaptureInit(v *ssa.Alloc, elem llssa.Type) (*ssa.Store, bool) {
+	if v == nil || v.Block() == nil {
+		return nil, false
+	}
+	sz := p.prog.SizeOf(elem)
+	if sz == 0 || sz > 128 {
+		return nil, false
+	}
+	refs, ok := nonDebugReferrers(v)
+	if !ok {
+		return nil, false
+	}
+	var init *ssa.Store
+	captured := false
+	for _, ref := range refs {
+		if !v.Block().Dominates(ref.Block()) {
+			return nil, false
+		}
+		switch r := ref.(type) {
+		case *ssa.Store:
+			if init != nil || r.Addr != v || r.Val == v {
+				return nil, false
+			}
+			init = r
+		case *ssa.UnOp:
+			if r.Op != token.MUL || r.X != v {
+				return nil, false
+			}
+		case *ssa.MakeClosure:
+			child, ok := r.Fn.(*ssa.Function)
+			if !ok || child.Parent() != v.Parent() || len(child.FreeVars) != len(r.Bindings) {
+				return nil, false
+			}
+			for i, binding := range r.Bindings {
+				if binding != v {
+					continue
+				}
+				free := child.FreeVars[i]
+				uses, ok := nonDebugReferrers(free)
+				if !ok {
+					return nil, false
+				}
+				for _, use := range uses {
+					load, ok := use.(*ssa.UnOp)
+					if !ok || load.Op != token.MUL || load.X != free {
+						return nil, false
+					}
+				}
+				captured = true
+			}
+		default:
+			return nil, false
+		}
+	}
+	if init == nil || !captured {
+		return nil, false
+	}
+	// Soundness: v must be written at most once per dynamic allocation of v.
+	// If init is inside a loop, it is only single-write-per-allocation when v
+	// is allocated in the same block as init (per-iteration capture).
+	if init.Block() != v.Block() && isBlockInLoop(init.Block()) {
+		return nil, false
+	}
+	// init must dominate every other use and run before any other use in its
+	// own block.
+	for _, ref := range refs {
+		if ref == init {
+			continue
+		}
+		if !init.Block().Dominates(ref.Block()) {
+			return nil, false
+		}
+	}
+	for _, instr := range init.Block().Instrs {
+		if instr == init {
+			break
+		}
+		for _, ref := range refs {
+			if instr == ref {
+				return nil, false
+			}
+		}
+	}
+	return init, true
+}
+
 // planCoroV2ReadonlyCapture keeps a single-init, read-only captured local off
 // the heap and packs its immutable snapshot inline into each capturing
 // closure's environment via MakeClosurePacked.
 func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool {
 	if v.Block() == nil {
-		return false
-	}
-	sz := p.prog.SizeOf(elem)
-	if sz == 0 || sz > 128 {
 		return false
 	}
 	st := p.coroV2
@@ -1839,80 +1924,9 @@ func (p *context) planCoroV2ReadonlyCapture(v *ssa.Alloc, elem llssa.Type) bool 
 			}
 		}
 	}
-	refs, ok := nonDebugReferrers(v)
+	init, ok := p.coroV2ReadonlyCaptureInit(v, elem)
 	if !ok {
 		return false
-	}
-	var init *ssa.Store
-	captured := false
-	for _, ref := range refs {
-		if !v.Block().Dominates(ref.Block()) {
-			return false
-		}
-		switch r := ref.(type) {
-		case *ssa.Store:
-			if init != nil || r.Addr != v || r.Val == v {
-				return false
-			}
-			init = r
-		case *ssa.UnOp:
-			if r.Op != token.MUL || r.X != v {
-				return false
-			}
-		case *ssa.MakeClosure:
-			child, ok := r.Fn.(*ssa.Function)
-			if !ok || child.Parent() != v.Parent() || len(child.FreeVars) != len(r.Bindings) {
-				return false
-			}
-			for i, binding := range r.Bindings {
-				if binding != v {
-					continue
-				}
-				free := child.FreeVars[i]
-				uses, ok := nonDebugReferrers(free)
-				if !ok {
-					return false
-				}
-				for _, use := range uses {
-					load, ok := use.(*ssa.UnOp)
-					if !ok || load.Op != token.MUL || load.X != free {
-						return false
-					}
-				}
-				captured = true
-			}
-		default:
-			return false
-		}
-	}
-	if init == nil || !captured {
-		return false
-	}
-	// Soundness: v must be written at most once per dynamic allocation of v.
-	// If init is inside a loop, it is only single-write-per-allocation when v
-	// is allocated in the same block as init (per-iteration capture).
-	if init.Block() != v.Block() && isBlockInLoop(init.Block()) {
-		return false
-	}
-	// init must dominate every other use and run before any other use in its
-	// own block.
-	for _, ref := range refs {
-		if ref == init {
-			continue
-		}
-		if !init.Block().Dominates(ref.Block()) {
-			return false
-		}
-	}
-	for _, instr := range init.Block().Instrs {
-		if instr == init {
-			break
-		}
-		for _, ref := range refs {
-			if instr == ref {
-				return false
-			}
-		}
 	}
 	elideAlloc := false
 	if !p.options.DebugSymbols && v.Block() == v.Parent().Blocks[0] && init.Block() == v.Block() &&
@@ -2993,6 +3007,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		} else if st := p.coroV2; st != nil && st.osrCopyAllocs != nil {
 			if slot, ok := st.osrCopyAllocs[v]; ok {
 				ret = llssa.MakeRawExpr(slot.ptr, p.prog.Pointer(slot.ty))
+			}
+		} else if st := p.coroV2; st != nil && st.osrSlowPlan != nil && st.osrSlowPlan.osrCopyAllocSet[v] {
+			if existing, ok := p.bvals[v]; ok && !existing.IsNil() {
+				ret = existing
 			}
 		}
 		if ret.IsNil() {

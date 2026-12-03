@@ -1055,4 +1055,66 @@ func WithClosureAndDefer(wait bool, b *box) func() {
 	if !strings.Contains(ctxIR, `@"context.WithClosureAndDefer$async.osr"(`) {
 		t.Fatalf("expected context.WithClosureAndDefer$async.osr in IR")
 	}
+	if strings.Contains(ctxFast, "runtime.AllocZ") {
+		t.Fatalf("WithClosureAndDefer$async must pack readonly closure captures without heap AllocZ:\n%s", ctxFast)
+	}
+}
+
+func TestCoroV2OSRReadonlyClosureCaptureNoAlloc(t *testing.T) {
+	const src = `package context
+
+var ch chan int
+
+type timerCtx struct {
+	x int
+}
+
+//go:noinline
+func (c *timerCtx) cancel(err error) {
+	if err != nil {
+		c.x = -1
+	} else {
+		c.x = 1
+	}
+}
+
+//go:noinline
+func (c *timerCtx) unlock() { c.x++ }
+
+//go:noinline
+func propagateCancel(wait bool, c *timerCtx) {
+	if wait {
+		<-ch
+	}
+	c.x++
+}
+
+// WithDeadlineModel models context.WithDeadlineCause: two read-only captured
+// locals (c and cause) live across an OSR exit and bound into a returned
+// closure alongside a plain defer. Neither captured cell should trigger a heap
+// AllocZ in the fast wrapper or the OSR slow path (only the packed closure env
+// AllocU should remain).
+func WithDeadlineModel(wait bool, c *timerCtx, cause error) func() {
+	propagateCancel(wait, c)
+	defer c.unlock()
+	return func() {
+		c.cancel(cause)
+	}
+}
+`
+	ir := compileCoroV2OptIR(t, "context", src, true)
+	fast := extractIRDef(t, ir, `@"context.WithDeadlineModel$async"(`)
+	slow := extractIRDef(t, ir, `@"context.WithDeadlineModel$async.osr"(`)
+	if strings.Contains(fast, "@llvm.coro.begin") {
+		t.Fatalf("WithDeadlineModel$async must use OSR fast wrapper:\n%s", fast)
+	}
+	if !strings.Contains(fast, "%corov2.osr.ca0 = alloca") || !strings.Contains(fast, "%corov2.osr.ca1 = alloca") {
+		t.Fatalf("WithDeadlineModel$async should promote both readonly captured cells to OSR copy allocas:\n%s", fast)
+	}
+	if strings.Contains(fast, "runtime.AllocZ") {
+		t.Fatalf("WithDeadlineModel$async must not heap-allocate readonly captured cells:\n%s", fast)
+	}
+	if strings.Contains(slow, "runtime.AllocZ") {
+		t.Fatalf("WithDeadlineModel$async.osr must reuse copied readonly captured slots without heap AllocZ:\n%s", slow)
+	}
 }
