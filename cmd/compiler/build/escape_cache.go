@@ -17,24 +17,51 @@ import (
 
 const llgoEscapeCache = "LLGO_ESCAPE_CACHE"
 
+func (ctx *context) escapeCacheNamespace() string {
+	// Share the archive cache's target, compiler, source toolchain and
+	// feature identities. The analyzer additionally hashes exact SSA,
+	// named type bodies, replacement effects and backend layout policies.
+	manifest := newManifestBuilder()
+	ctx.collectEnvInputs(manifest)
+	ctx.collectCommonInputs(manifest)
+	spec := ctx.targetSpec()
+	return fmt.Sprintf("%s|roots=%v|word=%d|ptr=%d|arch=%s|os=%s|abi=%s",
+		manifest.Fingerprint(), ctx.prog.GCRootsEnabled(), spec.WordSize, spec.PtrSize, spec.GOARCH, spec.GOOS, spec.TargetABI)
+}
+
+func (ctx *context) ensureEscapeCacheFiles() *escapeCacheFiles {
+	if ctx.frontend != nil {
+		if ctx.frontend.escapeFiles == nil {
+			dir := filepath.Join(ctx.ensureCacheManager().root, "escape")
+			ctx.frontend.escapeFiles = &escapeCacheFiles{dir: dir, shards: make(map[string]*escapeCacheShard)}
+		}
+		return ctx.frontend.escapeFiles
+	}
+	dir := filepath.Join(ctx.ensureCacheManager().root, "escape")
+	return &escapeCacheFiles{dir: dir, shards: make(map[string]*escapeCacheShard)}
+}
+
+func (ctx *context) preEscapeCache(bodyKey func(*ssa.Function) string) *goescape.Cache {
+	if !cacheEnabled() || !isEnvOn(llgoEscapeCache, true) {
+		return nil
+	}
+	files := ctx.ensureEscapeCacheFiles()
+	return &goescape.Cache{
+		Namespace: ctx.escapeCacheNamespace(),
+		BodyKey:   bodyKey,
+		Load:      files.load,
+		Store:     files.store,
+	}
+}
+
 func (ctx *context) prepareEscapeAnalysis(event func(int, int)) *goescape.Result {
 	var cache *goescape.Cache
 	var files *escapeCacheFiles
 	hits, misses := 0, 0
 	if cacheEnabled() && isEnvOn(llgoEscapeCache, true) {
-		// Share the archive cache's target, compiler, source toolchain and
-		// feature identities. The analyzer additionally hashes exact SSA,
-		// named type bodies, replacement effects and backend layout policies.
-		manifest := newManifestBuilder()
-		ctx.collectEnvInputs(manifest)
-		ctx.collectCommonInputs(manifest)
-		spec := ctx.targetSpec()
-		namespace := fmt.Sprintf("%s|roots=%v|word=%d|ptr=%d|arch=%s|os=%s|abi=%s",
-			manifest.Fingerprint(), ctx.prog.GCRootsEnabled(), spec.WordSize, spec.PtrSize, spec.GOARCH, spec.GOOS, spec.TargetABI)
-		dir := filepath.Join(ctx.ensureCacheManager().root, "escape")
-		files = &escapeCacheFiles{dir: dir, shards: make(map[string]*escapeCacheShard)}
+		files = ctx.ensureEscapeCacheFiles()
 		cache = &goescape.Cache{
-			Namespace: namespace,
+			Namespace: ctx.escapeCacheNamespace(),
 			BodyKey:   ctx.escapeBodyKeys(),
 			Load:      files.load,
 			Store:     files.store,
@@ -125,6 +152,12 @@ func (ctx *context) escapeBodyKeys() func(*ssa.Function) string {
 		pkg := ctx.pkgByID[id]
 		if (ctx.frontend != nil && ctx.frontend.uncacheable[pkg]) || ctx.collectFingerprint(pkg) != nil || ctx.packageCacheDisabled(id) {
 			continue
+		}
+		if ctx.frontend != nil && pkg.AltPkg == nil && len(ctx.frontendOptions.UnusedGlobalInits.CacheKeys(pkg.SSA)) == 0 {
+			if preKey := ctx.frontend.preEscapeKeys[pkg.Types]; preKey != "" {
+				add(pkg.Types, preKey)
+				continue
+			}
 		}
 		add(pkg.Types, pkg.Fingerprint)
 		if pkg.AltPkg != nil {

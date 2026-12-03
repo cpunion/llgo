@@ -3291,3 +3291,54 @@ func TestConcurrentEvalAndCheckExprAfterPostCheckScopeInsert(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFromGoTuplePreservesResultVarKind(t *testing.T) {
+	const src = `package p
+type Pair struct{ A int }
+func Make() (*Pair, int) { return &Pair{A: 1}, 2 }
+func Use() int {
+	a, b := Make()
+	return a.A + b
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goInfo := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+	}
+	goPkg, err := (&gotypes.Config{}).Check("example.com/p", fset, []*ast.File{file}, goInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMake := goPkg.Scope().Lookup("Make").(*gotypes.Func)
+	goResTuple := goMake.Type().(*gotypes.Signature).Results()
+	// Exercise both conversion orders: signature first (then standalone tuple),
+	// and standalone tuple first (then signature). Both must yield ResultVar.
+	for _, tupleFirst := range []bool{false, true} {
+		ctx := types.NewContext()
+		if tupleFirst {
+			_ = ctx.FromGo(goResTuple)
+		}
+		fn := ctx.FromGoObject(goMake).(*types.Func)
+		if !tupleFirst {
+			_ = ctx.FromGo(goResTuple)
+		}
+		res := fn.Signature().Results()
+		if res.Len() != 2 {
+			t.Fatalf("tupleFirst=%v: expected 2 results, got %d", tupleFirst, res.Len())
+		}
+		for i := 0; i < res.Len(); i++ {
+			if got := res.At(i).Kind(); got != types.ResultVar {
+				t.Fatalf("tupleFirst=%v: result %d kind = %v, want ResultVar", tupleFirst, i, got)
+			}
+		}
+	}
+}

@@ -45,7 +45,10 @@ type EscapeConfig struct {
 	Imports         map[*ssa.Function]goescape.Summary
 	ImportKeys      map[*ssa.Function]string
 	OpaquePkgs      map[*ssa.Package]bool
-	ExtraRoots      []*ssa.Function
+	// Roots optionally restricts escape analysis to these root functions (and
+	// their reachable non-opaque callees) instead of scanning all packages in prog.
+	Roots      []*ssa.Function
+	ExtraRoots []*ssa.Function
 	// Linkname optionally resolves preloaded Program-level linkname directives
 	// (pure-Go string lookup) when a package was loaded without populating
 	// Function.LinkName directly.
@@ -85,21 +88,31 @@ func PrepareEscapeAnalysis(prog *ssa.Program, cfg EscapeConfig) *goescape.Result
 		return shouldInspectEscapeBody(fn, cfg)
 	}
 	var roots []*ssa.Function
-	for fn := range ssautil.AllFunctions(prog) {
-		if len(fn.Blocks) > 0 {
-			if _, imported := cfg.Imports[fn]; !imported {
-				roots = append(roots, fn)
+	if len(cfg.Roots) > 0 {
+		for _, fn := range cfg.Roots {
+			if fn != nil && len(fn.Blocks) > 0 {
+				if _, imported := cfg.Imports[fn]; !imported {
+					roots = append(roots, fn)
+				}
 			}
 		}
-	}
-	for _, pkg := range prog.AllPackages() {
-		if cfg.OpaquePkgs[pkg] {
-			continue
-		}
-		for _, fn := range collectPackageMethods(pkg) {
+	} else {
+		for fn := range ssautil.AllFunctions(prog) {
 			if len(fn.Blocks) > 0 {
 				if _, imported := cfg.Imports[fn]; !imported {
 					roots = append(roots, fn)
+				}
+			}
+		}
+		for _, pkg := range prog.AllPackages() {
+			if cfg.OpaquePkgs[pkg] {
+				continue
+			}
+			for _, fn := range collectPackageMethods(pkg) {
+				if len(fn.Blocks) > 0 {
+					if _, imported := cfg.Imports[fn]; !imported {
+						roots = append(roots, fn)
+					}
 				}
 			}
 		}

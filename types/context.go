@@ -1125,7 +1125,26 @@ func (c *Context) structFromGoFieldsLocked(fields []*gotypes.Var, tags []string,
 }
 
 func (c *Context) fromGoTupleLocked(gt *gotypes.Tuple) *Tuple {
-	return c.fromGoTupleWithKindLocked(gt, ParamVar)
+	if gt == nil || gt.Len() == 0 {
+		return nil
+	}
+	vars := make([]*Var, gt.Len())
+	for i := 0; i < gt.Len(); i++ {
+		// Standalone tuples (e.g. multi-return call expressions in TypesInfo)
+		// can reference result vars already created with authoritative ResultVar
+		// by fromGoSignatureLocked. Never overwrite an existing cached Var's kind.
+		o := gt.At(i)
+		if cached, ok := c.goObjs[o]; ok {
+			vars[i] = cached.(*Var)
+			continue
+		}
+		if pub, ok := c.findPublishedGoObjectLocked(o).(*Var); ok {
+			vars[i] = pub
+			continue
+		}
+		vars[i] = c.fromGoVarWithKindLocked(o, ParamVar)
+	}
+	return &Tuple{vars: vars, goType: gt}
 }
 
 func (c *Context) fromGoTupleWithKindLocked(gt *gotypes.Tuple, kind VarKind) *Tuple {
@@ -1364,15 +1383,14 @@ func (c *Context) fromGoVarLocked(o *gotypes.Var) *Var {
 func (c *Context) fromGoVarWithKindLocked(o *gotypes.Var, kind VarKind) *Var {
 	if cached, ok := c.goObjs[o]; ok {
 		v := cached.(*Var)
-		if kind == RecvVar || kind == ParamVar || kind == ResultVar || kind == FieldVar {
+		if v.kind != kind && (kind == RecvVar || kind == ParamVar || kind == ResultVar || kind == FieldVar) {
 			v.kind = kind
 		}
 		return v
 	}
 	if pub, ok := c.findPublishedGoObjectLocked(o).(*Var); ok {
-		if kind == RecvVar || kind == ParamVar || kind == ResultVar || kind == FieldVar {
-			pub.kind = kind
-		}
+		// Published dependency objects are read concurrently by importers and
+		// exportdata serialization; never mutate their kind after completion.
 		return pub
 	}
 	v := &Var{

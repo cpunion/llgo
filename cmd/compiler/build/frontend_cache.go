@@ -22,7 +22,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const frontendExportVersion = 13
+const frontendExportVersion = 14
 
 type frontendFunction struct {
 	ID       string
@@ -52,42 +52,51 @@ type frontendEnvelope struct {
 }
 
 type frontendCache struct {
-	ctx            *context
-	keys           map[string]string
-	baseKeys       map[string]string
-	locals         map[string]string
-	consumerKeys   map[string]string
-	inlineBodies   map[string]string
-	pkgInlineIDs   map[string]map[string]bool
-	depInlineAll   map[string]map[string]bool
-	hasLocalDep    map[string]bool
-	calleeCertHit  map[string]bool
-	records        map[string]*frontendExport
-	runtimeTypes   map[*frontendExport][]types.Type
-	owners         map[*ssa.Package]Package
-	packages       map[string]*types.Package
-	ids            map[*types.Package]string
-	types          *frontcache.Types
-	entries        []ssaBuildEntry
-	built          map[*ssa.Package]bool
-	methods        []*ssa.Function
-	functions      map[string]*ssa.Function
-	instances      map[*ssa.Function]bool
-	bound          map[*ssa.Function]bool
-	fnIDs          map[*ssa.Function]string
-	imports        map[*ssa.Function]goescape.Summary
-	importKeys     map[*ssa.Function]string
-	opaquePkgs     map[*ssa.Package]bool
-	ambiguous      map[string]bool
-	uncacheable    map[Package]bool
-	fingerprintErr map[Package]bool
-	sourceReason   map[string]string
-	loader         *frontendTypeLoader
-	err            error
-	bodyFiles      map[string]*token.File
-	decodedBodies  map[*ssa.Function]*ssa.Function
-	programInput   string
-	program        *frontendProgramExport
+	ctx               *context
+	keys              map[string]string
+	baseKeys          map[string]string
+	locals            map[string]string
+	consumerKeys      map[string]string
+	symbolContracts   map[string]string
+	inlineBodies      map[string]string
+	contracts         map[string]consumerContractResult
+	pkgInlineIDs      map[string]map[string]bool
+	depInlineAll      map[string]map[string]bool
+	hasLocalDep       map[string]bool
+	calleeCertHit     map[string]bool
+	preFacts          map[*ssa.Package]map[*ssa.Function]cl.FrontendFacts
+	preSummaries      map[*ssa.Package]map[*ssa.Function]goescape.Summary
+	preImportKeys     map[*ssa.Package]map[*ssa.Function]string
+	preFuncSummaries  map[*ssa.Function]goescape.Summary
+	preFuncImportKeys map[*ssa.Function]string
+	preEscapeKeys     map[*types.Package]string
+	escapeFiles       *escapeCacheFiles
+	records           map[string]*frontendExport
+	runtimeTypes      map[*frontendExport][]types.Type
+	owners            map[*ssa.Package]Package
+	packages          map[string]*types.Package
+	ids               map[*types.Package]string
+	types             *frontcache.Types
+	entries           []ssaBuildEntry
+	built             map[*ssa.Package]bool
+	methods           []*ssa.Function
+	functions         map[string]*ssa.Function
+	instances         map[*ssa.Function]bool
+	bound             map[*ssa.Function]bool
+	fnIDs             map[*ssa.Function]string
+	imports           map[*ssa.Function]goescape.Summary
+	importKeys        map[*ssa.Function]string
+	opaquePkgs        map[*ssa.Package]bool
+	ambiguous         map[string]bool
+	uncacheable       map[Package]bool
+	fingerprintErr    map[Package]bool
+	sourceReason      map[string]string
+	loader            *frontendTypeLoader
+	err               error
+	bodyFiles         map[string]*token.File
+	decodedBodies     map[*ssa.Function]*ssa.Function
+	programInput      string
+	program           *frontendProgramExport
 }
 
 func frontendCacheEnabled(conf *Config) bool {
@@ -143,8 +152,14 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 	if f.baseKeys == nil {
 		f.baseKeys = make(map[string]string)
 	}
+	if f.symbolContracts == nil {
+		f.symbolContracts = make(map[string]string)
+	}
 	if f.inlineBodies == nil {
 		f.inlineBodies = make(map[string]string)
+	}
+	if f.contracts == nil {
+		f.contracts = make(map[string]consumerContractResult)
 	}
 	if f.pkgInlineIDs == nil {
 		f.pkgInlineIDs = make(map[string]map[string]bool)
@@ -256,11 +271,16 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 					}
 				}
 				local := f.locals[id]
-				contract := f.consumerContract(m.pkg, baseKey, local)
+				contract := f.consumerContract(m.pkg, key, local)
+				f.contracts[id] = contract
 				var ownAndDep map[string]bool
-				if len(depInline) > 0 || len(contract.InlineBodies) > 0 {
-					ownAndDep = make(map[string]bool, len(depInline)+len(contract.InlineBodies))
+				if len(depInline) > 0 || len(contract.Symbols) > 0 || len(contract.InlineBodies) > 0 {
+					ownAndDep = make(map[string]bool, len(depInline)+len(contract.Symbols)+len(contract.InlineBodies))
 					for cid := range depInline {
+						ownAndDep[cid] = true
+					}
+					for cid, digest := range contract.Symbols {
+						f.symbolContracts[cid] = digest
 						ownAndDep[cid] = true
 					}
 					for cid, digest := range contract.InlineBodies {
@@ -271,8 +291,6 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 				}
 				if contract.SurfaceLocal != local {
 					f.consumerKeys[id] = frontendGraphKey(id, frontendComponent(append(slices.Clone(m.inputs), id+"\x00"+contract.SurfaceLocal)))
-				} else if key != baseKey {
-					f.consumerKeys[id] = baseKey
 				}
 			}
 			f.keys[id] = key
@@ -456,7 +474,11 @@ func (f *frontendCache) loadAll(pkgs []Package, limit int) []frontendLoadResult 
 	forEachFrontendPackage(len(pkgs), limit, func(i int) {
 		pkg := pkgs[i]
 		if results[i].key != "" && pkg.Name != "main" && !f.ctx.packageCacheDisabled(pkg.ID) {
-			results[i].record = f.loadByKey(cacheRoot, results[i].key)
+			if existing := f.records[pkg.ID]; existing != nil && existing.Input == results[i].key {
+				results[i].record = existing
+			} else {
+				results[i].record = f.loadByKey(cacheRoot, results[i].key)
+			}
 		}
 	})
 	return results

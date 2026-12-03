@@ -83,23 +83,12 @@ func (f *frontendCache) indexTypes() {
 func (f *frontendCache) prepare() error {
 	span := f.ctx.buildTrace.startCoordinator("load frontend exports", nil)
 	defer span.done()
-	// indexTypes only reads dedup/entries into f.types while loadAll computes
-	// package input keys and decodes on-disk .llgoex records; overlap them.
+	// Index types first so dirty local library packages can compute post-analysis
+	// export contracts bottom-up during loadAll before deciding downstream SSA.
 	limit := f.ctx.buildConf.parallelism()
 	ordered := f.orderedPackages()
-	var loaded []frontendLoadResult
-	if limit == 1 {
-		f.indexTypes()
-		loaded = f.loadAll(ordered, 1)
-	} else {
-		indexDone := make(chan struct{})
-		go func() {
-			defer close(indexDone)
-			f.indexTypes()
-		}()
-		loaded = f.loadAll(ordered, limit-1)
-		<-indexDone
-	}
+	f.indexTypes()
+	loaded := f.loadAll(ordered, limit)
 	selected := make(map[*ssa.Package]bool)
 	for i, pkg := range ordered {
 		record := loaded[i].record

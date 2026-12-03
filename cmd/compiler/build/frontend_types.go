@@ -4,9 +4,11 @@
 package build
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/xgo-dev/llgo/exportdata"
 	"github.com/xgo-dev/llgo/types"
 	"go/ast"
 	"go/token"
@@ -40,6 +42,7 @@ type frontendTypeExport struct {
 	Input, Frontend, Archive string
 	PkgID, PkgPath, PkgName  string                    `json:",omitempty"`
 	TypesFormat              string                    `json:",omitempty"`
+	APIDigest                string                    `json:",omitempty"`
 	Package                  *frontcache.PackageExport `json:",omitempty"`
 }
 
@@ -87,6 +90,7 @@ type frontendTypeLoader struct {
 	forceSource    map[string]bool
 	sourceInputs   map[string]string
 	keys           map[string]string
+	apiKeys        map[string]string
 	exports        map[string]*frontendTypeExport
 	selected       map[string]bool
 	exportDataHits map[string]bool
@@ -107,6 +111,7 @@ func newFrontendTypeLoader(ctx *context, patterns []string) *frontendTypeLoader 
 		cache:          cm,
 		namespace:      ns,
 		keys:           make(map[string]string),
+		apiKeys:        make(map[string]string),
 		exports:        make(map[string]*frontendTypeExport),
 		selected:       make(map[string]bool),
 		exportDataHits: make(map[string]bool),
@@ -262,36 +267,31 @@ func (l *frontendTypeLoader) prepareEditHint(roots []*packages.Package) {
 	}
 }
 
-// On the first edit to a dependency, expand the compiler inputs of local
-// reverse importers observed in the last successful build. Restrict speculative
-// loads to packages reachable now. An exact edit hint supersedes this estimate.
+// On the first edit to a dependency, expand only the compiler body inputs
+// required by the edited packages themselves and the always-rebuilt roots.
+// Downstream library packages may be cut off by export contracts; if any
+// actually needs source, targeted retry loads it and records an exact edit hint.
 func (l *frontendTypeLoader) firstEditSources(roots []*packages.Package, changed []string) []string {
-	affected := make(map[string]bool)
-	for _, id := range changed {
-		affected[id] = true
-	}
 	available := make(map[string]bool)
-	needed := make(map[string]bool)
 	packages.Visit(roots, nil, func(p *packages.Package) {
 		available[p.ID] = true
-		for _, dep := range p.Imports {
-			if affected[dep.ID] {
-				affected[p.ID] = true
-				break
-			}
-		}
-		if affected[p.ID] {
-			for _, id := range l.bodyHints.Consumers[p.ID] {
-				needed[id] = true
-			}
-		}
 	})
-	for _, id := range l.bodyHints.GenericOwners {
-		needed[id] = true
+	needed := make(map[string]bool)
+	for _, id := range changed {
+		for _, depID := range l.bodyHints.Consumers[id] {
+			if available[depID] {
+				needed[depID] = true
+			}
+		}
 	}
-	for id := range needed {
-		if !available[id] {
-			delete(needed, id)
+	for _, root := range roots {
+		if root == nil {
+			continue
+		}
+		for _, depID := range l.bodyHints.Consumers[root.ID] {
+			if available[depID] {
+				needed[depID] = true
+			}
 		}
 	}
 	return sortedBodyOwners(needed)
@@ -361,6 +361,47 @@ func (l *frontendTypeLoader) eligible(pkg *packages.Package) bool {
 	return true
 }
 
+func frontendTypeAPIDigest(pkg *types.Package) string {
+	if pkg == nil || !pkg.Complete() {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := exportdata.Write(&buf, nil, pkg); err != nil {
+		return ""
+	}
+	return frontendDigest(buf.Bytes())
+}
+
+func (l *frontendTypeLoader) useAPIDepKey(dep *packages.Package) bool {
+	return dep != nil && dep.Module != nil && moduleVersion(dep.Module) == "" &&
+		l.eligible(dep) && dep.Types != nil && dep.Types.Complete()
+}
+
+func (l *frontendTypeLoader) apiKey(pkg *packages.Package) string {
+	if pkg == nil || pkg.Types == nil || !pkg.Types.Complete() {
+		return ""
+	}
+	l.mu.RLock()
+	if l.apiKeys != nil {
+		if key, ok := l.apiKeys[pkg.ID]; ok {
+			l.mu.RUnlock()
+			return key
+		}
+	}
+	l.mu.RUnlock()
+	key := frontendTypeAPIDigest(pkg.Types)
+	if key == "" {
+		return ""
+	}
+	l.mu.Lock()
+	if l.apiKeys == nil {
+		l.apiKeys = make(map[string]string)
+	}
+	l.apiKeys[pkg.ID] = key
+	l.mu.Unlock()
+	return key
+}
+
 // Source keys are available before type checking, source transforms or SSA.
 func (l *frontendTypeLoader) key(pkg *packages.Package, active map[string]bool) string {
 	l.mu.RLock()
@@ -388,6 +429,12 @@ func (l *frontendTypeLoader) key(pkg *packages.Package, active map[string]bool) 
 		inputs = append(inputs, filename+":"+digest)
 	}
 	for name, dep := range pkg.Imports {
+		if l.useAPIDepKey(dep) {
+			if depAPI := l.apiKey(dep); depAPI != "" {
+				inputs = append(inputs, name+":api:"+depAPI)
+				continue
+			}
+		}
 		depKey := l.key(dep, active)
 		if depKey == "" {
 			return ""
@@ -530,6 +577,12 @@ func (l *frontendTypeLoader) load(pkg *packages.Package, fset *token.FileSet) bo
 	if isExportDataHit && l.exportDataHits != nil {
 		l.exportDataHits[pkg.ID] = true
 	}
+	if record.APIDigest != "" {
+		if l.apiKeys == nil {
+			l.apiKeys = make(map[string]string)
+		}
+		l.apiKeys[pkg.ID] = record.APIDigest
+	}
 	l.selected[pkg.ID] = true
 	l.mu.Unlock()
 	return true
@@ -574,6 +627,7 @@ func (l *frontendTypeLoader) capture(pkg Package, record *frontendExport, index 
 		PkgPath:     pkg.PkgPath,
 		PkgName:     pkg.Name,
 		TypesFormat: frontendTypesFormatExportData,
+		APIDigest:   l.apiKey(pkg.Package),
 	}
 }
 
