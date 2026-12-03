@@ -82,6 +82,8 @@ func SourcePatchReplacesAsmForGOARCH(path, goarch string) bool {
 var sourcePatchPkgs = map[string]struct{}{
 	"crypto/internal/constanttime": {},
 	"crypto/internal/sysrand":      {},
+	"encoding/json/jsontext":       {},
+	"encoding/json/v2":             {},
 	"internal/poll":                {},
 	"internal/runtime/atomic":      {},
 	"internal/runtime/maps":        {},
