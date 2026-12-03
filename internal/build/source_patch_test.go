@@ -1093,3 +1093,84 @@ func findPatchedPosition(file *ast.File, target string) (token.Pos, bool) {
 	}
 	return token.NoPos, false
 }
+
+func TestJSONCoroV2SourcePatchVersionGuard(t *testing.T) {
+	pkgs := []struct {
+		pkgPath   string
+		patchFile string
+		symbol    string
+	}{
+		{
+			pkgPath:   "encoding/json/jsontext",
+			patchFile: "z_llgo_patch_decode_corov2.go",
+			symbol:    "TryReadValueFast",
+		},
+		{
+			pkgPath:   "encoding/json/v2",
+			patchFile: "z_llgo_patch_arshal_corov2.go",
+			symbol:    "TryReadValueFast",
+		},
+	}
+
+	cases := []struct {
+		name       string
+		goversion  string
+		buildFlags []string
+		wantLoad   bool
+	}{
+		{
+			name:       "go1.27_corov2_on",
+			goversion:  "go1.27.3",
+			buildFlags: []string{"-tags", "llgo_coro_v2"},
+			wantLoad:   true,
+		},
+		{
+			name:       "go1.27_corov2_off",
+			goversion:  "go1.27.3",
+			buildFlags: nil,
+			wantLoad:   false,
+		},
+		{
+			name:       "go1.26_corov2_on",
+			goversion:  "go1.26.0",
+			buildFlags: []string{"-tags", "llgo_coro_v2"},
+			wantLoad:   false,
+		},
+		{
+			name:       "go1.28_corov2_on_fallback",
+			goversion:  "go1.28.0",
+			buildFlags: []string{"-tags", "llgo_coro_v2"},
+			wantLoad:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, p := range pkgs {
+				if !llruntime.HasSourcePatchPkg(p.pkgPath) {
+					t.Fatalf("%s should be registered as a source patch package", p.pkgPath)
+				}
+				changed, overlay, files, err := applySourcePatchForPkg(nil, nil, env.LLGoRuntimeDir(), runtime.GOROOT(), p.pkgPath, sourcePatchBuildContext{
+					goos:       runtime.GOOS,
+					goarch:     runtime.GOARCH,
+					goversion:  tc.goversion,
+					buildFlags: tc.buildFlags,
+				})
+				if err != nil {
+					t.Fatalf("applySourcePatchForPkg(%s): %v", p.pkgPath, err)
+				}
+				if changed != tc.wantLoad {
+					t.Fatalf("%s (%s): changed = %v (files=%v), want %v", p.pkgPath, tc.name, changed, files, tc.wantLoad)
+				}
+				patchPath := filepath.Join(runtime.GOROOT(), "src", filepath.FromSlash(p.pkgPath), p.patchFile)
+				src, ok := overlay[patchPath]
+				if ok != tc.wantLoad {
+					t.Fatalf("%s (%s): overlay[%s] present = %v, want %v", p.pkgPath, tc.name, patchPath, ok, tc.wantLoad)
+				}
+				if tc.wantLoad && !strings.Contains(string(src), p.symbol) {
+					t.Fatalf("%s (%s): patched file missing %q", p.pkgPath, tc.name, p.symbol)
+				}
+			}
+		})
+	}
+}

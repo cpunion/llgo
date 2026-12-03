@@ -1,4 +1,4 @@
-//go:build goexperiment.jsonv2 && llgo_coro_v2
+//go:build goexperiment.jsonv2 && llgo_coro_v2 && go1.27 && !go1.28
 
 package jsontext
 
