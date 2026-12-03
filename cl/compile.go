@@ -850,7 +850,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.options.Debug, p.options.DebugSymbols = oldDebug, oldDebugSyms
 			}()
 
-			compileBody := func(targetFn llssa.Function, mode int) {
+			compileBody := func(targetFn llssa.Function, mode int) llssa.Builder {
 				// mode: 0 = normal, 1 = fast-wrapper, 2 = slow-companion, 3 = sync-susp, 4 = sync-fast, 5 = osr-fast, 6 = osr-slow
 				p.fn = targetFn
 				p.goFn = f
@@ -1058,24 +1058,29 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				if isCoroAsync && !isCgo {
 					p.finishCoroV2Func(b, f)
 				}
-				b.EndBuild()
+				return b
 			}
 
+			var primaryBuilder llssa.Builder
 			if syncPlan != nil {
-				compileBody(suspFn, 3)
-				compileBody(fn, 4)
+				compileBody(suspFn, 3).EndBuild()
+				primaryBuilder = compileBody(fn, 4)
 			} else if osrPlan != nil {
-				compileBody(osrFn, 6)
-				compileBody(fn, 5)
+				compileBody(osrFn, 6).EndBuild()
+				primaryBuilder = compileBody(fn, 5)
 			} else if fastWrapBlks != nil {
-				compileBody(slowFn, 2)
-				compileBody(fn, 1)
+				compileBody(slowFn, 2).EndBuild()
+				primaryBuilder = compileBody(fn, 1)
 			} else {
-				compileBody(fn, 0)
+				primaryBuilder = compileBody(fn, 0)
 			}
 			for _, childInit := range childInits {
 				childInit()
 			}
+			// EndBuild must run after childInits so explicit defer-stack cases
+			// emitted by nested closures (e.g. range-over-func bodies) into fn
+			// are flushed into fn's defer switch before finalizing fn.
+			primaryBuilder.EndBuild()
 		})
 	}
 	return fn, nil, goFunc
