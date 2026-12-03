@@ -2213,3 +2213,134 @@ func main() {
 		}
 	}
 }
+
+func TestCoroV2DarwinAmd64DualModeIRAndMachOObject(t *testing.T) {
+	const src = `package damd64
+
+var bigNoPtrBuf [4096]byte
+
+func worker(ch chan int, n int) {
+	sum := 0
+	for i := 0; i < n; i++ {
+		sum += i + int(bigNoPtrBuf[i%len(bigNoPtrBuf)])
+	}
+	ch <- sum
+}
+
+func Run(n int) int {
+	ch := make(chan int, 1)
+	go worker(ch, n)
+	return <-ch
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "damd64.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+		Instances:  make(map[*ast.Ident]types.Instance),
+	}
+	tconf := &types.Config{Importer: importer.Default()}
+	tpkg, err := tconf.Check("damd64", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssaprog := ssa.NewProgram(fset, 0)
+	spkg := ssaprog.CreatePackage(tpkg, []*ast.File{file}, info, true)
+	spkg.Build()
+
+	rtPkg, err := importer.Default().Import(llssa.PkgRuntime)
+	if err != nil {
+		// Fall back to loading runtime via packages loader when default importer lacks it.
+		cfg := &packages.Config{
+			Mode: packages.NeedName | packages.NeedFiles | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedImports | packages.NeedDeps,
+			Fset: fset,
+		}
+		loaded, lerr := packages.Load(cfg, llssa.PkgRuntime)
+		if lerr != nil || len(loaded) == 0 || loaded[0].Types == nil {
+			t.Fatalf("load runtime package: %v (fallback: %v)", err, lerr)
+		}
+		rtPkg = loaded[0].Types
+	}
+
+	const triple = "x86_64-apple-darwin"
+	tgt, err := llvm.GetTargetFromTriple(triple)
+	if err != nil {
+		t.Skipf("LLVM target %s unavailable: %v", triple, err)
+	}
+
+	for _, coroV2 := range []bool{false, true} {
+		name := "corov2_off"
+		if coroV2 {
+			name = "corov2_on"
+		}
+		t.Run(name, func(t *testing.T) {
+			prog := llssa.NewProgram(&llssa.Target{
+				GOOS:   "darwin",
+				GOARCH: "amd64",
+			})
+			defer prog.Dispose()
+			prog.TypeSizes(types.SizesFor("gc", "amd64"))
+			prog.EnableCoroV2(coroV2)
+			prog.SetRuntime(func() *types.Package { return rtPkg })
+
+			if prog.CoroV2DarwinNoPtrBSS() {
+				t.Fatalf("CoroV2DarwinNoPtrBSS() must be false for darwin/amd64")
+			}
+
+			lpkg, _, err := cl.NewPackageExWithEmbedMetaOptions(prog, nil, nil, nil, spkg, []*ast.File{file}, nil, false, cl.Options{CoroV2: coroV2})
+			if err != nil {
+				t.Fatalf("cl.NewPackageEx: %v", err)
+			}
+			mod := lpkg.Module()
+			if coroV2 {
+				if err := llssa.LowerCoroV2Module(prog, mod); err != nil {
+					t.Fatalf("LowerCoroV2Module: %v", err)
+				}
+			}
+			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+				t.Fatalf("VerifyModule: %v", err)
+			}
+			ir := mod.String()
+			if coroV2 {
+				if !strings.Contains(ir, `$async.resume"(`) {
+					t.Fatalf("expected split $async.resume coroutine function in darwin/amd64 CoroV2 IR:\n%s", ir)
+				}
+				if strings.Contains(ir, "__llgo_noptrbss") || strings.Contains(ir, "__llgo_noptrdata") {
+					t.Fatalf("darwin/arm64-only noptrbss/noptrdata section leaked into darwin/amd64 IR")
+				}
+			} else if strings.Contains(ir, "$async") {
+				t.Fatalf("unexpected $async symbol in CoroV2-off darwin/amd64 IR")
+			}
+
+			tm := tgt.CreateTargetMachine(triple, "", "", llvm.CodeGenLevelDefault, llvm.RelocPIC, llvm.CodeModelDefault)
+			defer tm.Dispose()
+			mod.SetTarget(triple)
+			td := tm.CreateTargetData()
+			defer td.Dispose()
+			mod.SetDataLayout(td.String())
+			buf, err := tm.EmitToMemoryBuffer(mod, llvm.ObjectFile)
+			if err != nil {
+				t.Fatalf("EmitToMemoryBuffer(%s): %v", triple, err)
+			}
+			defer buf.Dispose()
+			obj := buf.Bytes()
+			// Mach-O 64-bit magic (0xfeedfacf LE) + CPU_TYPE_X86_64 (0x01000007 LE).
+			if len(obj) < 8 || obj[0] != 0xcf || obj[1] != 0xfa || obj[2] != 0xed || obj[3] != 0xfe {
+				t.Fatalf("unexpected Mach-O header: %x", obj[:min(8, len(obj))])
+			}
+			cpuType := uint32(obj[4]) | uint32(obj[5])<<8 | uint32(obj[6])<<16 | uint32(obj[7])<<24
+			if cpuType != 0x01000007 {
+				t.Fatalf("Mach-O cputype = 0x%x, want 0x01000007 (X86_64)", cpuType)
+			}
+			t.Logf("darwin/amd64 %s: IR=%dB, Mach-O x86_64 .o=%dB", name, len(ir), len(obj))
+		})
+	}
+}
