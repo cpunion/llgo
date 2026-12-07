@@ -15,6 +15,39 @@ import (
 	"time"
 )
 
+func TestGOROOTCaseStackBudget(t *testing.T) {
+	oldProfile := *flagWasmProfile
+	*flagWasmProfile = ""
+	t.Cleanup(func() { *flagWasmProfile = oldProfile })
+	for _, tt := range []struct {
+		goos, goarch, path string
+		adjusted           bool
+	}{
+		{"windows", "386", "gcgort.go", true},
+		{"windows", "amd64", "gcgort.go", false},
+		{"windows", "arm64", "gcgort.go", false},
+		{"linux", "386", "gcgort.go", false},
+		{"windows", "386", "other.go", false},
+	} {
+		t.Run(tt.goos+"/"+tt.goarch+"/"+tt.path, func(t *testing.T) {
+			flags := make([]string, 1, 4)
+			flags[0] = "-O2"
+			env := []string{"GOOS=" + tt.goos, "GOARCH=" + tt.goarch}
+			got := gorootCaseBuildFlags(tt.path, env, flags)
+			want := []string{"-O2"}
+			if tt.adjusted {
+				want = append(want, "-goroutine-stack-size=64KB")
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("flags=%v want=%v", got, want)
+			}
+			if flags[:cap(flags)][1] != "" {
+				t.Fatal("LLGo case budget mutated shared baseline flags")
+			}
+		})
+	}
+}
+
 func TestPrepareCaseWorkspaceUsesRepositoryModulePath(t *testing.T) {
 	guardTestTimeout(t)
 	repo := t.TempDir()

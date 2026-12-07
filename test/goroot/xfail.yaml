@@ -11,6 +11,11 @@ host_skips:
     case: chanlinear.go
     reason: the test repeatedly doubles a goroutine-per-channel workload and can exhaust LLGo's one-thread-per-goroutine host limit
 timeouts:
+  - platform: windows/386
+    directive: run
+    case: gcgort.go
+    timeout: 5m
+    reason: allow the original nested GC workload to create and join physical threads with a case-local 64 KiB stack reservation
   - platform: darwin/amd64
     directive: run
     case: recover.go
@@ -182,10 +187,6 @@ timeouts:
     reason: nosplit run runs past the default timeout on linux/amd64
 flakes:
 xfails:
-  - platform: windows/386
-    directive: run
-    case: gcgort.go
-    reason: LLGo fails the concurrent GC stress test on Windows 386
   - directive: errorcheck
     case: fixedbugs/issue4776.go
     reason: llgo parser uses a different missing-package-clause diagnostic

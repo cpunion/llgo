@@ -3047,7 +3047,7 @@ func runBuildAndCompare(t *testing.T, casePath, workDir, rootDir string, env []s
 	if err := ensureBuiltBinary(goBin, "baseline go build"); err != nil {
 		return err
 	}
-	llgoBuildFlags = gorootWasmCaseBuildFlags(casePath, llgoBuildFlags)
+	llgoBuildFlags = gorootCaseBuildFlags(casePath, targetEnv, llgoBuildFlags)
 	llgoBuildStdout, llgoBuildStderr, llgoBuildExit, llgoBuildDur, err := runProgram(workDir, llgoBin, targetEnv, buildTimeout, gorootBuildArgs(true, llgoBuildFlags, llgoOut, ".")...)
 	metrics.llgoBuild += llgoBuildDur
 	if cmdErr := requireSuccessfulExit(err, llgoBuildExit); cmdErr != nil {
@@ -3070,6 +3070,21 @@ func runBuildAndCompare(t *testing.T, casePath, workDir, rootDir string, env []s
 
 	logSlowCase(t, casePath, metrics.goBuild, metrics.llgoBuild, metrics.goRun, metrics.llgoRun)
 	return compareOutputs(goStdout, goStderr, goExit, llgoStdout, llgoStderr, llgoExit)
+}
+
+// Preserve the original concurrent workload while fitting its shallow worker
+// stacks into the 32-bit Windows address space. The default 8 MiB reservation
+// can exhaust that space after only a few hundred physical threads.
+func gorootCaseBuildFlags(casePath string, env, flags []string) []string {
+	flags = gorootWasmCaseBuildFlags(casePath, flags)
+	goos := caseEnvValue(env, "GOOS")
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if casePath == "gcgort.go" && goos == "windows" && targetGoArch(env) == "386" {
+		return append(append([]string(nil), flags...), "-goroutine-stack-size=64KB")
+	}
+	return flags
 }
 
 func compareOutputs(goStdout, goStderr []byte, goExit int, llgoStdout, llgoStderr []byte, llgoExit int) error {
