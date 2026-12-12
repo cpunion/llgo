@@ -1,0 +1,87 @@
+name: Verify LLGo Intel GDB on macOS
+on:
+  push:
+    branches: [verify/intel-gdb-3323]
+permissions:
+  contents: read
+jobs:
+  native-debuggers-intel:
+    name: Native debuggers (macOS Intel, GDB values and registry)
+    permissions:
+      contents: read
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      # Homebrew has no Intel macOS LLVM 23 bottle.
+      - name: Install the Intel macOS LLVM SDK
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.85.0
+          manifest-path: dev/pixi.toml
+          locked: true
+      - name: Select the Intel LLVM SDK
+        shell: bash
+        run: |
+          # Full Pixi activation also exports GOROOT and compiler-build flags
+          # that would link the cgo test programs against LLVM.
+          llvm_bin="$(pixi run --locked --manifest-path dev/pixi.toml llvm-config --bindir)"
+          "$llvm_bin/llvm-config" --version --host-target
+          [[ "$("$llvm_bin/llvm-config" --version)" == 23.* ]]
+          "$llvm_bin/ld64.lld" --version
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+      - name: Build LLGo
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/llgo-bin"
+          go build -o "$RUNNER_TEMP/llgo-bin/llgo" ./cmd/llgo
+          echo "$RUNNER_TEMP/llgo-bin" >> "$GITHUB_PATH"
+          echo "LLGO_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: Run narrow C ABI regressions
+        run: |
+          llgo test -v -count=1 -timeout=2m \
+            ./test/cgo ./test/llgoext
+      - name: Install the locked Intel macOS GDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The prebuilt debugger has its own Python and runtime libraries.
+          gdb_prefix="$(pixi run --locked --manifest-path dev/pixi.toml -e intel-gdb printenv CONDA_PREFIX)"
+          gdb_path="$gdb_prefix/bin/gdb"
+          "$gdb_path" --version
+          "$gdb_path" --batch --nx -ex 'python import json; print("GDB Python ready")'
+          echo "LLGO_GDB=$gdb_path" >> "$GITHUB_ENV"
+      - name: Enable native GDB on the ephemeral Intel runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GDB's Darwin fork/exec can block in wait4 at _dyld_start. Spawn
+          # suspended, then use native attach with the same test assertions.
+          # Elevate only GDB to obtain task ports on the ephemeral runner.
+          wrapper="$RUNNER_TEMP/llgo-gdb-native"
+          printf '#!/bin/bash\nexec python3 %q %q "$@"\n' \
+            "$GITHUB_WORKSPACE/test/debug/runtime/gdb_darwin.py" "$LLGO_GDB" > "$wrapper"
+          chmod +x "$wrapper"
+          "$wrapper" --batch --nx -ex 'python import gdb; print(gdb.VERSION)'
+          echo "LLGO_GDB=$wrapper" >> "$GITHUB_ENV"
+      - name: LLDB runtime adapter integration tests
+        env:
+          LLGO_LLDB: /usr/bin/lldb
+        run: bash test/debug/runtime/runtest.sh -v
+      - name: LTO source locations and native LLDB acceptance (Intel)
+        env:
+          LLGO_LLDB: /usr/bin/lldb
+        run: |
+          go test ./internal/build -run '^TestDWARFPCLNLineSites$' -count=1 -timeout=10m
+          bash test/debug/native/runtest.sh
+      # GDB 17/18 cannot load dyld 17 shared libraries or unwind blocked
+      # system frames here; a plain pthread C control reproduces the failure.
+      # Keep TestGDBCompleteWorkerUnwind strict and separately runnable.
+      - name: GDB native values and registry (Intel, worker unwind unavailable)
+        timeout-minutes: 15
+        env:
+          LLGO_GDB_INTEGRATION: "1"
+        run: go test ./cmd/internal/gdb -run '^TestGDBIntegration$' -count=1 -v
