@@ -1,4 +1,4 @@
-//go:build llgo && wasm && !baremetal && !llgo.wasm.workers && !(wasip1 && llgo.wasi_threads)
+//go:build llgo && wasm && !baremetal && !llgo.wasm.workers && !(wasip1 && llgo.wasi_threads) && !llgo.noheapprofile
 
 package runtime
 
