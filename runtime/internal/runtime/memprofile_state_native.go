@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && !wasm
+//go:build llgo && !baremetal && (!wasm || llgo.wasm.workers || (wasip1 && llgo.wasi_threads))
 
 package runtime
 
