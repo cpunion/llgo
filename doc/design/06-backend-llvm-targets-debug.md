@@ -11,7 +11,7 @@
 
 `internal/backend` and `internal/backend/llvm` import **ONLY `internal/lir` and `target`** — zero visibility into `types`, `packages`, `internal/goir`, `internal/opt`, `internal/coro`, or `internal/lower`.
 
-The exact backend contract (`Options`, `CompileOutput`, `Backend.CompileCGU(cgu *lir.CGU, opts Options)`) and target spec (`Spec`, `Caps`, `JSONTargetSpec`) are defined in:
+The exact backend contract (`Options`, `CompileOutput`, `Backend.CompileCGU(cgu *lir.CGU, opts Options)`, and optional `IRCompiler.CompileIR(irText string, opts Options)` for pre-generated LLVM IR such as `internal/plan9asm`) and target spec (`Spec`, `Caps`, `JSONTargetSpec`) are defined in:
 - [internal/backend/backend.go](../../internal/backend/backend.go)
 - [target/target.go](../../target/target.go)
 

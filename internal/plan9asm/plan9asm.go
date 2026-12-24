@@ -4,8 +4,9 @@
 //
 // Each non-empty .s source file is preprocessed against deterministic virtual
 // headers (textflag.h, funcdata.h, go_asm.h, plus Config.Headers), parsed, and
-// translated independently so file-local `<>` symbols never collide across
-// sibling files. Stage 7 backends implementing backend.IRCompiler compile each
+// translated independently; file-local `<>` TEXT and DATA/GLOBL symbols are
+// mangled with per-file `$f<N>` suffixes so sibling files never collide at
+// link time. Stage 7 backends implementing backend.IRCompiler compile each
 // CompiledFile.IR directly to native object code (.o) or LTO bitcode (.bc).
 package plan9asm
 
@@ -209,7 +210,7 @@ func CanonicalSym(pkgPath, rawSym string) (sym string, abi ABI, fileLocal bool) 
 	const midDot = "\u00b7"
 	switch {
 	case strings.HasPrefix(s, midDot):
-		name := strings.TrimPrefix(s, midDot)
+		name := strings.ReplaceAll(strings.TrimPrefix(s, midDot), midDot, ".")
 		if pkgPath != "" {
 			s = pkgPath + "." + name
 		} else {
@@ -217,6 +218,7 @@ func CanonicalSym(pkgPath, rawSym string) (sym string, abi ABI, fileLocal bool) 
 		}
 	case strings.Contains(s, midDot):
 		pkg, name, _ := strings.Cut(s, midDot)
+		name = strings.ReplaceAll(name, midDot, ".")
 		if pkg == "" || pkg == `""` {
 			if pkgPath != "" {
 				s = pkgPath + "." + name
@@ -233,6 +235,8 @@ func CanonicalSym(pkgPath, rawSym string) (sym string, abi ABI, fileLocal bool) 
 		} else {
 			s = name
 		}
+	case fileLocal && pkgPath != "" && !strings.ContainsAny(s, "./"):
+		s = pkgPath + "." + s
 	}
 	return s, abi, fileLocal
 }

@@ -19,7 +19,9 @@ const (
 	OptOz
 )
 
-// Options configures compilation of one lir.CGU.
+// Options configures compilation of one Stage 7 unit (either a verified
+// lir.CGU via Backend.CompileCGU or pre-generated LLVM IR via
+// IRCompiler.CompileIR).
 type Options struct {
 	Target           *target.Spec
 	OptLevel         OptLevel

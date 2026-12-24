@@ -118,7 +118,7 @@ flowchart TD
     subgraph S7["Stage 7: Backend, Link & Pipelined Test (CGU-Parallel -> Link -> Test)"]
         SHARD["Deterministic lir.CGU Sharder (Large Package CGU -> K Verified Shards, L3 Cache)"]
         LLVM["internal/backend/llvm (Imports ONLY lir + target: Go Bindings | Thin C++ Shim + Guarded WPD + -llvmpgo)"]
-        P9["internal/plan9asm (GOROOT Plan 9 asm -> lir/LLVM)"]
+        P9["internal/plan9asm (p9ir: GOROOT Plan 9 asm -> per-file LLVM IR -> IRCompiler)"]
         LINK["internal/linker (ld64/lld/lld-link/wasm-ld + Static .a CFence + ThinLTO Cache + WasmPack + Firmware)"]
         OUT["Executable / Library / Wasm / MCU Firmware / Pipelined Test Runner"]
         SHARD --> LLVM --> LINK --> OUT
@@ -146,7 +146,7 @@ flowchart TD
 | **4 Single-Pass Opt** | Frozen `goir.Package` + `ProgramFacts` → frozen `goir.Package` | `internal/opt` (`devirtualize`, `inline`, `escape`, `prove`) | Enforced (`opt` ⊥ `coro`/`lower`/`lir`) | Single-`Derive`/single-`Freeze` `opt.Run`, `-d=checkir`, `BodyReader` + `InlineCandidate`/`FuncBodyHash` cross-pkg expansion | `devirtualize`, `escape`, `prove`, full multi-block `inline` (`-pgo`), strip-mining |
 | **5 Concurrency** | Frozen `goir.Package` + `ProgramFacts` → frozen `goir.Package` | `internal/coro` | Enforced (`coro` → `bitvec`, `ssa`, `goir`, `ipa`, `runtime/gc`) | Cross-target `CoroFrameABI` (`ILP32`, `W32/J32`, `LP64/J64`) cross-tested vs `internal/runtime/gc` | `coro.Lower` splitting + `ssa.BuildLiveness`/`Interference` |
 | **6 Monotonic Lowering** | Frozen `goir.Package` + `ProgramFacts` → verified package `*lir.CGU` | `internal/lower` (`reflectdata`, `staticdata`, `liveness`, `dwarfgen`) → `internal/lir` | Enforced (`lower` ⊥ `opt`/`coro`; `liveness` ⊥ `goir`; `lir` → `ssa` only) | `liveness.Analyze` (`RootInput`→`Plan`, 4,096 linear fallback); `lir.CGU.Verify()` (type/reloc/`BlockInvoke`/landingpad/`ssa.VerifySSA`) | `lower.Run` end-to-end emission + positive/negative `gcPush`/`gcPop` & unwind `in_c_since` tests |
-| **7 Backend, Shard & Link** | Verified `*lir.CGU` → sharded verified `*lir.CGU`s → `.o`/`.bc` → binary | `internal/dag`, `internal/backend`, `internal/backend/llvm`, `internal/linker` | Enforced (`backend` → `lir`, `target` only; `build` ⊥ LLVM/CGo) | `build.Driver`/`ErrNoDriver`; `dag.ObjectKey`/`StartupConfig`/`LinkKey`/`MemoryBudget` | `build.ExecDriver`, CGU sharder, LLVM emitter, linker & 3-way `benchcmp` (`fmt-literal`, `http-json`, `http-json-check`, `prod-async-svc-32w`, `gc-live-500k`) |
+| **7 Backend, Shard & Link** | Verified `*lir.CGU` → sharded verified `*lir.CGU`s (+ `plan9asm` per-file LLVM IR via `IRCompiler`) → `.o`/`.bc` → binary | `internal/dag`, `internal/backend`, `internal/backend/llvm`, `internal/plan9asm`, `internal/linker` | Enforced (`backend` → `lir`, `target` only; `build` ⊥ LLVM/CGo) | `build.Driver`/`ErrNoDriver`; `dag.ObjectKey`/`StartupConfig`/`LinkKey`/`MemoryBudget`; `plan9asm` (`p9ir` → `IRCompiler.CompileIR`) | `build.ExecDriver`, CGU sharder, LLVM emitter, linker & 3-way `benchcmp` (`fmt-literal`, `http-json`, `http-json-check`, `prod-async-svc-32w`, `gc-live-500k`) |
 
 ---
 

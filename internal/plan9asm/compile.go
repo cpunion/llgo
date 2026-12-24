@@ -6,11 +6,24 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/p9ir"
+)
+
+// Explicit resource bounds enforced around p9ir preprocessing and parsing.
+// p9ir bounds include recursion depth (32), macro expansion depth (16), and
+// GLOBL/DATA byte size (64 MiB), and delegates input/include/output byte
+// budgets to the caller.
+const (
+	maxInputFileBytes    = 4 << 20  // 4 MiB per .s source file
+	maxIncludeFileBytes  = 4 << 20  // 4 MiB per #include file
+	maxTotalIncludeBytes = 16 << 20 // 16 MiB total included bytes per .s file
+	maxExpandedBytes     = 16 << 20 // 16 MiB preprocessed output per .s file
+	maxGloblSize         = 64 << 20 // 64 MiB cap per GLOBL declaration
 )
 
 const builtinTextflagH = `
@@ -51,23 +64,32 @@ const builtinFuncdataH = `
 #define NO_LOCAL_POINTERS FUNCDATA $FUNCDATA_LocalsPointerMaps, runtime·no_pointers_stackmap(SB)
 `
 
+type sigKey struct {
+	sym string
+	abi ABI
+}
+
 // Compile preprocesses, parses, and translates one or more Go Plan 9 assembly
 // (.s) files into portable LLVM IR text (.ll) via github.com/xgo-dev/p9ir.
+// Diagnostics across all input files are accumulated into a structured *Error.
 func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
+	var bag diag.Bag
 	if cfg.Target == nil {
-		return nil, diagError("", "plan9asm: missing target spec")
+		addErr(&bag, "PLAN9001", "", 0, "plan9asm: missing target spec")
+		return nil, newDiagError(&bag)
 	}
 	arch, err := p9irArchFor(cfg.Target.GOARCH)
 	if err != nil {
-		return nil, diagError("", err.Error())
+		addErr(&bag, "PLAN9002", "", 0, "%v", err)
+		return nil, newDiagError(&bag)
+	}
+	ptrSize, err := effectivePtrSize(cfg.Target)
+	if err != nil {
+		addErr(&bag, "PLAN9002", "", 0, "%v", err)
+		return nil, newDiagError(&bag)
 	}
 
 	triple := effectiveTriple(cfg.Target)
-	ptrSize := cfg.Target.PtrSize()
-	if ptrSize != 4 && ptrSize != 8 {
-		ptrSize = 8
-	}
-
 	id := cfg.ID
 	if id == "" {
 		id = cfg.PkgPath + ".plan9asm"
@@ -77,75 +99,92 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 	}
 
 	defines := buildDefines(cfg.Target, cfg.Defines)
-	readInclude := makeIncludeReader(cfg.Headers)
-
-	resolveSym := func(raw string) string {
-		sym, _, _ := CanonicalSym(cfg.PkgPath, raw)
-		return sym
-	}
-
-	// Pre-convert caller-provided Go signatures keyed by canonical symbol name.
-	baseSigs := make(map[string]p9ir.FuncSig, len(cfg.Sigs))
-	for rawKey, fs := range cfg.Sigs {
-		canon, _, _ := CanonicalSym(cfg.PkgPath, rawKey)
-		baseSigs[canon] = toP9IRFuncSig(canon, fs, ptrSize)
-	}
+	callerSigs, callerABIMask := indexCallerSigs(cfg.PkgPath, cfg.Sigs)
 
 	unit := &CompiledUnit{ID: id}
-	for _, sf := range files {
-		src := string(sf.Data)
-		if strings.TrimSpace(src) == "" {
-			continue
-		}
-
+	for fileIdx, sf := range files {
 		fileName := sf.Name
 		if fileName == "" {
 			fileName = "<asm>"
 		}
+		if len(sf.Data) > maxInputFileBytes {
+			addErr(&bag, "PLAN9010", fileName, 0, "source size %d exceeds %d-byte limit", len(sf.Data), maxInputFileBytes)
+			continue
+		}
+		src := string(sf.Data)
+		if !hasNonCommentCode(src) {
+			continue
+		}
 
+		readInclude := makeIncludeReader(cfg.Headers, maxIncludeFileBytes, maxTotalIncludeBytes)
 		ppSrc, err := p9ir.PreprocessAssemblySource(src, p9ir.AssemblyPreprocessOptions{
 			FileName:    fileName,
 			Defines:     defines,
 			ReadInclude: readInclude,
 		})
 		if err != nil {
-			return nil, diagError(fileName, fmt.Sprintf("preprocess: %v", err))
+			addErr(&bag, "PLAN9020", fileName, parseDiagLine(err.Error()), "preprocess: %v", err)
+			continue
 		}
-		if strings.TrimSpace(ppSrc) == "" {
+		if len(ppSrc) > maxExpandedBytes {
+			addErr(&bag, "PLAN9010", fileName, 0, "preprocessed size %d exceeds %d-byte limit", len(ppSrc), maxExpandedBytes)
+			continue
+		}
+		if !hasNonCommentCode(ppSrc) {
+			// Empty/comment-only marker .s file (e.g. internal/cpu/cpu.s or #ifdef-disabled file).
 			continue
 		}
 
 		parsed, err := p9ir.Parse(arch, ppSrc)
 		if err != nil {
-			// Go stdlib includes empty/comment-only .s marker files (e.g. internal/cpu/cpu.s)
-			// solely to allow //go:linkname without -complete. Skip cleanly.
-			if strings.Contains(err.Error(), "no TEXT directive found") {
-				continue
-			}
-			return nil, diagError(fileName, fmt.Sprintf("parse: %v", err))
+			addErr(&bag, "PLAN9030", fileName, parseDiagLine(err.Error()), "parse: %v", err)
+			continue
 		}
 		if len(parsed.Funcs) == 0 && len(parsed.Data) == 0 && len(parsed.Globl) == 0 {
 			continue
 		}
 
-		// Clone signature map per file and synthesize default void signatures for
-		// unannotated internal assembly helper TEXT functions.
-		fileSigs := make(map[string]p9ir.FuncSig, len(baseSigs)+len(parsed.Funcs))
-		for k, v := range baseSigs {
-			fileSigs[k] = v
+		limitFailed := false
+		for _, g := range parsed.Globl {
+			if g.Size < 0 || g.Size > maxGloblSize {
+				addErr(&bag, "PLAN9010", fileName, 0, "GLOBL %s size %d exceeds %d-byte limit", g.Sym, g.Size, maxGloblSize)
+				limitFailed = true
+			}
+		}
+		if limitFailed {
+			continue
+		}
+
+		// Detect dual-ABI symbols (both ABI0 and ABIInternal/default present in
+		// this file or caller signatures) so ABI0 gets a distinct ".abi0" suffix.
+		dualABI := detectDualABISymbols(cfg.PkgPath, fileIdx, parsed.Funcs, callerABIMask)
+
+		resolveSym := func(raw string) string {
+			sym, abi, fileLocal := CanonicalSym(cfg.PkgPath, raw)
+			if fileLocal {
+				sym = fmt.Sprintf("%s$f%d", sym, fileIdx)
+			}
+			if abi == ABI0 && dualABI[sym] {
+				sym += ".abi0"
+			}
+			return sym
+		}
+
+		// Build per-file p9ir signature map keyed by resolved symbol name.
+		fileSigs := make(map[string]p9ir.FuncSig, len(callerSigs)+len(parsed.Funcs))
+		for key, fs := range callerSigs {
+			resolved := resolveCallerSigName(key.sym, key.abi, dualABI)
+			fileSigs[resolved] = toP9IRFuncSig(resolved, fs, ptrSize)
 		}
 		funcSyms := make([]string, 0, len(parsed.Funcs))
 		for _, fn := range parsed.Funcs {
+			baseSym, abi, fileLocal := CanonicalSym(cfg.PkgPath, fn.Sym)
 			resolved := resolveSym(fn.Sym)
 			funcSyms = append(funcSyms, resolved)
-			if _, ok := fileSigs[resolved]; !ok {
-				// Also check unqualified short name in cfg.Sigs.
-				if short, ok := shortSymbolName(cfg.PkgPath, resolved); ok {
-					if fs, exists := cfg.Sigs[short]; exists {
-						fileSigs[resolved] = toP9IRFuncSig(resolved, fs, ptrSize)
-						continue
-					}
-				}
+
+			if fs, ok := lookupCallerSig(cfg.PkgPath, baseSym, resolved, abi, fileLocal, callerSigs); ok {
+				fileSigs[resolved] = toP9IRFuncSig(resolved, fs, ptrSize)
+			} else if _, exists := fileSigs[resolved]; !exists {
 				fileSigs[resolved] = p9ir.FuncSig{
 					Name: resolved,
 					Ret:  p9ir.Void,
@@ -166,16 +205,19 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		}
 		slices.Sort(globalSyms)
 
+		volatileGlobals := canonicalizeVolatileGlobals(cfg.PkgPath, cfg.VolatileGlobals, resolveSym)
+
 		irText, err := p9ir.Translate(parsed, p9ir.Options{
 			TargetTriple:    triple,
 			ResolveSym:      resolveSym,
 			Sigs:            fileSigs,
 			Goarch:          cfg.Target.GOARCH,
 			AnnotateSource:  cfg.AnnotateSource,
-			VolatileGlobals: cfg.VolatileGlobals,
+			VolatileGlobals: volatileGlobals,
 		})
 		if err != nil {
-			return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
+			addErr(&bag, "PLAN9040", fileName, parseDiagLine(err.Error()), "translate: %v", err)
+			continue
 		}
 
 		cf := CompiledFile{
@@ -188,19 +230,209 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		unit.Files = append(unit.Files, cf)
 	}
 
+	if bag.HasErrors() {
+		return nil, newDiagError(&bag)
+	}
 	unit.Hash = hashCompiledUnit(id, triple, cfg.PkgPath, unit.Files)
 	return unit, nil
 }
 
-func diagError(file, msg string) error {
-	return &Error{
-		Diagnostics: []diag.Diagnostic{{
-			Severity: diag.SeverityError,
-			Code:     "plan9asm",
-			Message:  msg,
-			Span:     diag.Span{File: file},
-		}},
+func addErr(bag *diag.Bag, code, file string, line int, format string, args ...any) {
+	bag.Add(diag.Diagnostic{
+		Severity: diag.SeverityError,
+		Code:     code,
+		Message:  fmt.Sprintf(format, args...),
+		Span:     diag.Span{File: file, Line: line},
+	})
+}
+
+func newDiagError(bag *diag.Bag) error {
+	return &Error{Diagnostics: bag.All()}
+}
+
+func parseDiagLine(msg string) int {
+	if idx := strings.Index(msg, "line "); idx >= 0 {
+		rest := msg[idx+len("line "):]
+		n := 0
+		for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+			n++
+		}
+		if n > 0 {
+			if v, err := strconv.Atoi(rest[:n]); err == nil && v > 0 {
+				return v
+			}
+		}
 	}
+	// Match "<file>:<line>:" prefix produced by preprocessor errors.
+	if c1 := strings.IndexByte(msg, ':'); c1 > 0 && c1+1 < len(msg) {
+		rest := msg[c1+1:]
+		n := 0
+		for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+			n++
+		}
+		if n > 0 && n < len(rest) && rest[n] == ':' {
+			if v, err := strconv.Atoi(rest[:n]); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func effectivePtrSize(spec *target.Spec) (int64, error) {
+	if ps := spec.PtrSize(); ps == 4 || ps == 8 {
+		return ps, nil
+	}
+	switch spec.GOARCH {
+	case "386", "arm", "wasm", "mips", "mipsle", "riscv":
+		return 4, nil
+	case "amd64", "arm64", "loong64", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x", "wasm64":
+		return 8, nil
+	default:
+		return 0, fmt.Errorf("plan9asm: cannot determine pointer width for GOARCH %q", spec.GOARCH)
+	}
+}
+
+func indexCallerSigs(pkgPath string, rawSigs map[string]FuncSig) (map[sigKey]FuncSig, map[string]uint8) {
+	sigs := make(map[sigKey]FuncSig, len(rawSigs))
+	abiMask := make(map[string]uint8, len(rawSigs))
+	for rawKey, fs := range rawSigs {
+		canon, symABI, _ := CanonicalSym(pkgPath, rawKey)
+		effABI := fs.ABI
+		if effABI == ABIDefault {
+			effABI = symABI
+		}
+		sigs[sigKey{sym: canon, abi: effABI}] = fs
+		abiMask[canon] |= 1 << uint(effABI)
+		// If caller supplied an unqualified short symbol name, also record its
+		// package-qualified form in abiMask for dual-ABI detection.
+		if pkgPath != "" && !strings.ContainsAny(canon, "./") {
+			qual := pkgPath + "." + canon
+			abiMask[qual] |= 1 << uint(effABI)
+		}
+	}
+	return sigs, abiMask
+}
+
+func detectDualABISymbols(pkgPath string, fileIdx int, funcs []p9ir.Func, callerABIMask map[string]uint8) map[string]bool {
+	seen := make(map[string]uint8, len(callerABIMask)+len(funcs))
+	for sym, mask := range callerABIMask {
+		seen[sym] |= mask
+	}
+	for _, fn := range funcs {
+		sym, abi, fileLocal := CanonicalSym(pkgPath, fn.Sym)
+		if fileLocal {
+			sym = fmt.Sprintf("%s$f%d", sym, fileIdx)
+		}
+		seen[sym] |= 1 << uint(abi)
+	}
+	const (
+		bitDefault  = uint8(1 << ABIDefault)
+		bitABI0     = uint8(1 << ABI0)
+		bitInternal = uint8(1 << ABIInternal)
+	)
+	dual := make(map[string]bool)
+	for sym, mask := range seen {
+		if (mask&bitABI0) != 0 && (mask&(bitInternal|bitDefault)) != 0 {
+			dual[sym] = true
+		}
+	}
+	return dual
+}
+
+func resolveCallerSigName(sym string, abi ABI, dualABI map[string]bool) string {
+	if abi == ABI0 && dualABI[sym] {
+		return sym + ".abi0"
+	}
+	return sym
+}
+
+func lookupCallerSig(pkgPath, baseSym, resolved string, abi ABI, fileLocal bool, sigs map[sigKey]FuncSig) (FuncSig, bool) {
+	if fs, ok := sigs[sigKey{sym: baseSym, abi: abi}]; ok {
+		return fs, true
+	}
+	if fileLocal {
+		if fs, ok := sigs[sigKey{sym: resolved, abi: abi}]; ok {
+			return fs, true
+		}
+	}
+	if abi != ABIDefault {
+		if fs, ok := sigs[sigKey{sym: baseSym, abi: ABIDefault}]; ok {
+			return fs, true
+		}
+	}
+	if short, ok := shortSymbolName(pkgPath, baseSym); ok {
+		if fs, ok := sigs[sigKey{sym: short, abi: abi}]; ok {
+			return fs, true
+		}
+		if abi != ABIDefault {
+			if fs, ok := sigs[sigKey{sym: short, abi: ABIDefault}]; ok {
+				return fs, true
+			}
+		}
+	}
+	return FuncSig{}, false
+}
+
+func canonicalizeVolatileGlobals(pkgPath string, raw map[string]bool, resolveSym func(string) string) map[string]bool {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(raw)*2)
+	for k, v := range raw {
+		if !v {
+			continue
+		}
+		out[k] = true
+		resolved := resolveSym(k)
+		out[resolved] = true
+		_, _, fileLocal := CanonicalSym(pkgPath, k)
+		if fileLocal {
+			// p9ir appends "$localdata" to file-local DATA/GLOBL symbols.
+			out[resolved+"$localdata"] = true
+		}
+		if pkgPath != "" && !strings.ContainsAny(k, "./\u00b7<>") {
+			out[pkgPath+"."+k] = true
+		}
+	}
+	return out
+}
+
+// hasNonCommentCode reports whether src contains any non-whitespace token
+// outside // line comments and /* ... */ block comments.
+func hasNonCommentCode(src string) bool {
+	n := len(src)
+	i := 0
+	for i < n {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' {
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n {
+			if src[i+1] == '/' {
+				i += 2
+				for i < n && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				if i+1 < n {
+					i += 2
+				} else {
+					i = n
+				}
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func buildDefines(spec *target.Spec, extra map[string]string) []string {
@@ -226,31 +458,44 @@ func buildDefines(spec *target.Spec, extra map[string]string) []string {
 	return defs
 }
 
-func makeIncludeReader(headers map[string]string) func(parent, name string) (string, []byte, error) {
+func makeIncludeReader(headers map[string]string, maxSingle, maxTotal int) func(parent, name string) (string, []byte, error) {
+	totalIncluded := 0
 	return func(parent, name string) (string, []byte, error) {
 		clean := path.Clean(strings.ReplaceAll(name, `\`, "/"))
 		base := path.Base(clean)
+
+		var resolvedName string
+		var body []byte
+		found := false
 		if headers != nil {
-			if body, ok := headers[name]; ok {
-				return name, []byte(body), nil
-			}
-			if body, ok := headers[clean]; ok {
-				return clean, []byte(body), nil
-			}
-			if body, ok := headers[base]; ok {
-				return base, []byte(body), nil
+			if s, ok := headers[name]; ok {
+				resolvedName, body, found = name, []byte(s), true
+			} else if s, ok := headers[clean]; ok {
+				resolvedName, body, found = clean, []byte(s), true
+			} else if s, ok := headers[base]; ok {
+				resolvedName, body, found = base, []byte(s), true
 			}
 		}
-		switch base {
-		case "textflag.h":
-			return "textflag.h", []byte(builtinTextflagH), nil
-		case "funcdata.h":
-			return "funcdata.h", []byte(builtinFuncdataH), nil
-		case "go_asm.h":
-			return "go_asm.h", nil, nil
-		default:
-			return "", nil, fmt.Errorf("header %q not found in Config.Headers", name)
+		if !found {
+			switch base {
+			case "textflag.h":
+				resolvedName, body, found = "textflag.h", []byte(builtinTextflagH), true
+			case "funcdata.h":
+				resolvedName, body, found = "funcdata.h", []byte(builtinFuncdataH), true
+			case "go_asm.h":
+				resolvedName, body, found = "go_asm.h", nil, true
+			default:
+				return "", nil, fmt.Errorf("header %q not found in Config.Headers", name)
+			}
 		}
+		if len(body) > maxSingle {
+			return "", nil, fmt.Errorf("header %q size %d exceeds %d-byte limit", resolvedName, len(body), maxSingle)
+		}
+		totalIncluded += len(body)
+		if totalIncluded > maxTotal {
+			return "", nil, fmt.Errorf("cumulative included header bytes %d exceeds %d-byte limit", totalIncluded, maxTotal)
+		}
+		return resolvedName, body, nil
 	}
 }
 
@@ -392,7 +637,7 @@ func hashCompiledFile(triple, pkgPath, name, irText string) [32]byte {
 		h.Write(buf[:])
 		h.Write([]byte(s))
 	}
-	h.Write([]byte("llgo-plan9asm-p9ir-v1\x00"))
+	h.Write([]byte("llgo-plan9asm-p9ir-v2\x00"))
 	writeStr(triple)
 	writeStr(pkgPath)
 	writeStr(name)
@@ -410,7 +655,7 @@ func hashCompiledUnit(id, triple, pkgPath string, files []CompiledFile) [32]byte
 		h.Write(buf[:])
 		h.Write([]byte(s))
 	}
-	h.Write([]byte("llgo-plan9asm-unit-v1\x00"))
+	h.Write([]byte("llgo-plan9asm-unit-v2\x00"))
 	writeStr(id)
 	writeStr(triple)
 	writeStr(pkgPath)

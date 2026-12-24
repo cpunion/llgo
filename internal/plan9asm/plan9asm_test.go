@@ -31,6 +31,9 @@ func TestArchSupportedAndCanonicalSym(t *testing.T) {
 		{"example.com/p", "·Add<ABI0>", "example.com/p.Add", plan9asm.ABI0, false},
 		{"example.com/p", "·Add<ABIInternal>", "example.com/p.Add", plan9asm.ABIInternal, false},
 		{"example.com/p", "·helper<>", "example.com/p.helper", plan9asm.ABIDefault, true},
+		{"example.com/p", "tbl<>", "example.com/p.tbl", plan9asm.ABIDefault, true},
+		{"example.com/p", "a·b·c", "a.b.c", plan9asm.ABIDefault, false},
+		{"example.com/p", "·a·b", "example.com/p.a.b", plan9asm.ABIDefault, false},
 		{"example.com/p", `"".Init`, "example.com/p.Init", plan9asm.ABIDefault, false},
 		{"example.com/p", "crypto∕sha256·block", "crypto/sha256.block", plan9asm.ABIDefault, false},
 	}
@@ -289,6 +292,8 @@ func TestCompileFileLocalIsolationEmptyMarkerAndHeaderSecurity(t *testing.T) {
 	fileA := `#include "textflag.h"
 DATA tbl<>+0(SB)/8, $111
 GLOBL tbl<>(SB), (RODATA|NOPTR), $8
+TEXT helper<>(SB), NOSPLIT, $0-0
+	RET
 TEXT ·getA(SB), NOSPLIT, $0-8
 	MOVD tbl<>(SB), R0
 	MOVD R0, ret+0(FP)
@@ -297,12 +302,18 @@ TEXT ·getA(SB), NOSPLIT, $0-8
 	fileB := `#include "textflag.h"
 DATA tbl<>+0(SB)/8, $222
 GLOBL tbl<>(SB), (RODATA|NOPTR), $8
+TEXT helper<>(SB), NOSPLIT, $0-0
+	RET
 TEXT ·getB(SB), NOSPLIT, $0-8
 	MOVD tbl<>(SB), R0
 	MOVD R0, ret+0(FP)
 	RET
 `
 	emptyMarker := "// Empty stub marker so Go accepts //go:linkname without -complete.\n"
+	dataOnly := `#include "textflag.h"
+DATA ·onlyData+0(SB)/8, $999
+GLOBL ·onlyData(SB), (RODATA|NOPTR), $8
+`
 
 	unit, err := plan9asm.Compile(plan9asm.Config{
 		PkgPath: "example.com/multi",
@@ -315,12 +326,24 @@ TEXT ·getB(SB), NOSPLIT, $0-8
 		{Name: "a_arm64.s", Data: []byte(fileA)},
 		{Name: "marker.s", Data: []byte(emptyMarker)},
 		{Name: "b_arm64.s", Data: []byte(fileB)},
+		{Name: "data_only.s", Data: []byte(dataOnly)},
 	})
 	if err != nil {
 		t.Fatalf("Compile multi-file failed: %v", err)
 	}
-	if len(unit.Files) != 2 {
-		t.Fatalf("expected 2 non-empty compiled files (marker skipped), got %d", len(unit.Files))
+	if len(unit.Files) != 3 {
+		t.Fatalf("expected 3 compiled files (a, b, data_only; marker skipped), got %d", len(unit.Files))
+	}
+	// Sibling file-local TEXT and DATA/GLOBL symbols must get distinct mangled names ($f0 vs $f2).
+	irA, irB, irData := unit.Files[0].IR, unit.Files[1].IR, unit.Files[2].IR
+	if !strings.Contains(irA, `"example.com/multi.helper$f0"`) || !strings.Contains(irB, `"example.com/multi.helper$f2"`) {
+		t.Fatalf("expected distinct file-local TEXT symbols ($f0 vs $f2):\n--- A ---\n%s\n--- B ---\n%s", irA, irB)
+	}
+	if !strings.Contains(irA, `"example.com/multi.tbl$f0$localdata"`) || !strings.Contains(irB, `"example.com/multi.tbl$f2$localdata"`) {
+		t.Fatalf("expected distinct file-local DATA/GLOBL symbols ($f0 vs $f2):\n--- A ---\n%s\n--- B ---\n%s", irA, irB)
+	}
+	if !strings.Contains(irData, `"example.com/multi.onlyData"`) {
+		t.Fatalf("expected DATA/GLOBL-only .s file to emit global:\n%s", irData)
 	}
 
 	// Host filesystem path include must be rejected with a structured *plan9asm.Error.
@@ -331,7 +354,130 @@ TEXT ·getB(SB), NOSPLIT, $0-8
 		{Name: "bad.s", Data: []byte("#include \"/etc/passwd\"\nTEXT ·x(SB),$0-0\n\tRET\n")},
 	})
 	var pErr *plan9asm.Error
-	if !errors.As(err, &pErr) || len(pErr.Diagnostics) == 0 {
-		t.Fatalf("expected structured *plan9asm.Error for unknown include, got %T: %v", err, err)
+	if !errors.As(err, &pErr) || len(pErr.Diagnostics) == 0 || pErr.Diagnostics[0].Code != "PLAN9020" {
+		t.Fatalf("expected structured *plan9asm.Error with PLAN9020 for unknown include, got %T: %v", err, err)
+	}
+}
+
+func TestCompile32BitPtrWidthDualABIVolatileAndResourceBounds(t *testing.T) {
+	// 1. Unresolved 32-bit target.Spec must derive ptrSize=4 for SlotPtr/SlotUintptr.
+	src386 := `#include "textflag.h"
+TEXT ·ptrEcho(SB), NOSPLIT, $0-12
+	MOVL p+0(FP), AX
+	MOVL n+4(FP), CX
+	ADDL CX, AX
+	MOVL AX, ret+8(FP)
+	RET
+`
+	u386, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/i386ptr",
+		Target:  &target.Spec{GOOS: "linux", GOARCH: "386"},
+		Sigs: map[string]plan9asm.FuncSig{
+			"example.com/i386ptr.ptrEcho": {
+				Params: []plan9asm.Slot{
+					{Name: "p", Kind: plan9asm.SlotPtr},
+					{Name: "n", Kind: plan9asm.SlotUintptr},
+				},
+				Results: []plan9asm.Slot{{Name: "ret", Kind: plan9asm.SlotUintptr}},
+			},
+		},
+	}, []plan9asm.SourceFile{{Name: "ptr_386.s", Data: []byte(src386)}})
+	if err != nil {
+		t.Fatalf("Compile 386 ptr/uintptr failed: %v", err)
+	}
+	if !strings.Contains(u386.Files[0].IR, `define i32 @"example.com/i386ptr.ptrEcho"(ptr`) {
+		t.Fatalf("expected 32-bit i32/ptr signature on unresolved linux/386 spec:\n%s", u386.Files[0].IR)
+	}
+
+	// 2. Dual-ABI disambiguation honours FuncSig.ABI and emits distinct .abi0 symbol.
+	dualSrc := `#include "textflag.h"
+TEXT ·dual<ABI0>(SB), NOSPLIT, $0-16
+	MOVD a+0(FP), R0
+	MOVD R0, ret+8(FP)
+	RET
+
+TEXT ·dual<ABIInternal>(SB), NOSPLIT, $0-8
+	MOVD $7, R0
+	MOVD R0, ret+0(FP)
+	RET
+`
+	uDual, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/abi",
+		Target:  &target.Spec{GOOS: "linux", GOARCH: "arm64"},
+		Sigs: map[string]plan9asm.FuncSig{
+			"·dual<ABI0>": {
+				ABI:     plan9asm.ABI0,
+				Params:  []plan9asm.Slot{{Name: "a", Kind: plan9asm.SlotI64}},
+				Results: []plan9asm.Slot{{Name: "ret", Kind: plan9asm.SlotI64}},
+			},
+			"·dual<ABIInternal>": {
+				ABI:     plan9asm.ABIInternal,
+				Results: []plan9asm.Slot{{Name: "ret", Kind: plan9asm.SlotI64}},
+			},
+		},
+	}, []plan9asm.SourceFile{{Name: "dual_arm64.s", Data: []byte(dualSrc)}})
+	if err != nil {
+		t.Fatalf("Compile dual-ABI failed: %v", err)
+	}
+	irDual := uDual.Files[0].IR
+	if !strings.Contains(irDual, `define i64 @"example.com/abi.dual.abi0"(i64`) ||
+		!strings.Contains(irDual, `define i64 @"example.com/abi.dual"()`) {
+		t.Fatalf("expected distinct ABI0 (.abi0) and ABIInternal functions with matching sigs:\n%s", irDual)
+	}
+
+	// 3. VolatileGlobals keyed with raw Plan 9 name ("·flag") must be canonicalized and emit volatile loads.
+	volSrc := `#include "textflag.h"
+GLOBL ·flag(SB), NOPTR, $8
+TEXT ·readFlag(SB), NOSPLIT, $0-8
+	MOVQ ·flag(SB), AX
+	MOVQ AX, ret+0(FP)
+	RET
+`
+	uVol, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/vol",
+		Target:  &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+		Sigs: map[string]plan9asm.FuncSig{
+			"·readFlag": {Results: []plan9asm.Slot{{Kind: plan9asm.SlotI64}}},
+		},
+		VolatileGlobals: map[string]bool{"·flag": true},
+	}, []plan9asm.SourceFile{{Name: "vol_amd64.s", Data: []byte(volSrc)}})
+	if err != nil {
+		t.Fatalf("Compile volatile global failed: %v", err)
+	}
+	if !strings.Contains(uVol.Files[0].IR, "load volatile ") {
+		t.Fatalf("expected canonicalized VolatileGlobals key to emit volatile load:\n%s", uVol.Files[0].IR)
+	}
+
+	// 4. Resource bounds, parse errors not swallowed, and multi-file error accumulation with PLAN9xxx codes.
+	_, err = plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/bounds",
+		Target:  &target.Spec{GOOS: "linux", GOARCH: "arm64"},
+		Headers: map[string]string{
+			"a.h":   "#include \"b.h\"\n",
+			"b.h":   "#include \"a.h\"\n",
+			"big.h": strings.Repeat("//", (2<<20)+1),
+		},
+	}, []plan9asm.SourceFile{
+		{Name: "cycle.s", Data: []byte("#include \"a.h\"\nTEXT ·f(SB),$0-0\n\tRET\n")},
+		{Name: "big_hdr.s", Data: []byte("#include \"big.h\"\nTEXT ·h(SB),$0-0\n\tRET\n")},
+		{Name: "big_globl.s", Data: []byte("GLOBL ·huge(SB), $100000000\nTEXT ·g(SB),$0-0\n\tRET\n")},
+		{Name: "oversize.s", Data: make([]byte, (4<<20)+1)},
+		{Name: "bad_syntax.s", Data: []byte("BROKEN_DIRECTIVE foo\n")},
+	})
+	var pErr *plan9asm.Error
+	if !errors.As(err, &pErr) {
+		t.Fatalf("expected *plan9asm.Error for resource bounds, got %T: %v", err, err)
+	}
+	if len(pErr.Diagnostics) != 5 {
+		t.Fatalf("expected 5 accumulated diagnostics across failing files, got %d: %v", len(pErr.Diagnostics), pErr.Diagnostics)
+	}
+	wantCodes := []string{"PLAN9020", "PLAN9020", "PLAN9010", "PLAN9010", "PLAN9030"}
+	for i, want := range wantCodes {
+		if pErr.Diagnostics[i].Code != want {
+			t.Fatalf("diag[%d].Code = %q, want %q (all=%+v)", i, pErr.Diagnostics[i].Code, want, pErr.Diagnostics)
+		}
+	}
+	if pErr.Diagnostics[4].Span.File != "bad_syntax.s" {
+		t.Fatalf("expected bad_syntax.s parse error not swallowed, got %+v", pErr.Diagnostics[4])
 	}
 }

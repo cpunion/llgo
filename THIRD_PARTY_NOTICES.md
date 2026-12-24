@@ -32,9 +32,9 @@ License 2.0.
 LLGo distributes Go-derived source under `runtime`, `targets/wasm_exec.js`,
 `chore/ssadump`, and selected compatibility tests.
 The `llgo` executable also contains the Go standard library and packages from
-`golang.org/x/mod`, `golang.org/x/sync`, `golang.org/x/sys`, and
-`golang.org/x/tools`. The authoritative versions are recorded in `go.mod` and
-the executable's Go build information.
+`golang.org/x/arch`, `golang.org/x/mod`, `golang.org/x/sync`,
+`golang.org/x/sys`, and `golang.org/x/tools`. The authoritative versions are
+recorded in `go.mod` and the executable's Go build information.
 
 These portions are licensed under the Go project's BSD 3-Clause License in
 [`LICENSES/Go-BSD-3-Clause.txt`](LICENSES/Go-BSD-3-Clause.txt). The nested
@@ -68,10 +68,10 @@ executables; development- and test-only modules are not included.
 | `github.com/tdewolff/minify/v2` | [MIT](LICENSES/Minify-MIT.txt) |
 | `github.com/tdewolff/parse/v2` | [MIT](LICENSES/Parse-MIT.txt) |
 | `github.com/xgo-dev/llvm` | [Apache-2.0 WITH LLVM-exception](LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt) |
-| `github.com/xgo-dev/plan9asm` | [Apache-2.0](LICENSES/XGo-Plan9Asm-Apache-2.0.txt) |
+| `github.com/xgo-dev/p9ir` | [Apache-2.0](LICENSES/XGo-P9IR-Apache-2.0.txt) |
 | `go.bug.st/serial` | [BSD-3-Clause](LICENSES/Go-Serial-BSD-3-Clause.txt) |
 | `go.yaml.in/yaml/v3` | [MIT and Apache-2.0](LICENSES/Go-YAML-LICENSE.txt), [NOTICE](LICENSES/Go-YAML-NOTICE.txt) |
-| `golang.org/x/mod`, `x/sync`, `x/sys`, and `x/tools` | [BSD-3-Clause](LICENSES/Go-BSD-3-Clause.txt) |
+| `golang.org/x/arch`, `x/mod`, `x/sync`, `x/sys`, and `x/tools` | [BSD-3-Clause](LICENSES/Go-BSD-3-Clause.txt) |
 
 ## LLVM/Clang
 

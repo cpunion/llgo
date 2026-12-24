@@ -249,8 +249,15 @@ func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.Compi
 		return nil, errors.New("llvm: backend is closed")
 	}
 	addrSize := int64(8)
-	if opts.Target != nil && opts.Target.PtrSize() != 0 {
-		addrSize = opts.Target.PtrSize()
+	if opts.Target != nil {
+		if ps := opts.Target.PtrSize(); ps == 4 || ps == 8 {
+			addrSize = ps
+		} else {
+			switch opts.Target.GOARCH {
+			case "386", "arm", "wasm", "mips", "mipsle", "riscv":
+				addrSize = 4
+			}
+		}
 	}
 	rt, err := resolveTarget(opts.Target, addrSize)
 	if err != nil {
