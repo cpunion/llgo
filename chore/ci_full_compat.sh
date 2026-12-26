@@ -158,7 +158,6 @@ STD_AND_GO_PKGS=(
   ./go/reflectmethod
   ./go/coro
   ./go/defersemantics
-  ./go/multicore
   ./go/reflectabi
   ./go/runtimeabi
   ./go/semantics
@@ -167,12 +166,21 @@ STD_AND_GO_PKGS=(
   ./coverageprobe
 )
 
+S3_PKG_COUNT=$(( ${#STD_AND_GO_PKGS[@]} + 1 ))
 T0="$(date +%s)"
-echo "==> [full-compat] Section 3: test/std + test/go + test/escape + coverageprobe (${#STD_AND_GO_PKGS[@]} packages)"
+echo "==> [full-compat] Section 3: test/std + test/go + test/escape + coverageprobe (${S3_PKG_COUNT} packages)"
 (
   cd "$REPO_ROOT/test"
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_ABS" "${STD_AND_GO_PKGS[@]}"
 )
+# TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling and must not share CPU cores with concurrent package compiles.
+T_MC="$(date +%s)"
+echo "==> [full-compat] solo package: ./go/multicore"
+(
+  cd "$REPO_ROOT/test"
+  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_ABS" ./go/multicore
+)
+echo "==> [full-compat] ./go/multicore passed ($(( $(date +%s) - T_MC ))s)"
 S3_SEC=$(( $(date +%s) - T0 ))
 echo "==> [full-compat] Section 3 passed (${S3_SEC}s)"
 
@@ -209,7 +217,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo "| --- | ---: | ---: |"
     echo "| test/cmd/llgo (TestToolCompile) | 1 suite | ${S1_SEC}s |"
     echo "| test/goroot (compile/errorcheck/run) | 22 cases | ${S2_SEC}s |"
-    echo "| test/std + test/go + coverageprobe | ${#STD_AND_GO_PKGS[@]} packages | ${S3_SEC}s |"
+    echo "| test/std + test/go + coverageprobe | ${S3_PKG_COUNT} packages | ${S3_SEC}s |"
     echo "| _demo/go end-to-end samples | ${#DEMO_PKGS[@]} programs | ${S4_SEC}s |"
     echo "| **Total** | **94 targets** | **${TOTAL_SEC}s** |"
   } >> "$GITHUB_STEP_SUMMARY"
