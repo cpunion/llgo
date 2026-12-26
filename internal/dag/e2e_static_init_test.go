@@ -2,7 +2,6 @@ package dag_test
 
 import (
 	"context"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -191,7 +190,7 @@ func main() {
 	if _, err := drv.Build(context.Background(), cfg, "."); err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
-	out, err := exec.Command(outBin).CombinedOutput()
+	out, err := runBuiltBinaryCombinedOutput(context.Background(), outBin)
 	if err != nil {
 		t.Fatalf("run binary failed: %v\n%s", err, out)
 	}

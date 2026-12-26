@@ -242,13 +242,11 @@ func main() {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, bin)
-		var out bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &out, &out
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("exec %s failed: %v\n%s", bin, err, out.String())
+		out, err := runBuiltBinaryCombinedOutput(ctx, bin)
+		if err != nil {
+			t.Fatalf("exec %s failed: %v\n%s", bin, err, string(out))
 		}
-		return strings.TrimSpace(out.String())
+		return strings.TrimSpace(string(out))
 	}
 
 	// 1. Default build: embedded PCLN + DWARF preserved by default.

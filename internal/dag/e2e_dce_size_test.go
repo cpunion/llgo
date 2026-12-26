@@ -6,8 +6,6 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -252,9 +250,7 @@ func main() {
 		t.Fatalf("Build failed: %v", err)
 	}
 	for _, extraEnv := range [][]string{nil, {"GOGC=0"}} {
-		cmd := exec.Command(outBin)
-		cmd.Env = append(os.Environ(), extraEnv...)
-		out, err := cmd.CombinedOutput()
+		out, err := runBuiltBinaryCombinedOutput(context.Background(), outBin, extraEnv...)
 		if err != nil || strings.TrimSpace(string(out)) != "FUNCVAL-DCE-OK" {
 			t.Fatalf("run binary (env=%v) failed: err=%v out=%q", extraEnv, err, string(out))
 		}

@@ -73,7 +73,9 @@ func publishReader(dstPath string, r io.Reader, perm os.FileMode) error {
 
 // PublishFile writes data to a sibling temporary file in dstPath's directory
 // and commits it via atomic os.Rename so concurrent readers never see partial
-// files or hit ETXTBSY when executing a previously published binary.
+// files or writer-in-progress ETXTBSY when executing a previously published
+// binary (in-process multi-goroutine fork/exec races still use bounded ETXTBSY
+// exec retries; see golang/go#22315).
 func PublishFile(dstPath string, data []byte, perm os.FileMode) error {
 	return publishReader(dstPath, bytes.NewReader(data), perm)
 }
