@@ -48,6 +48,7 @@ func runGMPBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byt
 // concurrently while os/exec's stdin io.Copy goroutines must run on handed-off
 // Ps to deliver EOF to each child process.
 func TestE2E_GMP_ExecStdinPipeConcurrency(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX cat subprocess test")
 	}
@@ -120,6 +121,7 @@ func main() {
 
 	for _, procs := range []string{"GOMAXPROCS=1", "GOMAXPROCS=4"} {
 		t.Run(procs, func(t *testing.T) {
+			t.Parallel()
 			out := strings.TrimSpace(string(runGMPBinaryWithEnv(t, binPath, procs)))
 			if !strings.HasPrefix(out, "PASS exec_stdin ") {
 				t.Fatalf("%s unexpected output: %q", procs, out)
@@ -247,6 +249,7 @@ func main() {
 //  2. Dynamic GOMAXPROCS shrink/grow (4 -> 1 -> 4 -> 2 -> 1 -> 4) drains
 //     retired Ps with zero stranded goroutines or deadlocks.
 func TestE2E_GMP_LockOSThreadAndGOMAXPROCSChurn(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX thread ID / pipe test")
 	}
@@ -438,6 +441,7 @@ func main() {
 
 	for _, procs := range []string{"GOMAXPROCS=1", "GOMAXPROCS=4"} {
 		t.Run(procs, func(t *testing.T) {
+			t.Parallel()
 			out := strings.TrimSpace(string(runGMPBinaryWithEnv(t, binPath, procs)))
 			if !strings.HasPrefix(out, "PASS lockthread_gomaxprocs ") {
 				t.Fatalf("%s unexpected output: %q", procs, out)
