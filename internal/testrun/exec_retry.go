@@ -38,10 +38,10 @@ func runWithETXTBSYRetry(
 			return err
 		}
 		if attempt == etxtbsyMaxAttempts-1 {
-			return err
+			break
 		}
 		if serr := sleep(ctx, backoff); serr != nil {
-			return serr
+			return errors.Join(err, serr)
 		}
 		backoff *= 2
 	}

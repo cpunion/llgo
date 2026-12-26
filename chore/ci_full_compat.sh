@@ -7,7 +7,7 @@
 # Runs a zero-regression baseline empirically verified on dev:
 #   1. test/cmd/llgo (-tags llgo TestToolCompile)
 #   2. test/goroot (22 upstream compile/errorcheck/run cases)
-#   3. test/std (62 stdlib packages) + test/go (8 packages) + test/escape (2 packages) + test/coverageprobe
+#   3. test/std (62 stdlib packages) + test/go (7 concurrent + solo ./go/multicore) + test/escape (2 packages) + test/coverageprobe
 #   4. _demo/go (6 end-to-end sample programs via `llgo run`)
 
 set -euo pipefail
@@ -168,7 +168,7 @@ STD_AND_GO_PKGS=(
 
 S3_PKG_COUNT=$(( ${#STD_AND_GO_PKGS[@]} + 1 ))
 T0="$(date +%s)"
-echo "==> [full-compat] Section 3: test/std + test/go + test/escape + coverageprobe (${S3_PKG_COUNT} packages)"
+echo "==> [full-compat] Section 3: test/std + test/go + test/escape + coverageprobe (${#STD_AND_GO_PKGS[@]} packages + solo ./go/multicore, ${S3_PKG_COUNT} total)"
 (
   cd "$REPO_ROOT/test"
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_ABS" "${STD_AND_GO_PKGS[@]}"

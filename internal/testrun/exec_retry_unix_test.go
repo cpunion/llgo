@@ -109,6 +109,9 @@ func TestRunWithETXTBSYRetry_RespectsContextCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
+	if !errors.Is(err, syscall.ETXTBSY) {
+		t.Fatalf("err = %v, want syscall.ETXTBSY", err)
+	}
 	if attempts != 1 {
 		t.Fatalf("attempts = %d, want 1", attempts)
 	}

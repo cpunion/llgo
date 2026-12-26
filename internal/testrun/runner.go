@@ -250,7 +250,7 @@ func runSinglePackageTest(
 	var outBuf lockedBuffer
 	var outMu sync.Mutex
 
-	var start time.Time
+	start := time.Now()
 	runErr := RunWithETXTBSYRetry(ctx, func() error {
 		outBuf.Reset()
 		cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
@@ -267,7 +267,6 @@ func runSinglePackageTest(
 		} else {
 			cmd.Stderr = &outBuf
 		}
-		start = time.Now()
 		return cmd.Run()
 	})
 	dur := time.Since(start)
