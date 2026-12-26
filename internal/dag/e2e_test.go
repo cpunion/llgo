@@ -15,6 +15,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/testrun"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -107,13 +108,33 @@ func writeTestFile(t *testing.T, root, rel, content string) string {
 	return full
 }
 
+func runBuiltBinaryCombinedOutput(ctx context.Context, binPath string, extraEnv ...string) ([]byte, error) {
+	var out bytes.Buffer
+	err := testrun.RunWithETXTBSYRetry(ctx, func() error {
+		out.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
+		}
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		return cmd.Run()
+	})
+	return out.Bytes(), err
+}
+
 func runNativeBinaryStreams(t *testing.T, binPath string) (string, string) {
 	t.Helper()
-	cmd := exec.Command(binPath)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := testrun.RunWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(binPath)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
 	}
 	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())
@@ -130,11 +151,16 @@ func runNativeBinary(t *testing.T, binPath string) string {
 
 func runNativeBinaryRaw(t *testing.T, binPath string) []byte {
 	t.Helper()
-	cmd := exec.Command(binPath)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := testrun.RunWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(binPath)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
 	}
 	if stderr.Len() != 0 {
