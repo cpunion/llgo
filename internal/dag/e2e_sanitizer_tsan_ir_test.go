@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -194,8 +195,27 @@ func extractTSanTestFuncIR(ir, sym string) (string, bool) {
 	return ir[start : idx+end+2], true
 }
 
+func resolveTSanTestClang(t *testing.T, be *llvm.Backend) string {
+	t.Helper()
+	if be != nil {
+		if clangPath := strings.TrimSpace(be.ClangPath()); clangPath != "" {
+			return clangPath
+		}
+	}
+	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
+	if err != nil || natTC.Clang == "" {
+		return ""
+	}
+	return natTC.Clang
+}
+
 func TestE2E_Sanitizer_LinuxAMD64_RuntimeAtomicTSanIR(t *testing.T) {
-	drv := newIRInspectDriver(t)
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/linuxamd64tsanatomic\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
@@ -279,11 +299,11 @@ func main() {
 	// Verify through Clang's actual ThreadSanitizer pass for x86_64-unknown-linux-gnu
 	// that every Go-bodied internal/runtime/atomic load lowers to __tsan_atomic*_load
 	// with zero non-atomic __tsan_read* instrumentation (works on macOS arm64 hosts too).
-	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
-	if err != nil || natTC.Clang == "" {
-		t.Skipf("host clang unavailable for TSan IR pass verification: %v", err)
+	clangPath := resolveTSanTestClang(t, be)
+	if clangPath == "" {
+		t.Skip("host clang unavailable for TSan IR pass verification")
 	}
-	cmd := exec.Command(natTC.Clang,
+	cmd := exec.Command(clangPath,
 		"-x", "ir", "-O1",
 		"-target", "x86_64-unknown-linux-gnu",
 		"-fsanitize=thread",
@@ -314,9 +334,14 @@ func main() {
 }
 
 func TestResolveELFSymbolsForTSanTrace(t *testing.T) {
-	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
-	if err != nil || natTC.Clang == "" {
-		t.Skipf("host clang unavailable: %v", err)
+	var be *llvm.Backend
+	if b, err := llvm.New(llvm.Config{}); err == nil {
+		be = b
+		t.Cleanup(func() { _ = be.Close() })
+	}
+	clangPath := resolveTSanTestClang(t, be)
+	if clangPath == "" {
+		t.Skip("host clang unavailable")
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "racebug.c")
@@ -330,7 +355,7 @@ void readInto(long long *dst) { *dst += sharedCounter; }
 	if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(natTC.Clang, "-O1", "-target", "x86_64-unknown-linux-gnu", "-c", "-o", obj, src).CombinedOutput(); err != nil {
+	if out, err := exec.Command(clangPath, "-O1", "-target", "x86_64-unknown-linux-gnu", "-c", "-o", obj, src).CombinedOutput(); err != nil {
 		t.Fatalf("clang cross-compile ELF object: %v\n%s", err, string(out))
 	}
 
