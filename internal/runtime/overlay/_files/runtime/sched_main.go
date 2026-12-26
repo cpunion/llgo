@@ -187,6 +187,8 @@ func rtRunMain(mainFn unsafe.Pointer) {
 		}
 	}
 
+	// Synchronize with rtFinishMainG on a worker M before clearing mainG state.
+	_ = rtAtomicLoad32(&rtMainDone)
 	rtPreemptLeaveDispatch(mp, dispTracked)
 	mp.activeLoop = prevActive
 	gp.isMainCoro = false

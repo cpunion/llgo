@@ -55,6 +55,12 @@ func (b *lockedBuffer) Bytes() []byte {
 	return slices.Clone(b.buf.Bytes())
 }
 
+func (b *lockedBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 type lockedWriter struct {
 	mu *sync.Mutex
 	w  io.Writer
@@ -72,7 +78,7 @@ type Host interface {
 	ValidateConfig(cfg build.Config) error
 	ResolveTarget(explicit *target.Spec) (*target.Spec, error)
 	ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error)
-	EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, error)
+	EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, cfg build.Config) (map[string][]byte, error)
 	BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error)
 }
 
@@ -103,7 +109,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, err := host.EffectiveOverlayMap(spec, goTC, cfg.Overlay)
+	effectiveOverlay, err := host.EffectiveOverlayMap(spec, goTC, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -244,23 +250,25 @@ func runSinglePackageTest(
 	var outBuf lockedBuffer
 	var outMu sync.Mutex
 
-	cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
-	cmd.Dir = tgt.dir
-	if stream && cfg.Test.Stdout != nil {
-		cmd.Stdout = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
-	} else {
-		cmd.Stdout = &outBuf
-	}
-	if stream && cfg.Test.Stderr != nil {
-		cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stderr})
-	} else if stream && cfg.Test.Stdout != nil {
-		cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
-	} else {
-		cmd.Stderr = &outBuf
-	}
-
 	start := time.Now()
-	runErr := cmd.Run()
+	runErr := RunWithETXTBSYRetry(ctx, func() error {
+		outBuf.Reset()
+		cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
+		cmd.Dir = tgt.dir
+		if stream && cfg.Test.Stdout != nil {
+			cmd.Stdout = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
+		} else {
+			cmd.Stdout = &outBuf
+		}
+		if stream && cfg.Test.Stderr != nil {
+			cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stderr})
+		} else if stream && cfg.Test.Stdout != nil {
+			cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
+		} else {
+			cmd.Stderr = &outBuf
+		}
+		return cmd.Run()
+	})
 	dur := time.Since(start)
 	outBytes := outBuf.Bytes()
 

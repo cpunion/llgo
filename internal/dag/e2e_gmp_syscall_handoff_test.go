@@ -13,13 +13,13 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/testrun"
 )
 
 func runGMPBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
 	env := make([]string, 0, len(os.Environ())+len(extraEnv))
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "GOMAXPROCS=") {
@@ -27,11 +27,18 @@ func runGMPBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byt
 		}
 		env = append(env, kv)
 	}
-	cmd.Env = append(env, extraEnv...)
+	env = append(env, extraEnv...)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := testrun.RunWithETXTBSYRetry(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		cmd.Env = env
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s (env=%v) failed: %v\nstdout:\n%s\nstderr:\n%s",
 			binPath, extraEnv, err, stdout.String(), stderr.String())
 	}
@@ -567,9 +574,16 @@ func main() {
 
 	// 3. runtime.Goexit() in main.main allows sibling goroutines to finish before exit.
 	t.Run("MainGoexit", func(t *testing.T) {
-		cmd := exec.Command(binPath)
-		cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "TEST_MAIN_GOEXIT=1")
-		out, err := cmd.CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var out []byte
+		err := testrun.RunWithETXTBSYRetry(ctx, func() error {
+			cmd := exec.CommandContext(ctx, binPath)
+			cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "TEST_MAIN_GOEXIT=1")
+			var runErr error
+			out, runErr = cmd.CombinedOutput()
+			return runErr
+		})
 		if err == nil {
 			t.Fatalf("expected non-zero exit after main Goexit deadlock, got rc=0 out=%q", string(out))
 		}

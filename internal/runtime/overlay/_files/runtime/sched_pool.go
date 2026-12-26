@@ -349,14 +349,14 @@ func chanZeroElem(dst unsafe.Pointer, size uintptr) {
 func rtIncNumG() {
 	if mp := rtCurrentM(); mp != nil {
 		if pp := (*pState)(mp.p); pp != nil {
-			rtAtomicStoreRelaxed64(&pp.coroDelta, pp.coroDelta+1)
-			rtAtomicStoreRelaxed64(&pp.coroCreated, pp.coroCreated+1)
+			rtAtomicStoreRelaxed64(&pp.coroDelta, rtAtomicLoadRelaxed64(&pp.coroDelta)+1)
+			rtAtomicStoreRelaxed64(&pp.coroCreated, rtAtomicLoadRelaxed64(&pp.coroCreated)+1)
 			return
 		}
 	}
 	if rtMultiM == 0 {
-		rtAtomicStore64(&rtNumG, rtNumG+1)
-		rtAtomicStore64(&rtGoroutinesCreated, rtGoroutinesCreated+1)
+		rtAtomicStore64(&rtNumG, rtAtomicLoadRelaxed64(&rtNumG)+1)
+		rtAtomicStore64(&rtGoroutinesCreated, rtAtomicLoadRelaxed64(&rtGoroutinesCreated)+1)
 	} else {
 		rtAtomicXadd64(&rtNumG, 1)
 		rtAtomicXadd64(&rtGoroutinesCreated, 1)
@@ -367,12 +367,12 @@ func rtIncNumG() {
 func rtDecNumG() {
 	if mp := rtCurrentM(); mp != nil {
 		if pp := (*pState)(mp.p); pp != nil {
-			rtAtomicStoreRelaxed64(&pp.coroDelta, pp.coroDelta-1)
+			rtAtomicStoreRelaxed64(&pp.coroDelta, rtAtomicLoadRelaxed64(&pp.coroDelta)-1)
 			return
 		}
 	}
 	if rtMultiM == 0 {
-		rtAtomicStore64(&rtNumG, rtNumG-1)
+		rtAtomicStore64(&rtNumG, rtAtomicLoadRelaxed64(&rtNumG)-1)
 	} else {
 		rtAtomicXadd64(&rtNumG, -1)
 	}
@@ -401,7 +401,7 @@ func rtHasMultipleGoroutines() bool {
 //go:nosplit
 func rtLiveGoroutines() uint64 {
 	total := int64(rtAtomicLoadRelaxed64(&rtNumG))
-	if rtMultiM == 0 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 		total += int64(rtAtomicLoadRelaxed64(&rtAllP[0].coroDelta))
 	} else {
 		n := int(rtAtomicLoad32(&rtHighWaterP))
@@ -427,7 +427,7 @@ func rtLiveGoroutines() uint64 {
 //go:nosplit
 func rtTotalGoroutinesCreated() uint64 {
 	total := rtAtomicLoadRelaxed64(&rtGoroutinesCreated)
-	if rtMultiM == 0 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 		total += rtAtomicLoadRelaxed64(&rtAllP[0].coroCreated)
 	} else {
 		n := int(rtAtomicLoad32(&rtHighWaterP))

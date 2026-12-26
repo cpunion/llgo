@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/testrun"
 )
 
 // TestE2E_DemoGo_RunnableMatrix builds and executes all pure-Go runnable
@@ -66,12 +67,17 @@ func TestE2E_DemoGo_RunnableMatrix(t *testing.T) {
 				t.Fatalf("llgo build %s failed: %v", pkg, err)
 			}
 
-			llgoCmd := exec.Command(res.OutputPath)
-			llgoCmd.Dir = demoGoDir
 			var llgoOut, llgoErr bytes.Buffer
-			llgoCmd.Stdout = &llgoOut
-			llgoCmd.Stderr = &llgoErr
-			if err := llgoCmd.Run(); err != nil {
+			err = testrun.RunWithETXTBSYRetry(context.Background(), func() error {
+				llgoOut.Reset()
+				llgoErr.Reset()
+				llgoCmd := exec.Command(res.OutputPath)
+				llgoCmd.Dir = demoGoDir
+				llgoCmd.Stdout = &llgoOut
+				llgoCmd.Stderr = &llgoErr
+				return llgoCmd.Run()
+			})
+			if err != nil {
 				t.Fatalf("llgo run %s failed: %v\nstdout:\n%s\nstderr:\n%s", pkg, err, llgoOut.String(), llgoErr.String())
 			}
 
