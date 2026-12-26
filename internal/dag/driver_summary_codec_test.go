@@ -2,7 +2,6 @@ package dag_test
 
 import (
 	"context"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,7 +84,7 @@ func main() {
 		t.Fatalf("Build 2 expected only main recompiled in Stage 2, got %d", m2.PackagesCompiledStage2)
 	}
 
-	out, err := exec.Command(outBin).CombinedOutput()
+	out, err := runBuiltBinaryCombinedOutput(context.Background(), outBin)
 	if err != nil {
 		t.Fatalf("run output binary: %v\n%s", err, out)
 	}

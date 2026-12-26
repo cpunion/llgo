@@ -3,7 +3,6 @@ package dag_test
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,7 +95,7 @@ func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
 	if m1.CGUsRebuilt < 4 {
 		t.Fatalf("expected >= 4 shards compiled on cold build, got CGUsRebuilt=%d", m1.CGUsRebuilt)
 	}
-	out1, err := exec.Command(outBin).CombinedOutput()
+	out1, err := runBuiltBinaryCombinedOutput(context.Background(), outBin)
 	if err != nil {
 		t.Fatalf("run cold sharded binary failed: %v\n%s", err, out1)
 	}
@@ -125,7 +124,7 @@ func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
 		t.Fatalf("expected >= 3 unchanged shards to hit L3 cache, got hits=%d", m3.CGUsCacheHit)
 	}
 
-	out3, err := exec.Command(outBin).CombinedOutput()
+	out3, err := runBuiltBinaryCombinedOutput(context.Background(), outBin)
 	if err != nil {
 		t.Fatalf("run updated sharded binary failed: %v\n%s", err, out3)
 	}

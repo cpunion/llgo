@@ -9,15 +9,21 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/testrun"
 )
 
 func runCommandOutput(t *testing.T, name string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(name, args...)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := testrun.RunWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(name, args...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("command %s %v failed: %v\nstdout:\n%s\nstderr:\n%s",
 			name, args, err, stdout.String(), stderr.String())
 	}

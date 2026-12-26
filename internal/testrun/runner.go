@@ -55,6 +55,12 @@ func (b *lockedBuffer) Bytes() []byte {
 	return slices.Clone(b.buf.Bytes())
 }
 
+func (b *lockedBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 type lockedWriter struct {
 	mu *sync.Mutex
 	w  io.Writer
@@ -244,23 +250,26 @@ func runSinglePackageTest(
 	var outBuf lockedBuffer
 	var outMu sync.Mutex
 
-	cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
-	cmd.Dir = tgt.dir
-	if stream && cfg.Test.Stdout != nil {
-		cmd.Stdout = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
-	} else {
-		cmd.Stdout = &outBuf
-	}
-	if stream && cfg.Test.Stderr != nil {
-		cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stderr})
-	} else if stream && cfg.Test.Stdout != nil {
-		cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
-	} else {
-		cmd.Stderr = &outBuf
-	}
-
-	start := time.Now()
-	runErr := cmd.Run()
+	var start time.Time
+	runErr := RunWithETXTBSYRetry(ctx, func() error {
+		outBuf.Reset()
+		cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
+		cmd.Dir = tgt.dir
+		if stream && cfg.Test.Stdout != nil {
+			cmd.Stdout = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
+		} else {
+			cmd.Stdout = &outBuf
+		}
+		if stream && cfg.Test.Stderr != nil {
+			cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stderr})
+		} else if stream && cfg.Test.Stdout != nil {
+			cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
+		} else {
+			cmd.Stderr = &outBuf
+		}
+		start = time.Now()
+		return cmd.Run()
+	})
 	dur := time.Since(start)
 	outBytes := outBuf.Bytes()
 

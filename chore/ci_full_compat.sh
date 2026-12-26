@@ -173,7 +173,7 @@ echo "==> [full-compat] Section 3: test/std + test/go + test/escape + coveragepr
   cd "$REPO_ROOT/test"
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_ABS" "${STD_AND_GO_PKGS[@]}"
 )
-# TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling and must not share CPU cores with concurrent package compiles.
+# TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
 T_MC="$(date +%s)"
 echo "==> [full-compat] solo package: ./go/multicore"
 (
