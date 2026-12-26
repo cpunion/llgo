@@ -21,7 +21,26 @@ type GoOptions struct {
 type NativeOptions struct {
 	Target     *target.Spec
 	LLVMConfig string // Explicit llvm-config path (overrides LLGO_LLVM_CONFIG / LLVM_CONFIG)
-	CacheDir   string
+	// Clang optionally anchors discovery on a specific clang executable when
+	// neither LLVMConfig nor LLGO_LLVM_CONFIG/LLVM_CONFIG is set. Symlinks on
+	// the clang binary itself are dereferenced via anchorDirForClang to locate
+	// its bin directory, and clang's upstream LLVM major version (plus Apple
+	// clang identity) is probed. Resolution selects that clang binary, accepts
+	// anchorDir siblings directly (including a sibling llvm-config without a
+	// major comparison, plus clang++ and linkers in anchorDir or the adopted
+	// llvm-config's bindir), accepts non-LLD custom Target.Linker names, native
+	// macOS ld64, and ELF-host system ld directly, and major-filters broader
+	// well-known/PATH fallbacks (llvm-config, clang++, and LLD-named linkers
+	// including ld.lld/lld-link/wasm-ld/ld64.lld even when named by
+	// Target.Linker) whenever clang reports an upstream LLVM major. Positively
+	// detected Apple clang skips llvm-config fallback while allowing unfiltered
+	// clang++/LLD fallbacks (recording "apple-clang-<ver> (<build>)" in
+	// LLVMVersion for cache fingerprinting); failed/unparseable clang probes
+	// stay sibling-only for auto-discovered llvm-config/clang++/LLD fallbacks,
+	// while explicit non-LLD Target.Linker, native macOS ld64, and ELF-host
+	// system ld still apply.
+	Clang    string
+	CacheDir string
 }
 
 // Options configures combined Go + Native toolchain discovery for full builds.
@@ -59,7 +78,7 @@ type NativeToolchain struct {
 	LLVMVersion string
 	Clang       string
 	ClangXX     string
-	Linker      string // ld64 | ld.lld | lld-link | wasm-ld
+	Linker      string // ld64 | ld.lld | lld-link | wasm-ld | ld | custom Target.Linker
 	SDKPath     string // Cached macOS SDK / Linux sysroot / Windows SDK
 	EspClang    string // Optional Layer-2 Xtensa handoff compiler
 	fingerprint [32]byte
