@@ -27,25 +27,26 @@ func (a asmArch) String() string {
 }
 
 type asmInst struct {
-	raw          string
-	op           string
-	operands     string
-	isBarrier    bool
-	isStrongAtom bool
-	isAnyAtom    bool
-	isDirectCall bool
-	isTailCall   bool
-	isIndirCall  bool
-	isJumpTable  bool
-	isTLVThunk   bool
-	isRet        bool
-	isCondBranch bool
-	isUncondBr   bool
-	isOSWake     bool
-	isOSWait     bool
-	isPopcount   bool
-	callee       string
-	branchTarget string
+	raw            string
+	op             string
+	operands       string
+	isBarrier      bool
+	isStrongAtom   bool
+	isAnyAtom      bool
+	isDirectCall   bool
+	isTailCall     bool
+	isIndirCall    bool
+	isRegIndirJump bool
+	isJumpTable    bool
+	isTLVThunk     bool
+	isRet          bool
+	isCondBranch   bool
+	isUncondBr     bool
+	isOSWake       bool
+	isOSWait       bool
+	isPopcount     bool
+	callee         string
+	branchTarget   string
 }
 
 type asmBlock struct {
@@ -244,38 +245,31 @@ func (idx *asmIndex) parseFunc(sym string) (*asmFunc, error) {
 		fn.blocks[cur].insts = append(fn.blocks[cur].insts, classifyAsmInst(code, arch, &pendingTLV))
 	}
 
-	// Mark LJTI-tainted jump-table branches BEFORE wiring final CFG edges so
-	// in.isJumpTable genuinely suppresses fall-through with no hidden reliance
-	// on br/jmp* setting isRet.
+	// Wire basic-block CFG edges once using explicit non-fallthrough flags
+	// (isRegIndirJump suppresses fall-through for both indirect tail-call and
+	// jump-table br/jmp* without overloading isRet), then clear isIndirCall on
+	// LJTI-tainted jump-table dispatches.
+	fn.wireCFGEdges()
 	fn.markJumpTableBranches()
-	succs := fn.computeBlockSuccs(false)
-	for i := range fn.blocks {
-		fn.blocks[i].succs = succs[i]
-	}
 	return fn, nil
 }
 
-func isRegIndirJump(in asmInst, arch asmArch) bool {
-	return (arch == asmArchARM64 && in.op == "br") ||
-		(arch == asmArchAMD64 && (in.op == "jmp" || in.op == "jmpq") && strings.HasPrefix(strings.TrimSpace(in.operands), "*"))
-}
-
-func (f *asmFunc) computeBlockSuccs(suppressRegIndirJump bool) [][]int {
-	succs := make([][]int, len(f.blocks))
+func (f *asmFunc) wireCFGEdges() {
 	for i := range f.blocks {
+		blk := &f.blocks[i]
 		fallsThrough := true
 		addSucc := func(dst int) {
-			if dst >= 0 && dst < len(f.blocks) && !slices.Contains(succs[i], dst) {
-				succs[i] = append(succs[i], dst)
+			if dst >= 0 && dst < len(f.blocks) && !slices.Contains(blk.succs, dst) {
+				blk.succs = append(blk.succs, dst)
 			}
 		}
-		for _, in := range f.blocks[i].insts {
+		for _, in := range blk.insts {
 			if in.branchTarget != "" {
 				if dst, ok := f.byLabel[in.branchTarget]; ok {
 					addSucc(dst)
 				}
 			}
-			if in.isUncondBr || in.isRet || in.isTailCall || in.isJumpTable || (suppressRegIndirJump && isRegIndirJump(in, f.arch)) {
+			if in.isUncondBr || in.isRet || in.isTailCall || in.isRegIndirJump {
 				fallsThrough = false
 			}
 		}
@@ -283,7 +277,6 @@ func (f *asmFunc) computeBlockSuccs(suppressRegIndirJump bool) [][]int {
 			addSucc(i + 1)
 		}
 	}
-	return succs
 }
 
 func classifyAsmInst(code string, arch asmArch, pendingTLV *bool) asmInst {
@@ -323,7 +316,7 @@ func classifyARM64Inst(in *asmInst, fields []string, pendingTLV *bool) {
 			in.isTLVThunk, *pendingTLV = true, false
 		}
 	case "br":
-		in.isIndirCall, in.isRet = true, true
+		in.isIndirCall, in.isRegIndirJump = true, true
 	case "b":
 		if len(fields) >= 2 {
 			if isLocalAsmLabel(fields[1]) {
@@ -389,7 +382,7 @@ func classifyAMD64Inst(in *asmInst, fields []string) {
 	case "jmp", "jmpq":
 		if len(fields) >= 2 {
 			if strings.HasPrefix(fields[1], "*") {
-				in.isIndirCall, in.isRet = true, true
+				in.isIndirCall, in.isRegIndirJump = true, true
 			} else if isLocalAsmLabel(fields[1]) {
 				in.isUncondBr, in.branchTarget = true, fields[1]
 			} else {
@@ -445,7 +438,7 @@ func anyTaintedReg(s string, arch asmArch, taint map[string]bool, skip string) b
 }
 
 func stepJTTaint(in asmInst, arch asmArch, taint map[string]bool) {
-	if in.isDirectCall || in.isIndirCall || in.isCondBranch || in.isUncondBr || in.isRet {
+	if in.isDirectCall || in.isIndirCall || in.isRegIndirJump || in.isCondBranch || in.isUncondBr || in.isRet {
 		return
 	}
 	hasLJTI := strings.Contains(in.raw, "LJTI")
@@ -483,7 +476,6 @@ func stepJTTaint(in asmInst, arch asmArch, taint map[string]bool) {
 
 func (f *asmFunc) markJumpTableBranches() {
 	n := len(f.blocks)
-	succs := f.computeBlockSuccs(true)
 	inTaint := make([]map[string]bool, n)
 	for i := range n {
 		inTaint[i] = make(map[string]bool)
@@ -495,7 +487,7 @@ func (f *asmFunc) markJumpTableBranches() {
 			for _, in := range f.blocks[i].insts {
 				stepJTTaint(in, f.arch, cur)
 			}
-			for _, succ := range succs[i] {
+			for _, succ := range f.blocks[i].succs {
 				for r := range cur {
 					if !inTaint[succ][r] {
 						inTaint[succ][r], changed = true, true
@@ -508,8 +500,8 @@ func (f *asmFunc) markJumpTableBranches() {
 		cur := maps.Clone(inTaint[i])
 		for k := range f.blocks[i].insts {
 			in := &f.blocks[i].insts[k]
-			if isRegIndirJump(*in, f.arch) && (strings.Contains(in.operands, "LJTI") || anyTaintedReg(in.operands, f.arch, cur, "")) {
-				in.isJumpTable, in.isIndirCall, in.isRet = true, false, false
+			if in.isRegIndirJump && (strings.Contains(in.operands, "LJTI") || anyTaintedReg(in.operands, f.arch, cur, "")) {
+				in.isJumpTable, in.isIndirCall = true, false
 			}
 			stepJTTaint(*in, f.arch, cur)
 		}
@@ -547,7 +539,7 @@ func (f *asmFunc) blockHasAnyCall(id int, names ...string) bool {
 	return f.blockHasInst(id, func(in asmInst) bool { return (in.isDirectCall || in.isTailCall) && slices.Contains(names, in.callee) })
 }
 func (f *asmFunc) blockEndsWithRet(id int) bool {
-	return f.blockHasInst(id, func(in asmInst) bool { return in.isRet && !in.isIndirCall })
+	return f.blockHasInst(id, func(in asmInst) bool { return in.isRet })
 }
 func (f *asmFunc) blockHasNonTLVIndirCall(id int) bool {
 	return f.blockHasInst(id, func(in asmInst) bool { return in.isIndirCall && !in.isTLVThunk })

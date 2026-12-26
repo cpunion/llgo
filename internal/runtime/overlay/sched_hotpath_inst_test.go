@@ -718,6 +718,7 @@ func TestSchedHotPathInstAnalyzerMutants(t *testing.T) {
 	armFind := "_runtime.rtFindRunnableFast:\n; %bb.0:\n\tbl\t_runtime.pRunqGet\n\tret\n; -- End function\n"
 	check("arm64_find_clean", "runtime.rtFindRunnableFast", asmArchARM64, armFind, "", findA)
 	check("arm64_find_wait", "runtime.rtFindRunnableFast", asmArchARM64, strings.Replace(armFind, "ret", "bl\t_runtime.osFutexWait\n\tret", 1), "osWaits=1", findA)
+	check("arm64_find_dmb", "runtime.rtFindRunnableFast", asmArchARM64, strings.Replace(armFind, "ret", "dmb\tish\n\tret", 1), "barriers=1", findA)
 	amdFind := "runtime.rtFindRunnableFast:\n# %bb.0:\n\tcallq\truntime.pRunqGet@PLT\n\tretq\n# -- End function\n"
 	check("amd64_find_clean", "runtime.rtFindRunnableFast", asmArchAMD64, amdFind, "", findA)
 	check("amd64_find_lock", "runtime.rtFindRunnableFast", asmArchAMD64, strings.Replace(amdFind, "retq", "lock\tcmpxchgl\t%ecx, (%rdi)\n\tretq", 1), "atomics=1", findA)

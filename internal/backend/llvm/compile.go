@@ -449,6 +449,9 @@ func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backen
 	if b == nil || b.clangPath == "" {
 		return "", "", errors.New("llvm: clang toolchain not found")
 	}
+	if b.closed.Load() {
+		return "", "", errors.New("llvm: backend is closed")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

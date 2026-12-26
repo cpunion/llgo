@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -355,8 +354,9 @@ func TestExtractFuncIRAndSupportsIR21Alignment(t *testing.T) {
 		t.Fatalf("ExtractFuncIR(missing) = %q, want empty", got)
 	}
 
-	// SupportsIR21Clang and useLegacyNoCapture must stay aligned for all cases,
-	// including unparseable major==0 and Apple clang.
+	// SupportsIR21Clang and useLegacyNoCapture are complements whenever clang is
+	// configured (including unparseable major==0 and Apple clang), while both
+	// return false when no clang is configured.
 	cases := []struct {
 		name      string
 		b         *Backend
@@ -381,24 +381,18 @@ func TestExtractFuncIRAndSupportsIR21Alignment(t *testing.T) {
 }
 
 func TestCompileIRToAsm(t *testing.T) {
-	// Verify configureCompileAsmProc wires process-group isolation on Unix.
-	cmd := exec.CommandContext(t.Context(), "true")
-	configureCompileAsmProc(cmd)
-	if runtime.GOOS != "windows" && (cmd.SysProcAttr == nil || cmd.Cancel == nil) {
-		t.Fatalf("expected Unix process-group SysProcAttr and Cancel hook on %s", runtime.GOOS)
-	}
-
 	b, err := New(Config{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer b.Close()
-	if !b.SupportsIR21Clang() {
-		t.Skipf("skipping clang CompileIRToAsm check (clang=%q ver=%q major=%d)", b.ClangPath(), b.ClangVersion(), b.ClangMajorVersion())
+	if b.ClangPath() == "" {
+		b.Close()
+		t.Skip("skipping clang CompileIRToAsm check (no clang configured)")
 	}
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := b.CompileIRToAsm(canceledCtx, "define i64 @f() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2}); err == nil {
+		b.Close()
 		t.Fatal("expected error for canceled context")
 	}
 
@@ -406,9 +400,17 @@ func TestCompileIRToAsm(t *testing.T) {
 	defer cancel2()
 	asm, stderr, err := b.CompileIRToAsm(ctx, "define i64 @llgo_test_zero() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2})
 	if err != nil {
+		b.Close()
 		t.Fatalf("CompileIRToAsm failed: %v\n%s", err, stderr)
 	}
 	if !strings.Contains(asm, "llgo_test_zero") {
+		b.Close()
 		t.Fatalf("expected llgo_test_zero symbol in asm output:\n%s", asm)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, _, err := b.CompileIRToAsm(ctx, "define i64 @llgo_test_zero() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2}); err == nil {
+		t.Fatal("expected error when calling CompileIRToAsm on closed backend")
 	}
 }

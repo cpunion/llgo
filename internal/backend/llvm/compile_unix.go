@@ -15,9 +15,12 @@ import (
 func configureCompileAsmProc(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
+		if cmd.Process == nil || cmd.ProcessState != nil || cmd.Process.Pid <= 0 {
+			return os.ErrProcessDone
 		}
+		// Killing by negative PGID bypasses os.Process's pidfd/reaped guard,
+		// leaving a small inherent PID-reuse race window if the child exited
+		// just before Cancel ran; ESRCH maps cleanly to os.ErrProcessDone.
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		if errors.Is(err, syscall.ESRCH) {
 			return os.ErrProcessDone

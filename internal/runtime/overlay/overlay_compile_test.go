@@ -51,22 +51,23 @@ var (
 	runtimeOverlayCGUCache = make(map[string]*runtimeOverlayCGUEntry)
 )
 
+func runtimeOverlayCacheKey(spec *target.Spec) string {
+	tags := slices.Clone(spec.BuildTags)
+	slices.Sort(tags)
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%t|%t|%q|%q|%q|%q|%q|%q|%q",
+		spec.GOOS, spec.GOARCH, spec.EffectiveTriple(),
+		spec.WordSize(), spec.PtrSize(), spec.IsBareMetal(), spec.IsWasm(),
+		spec.GC, spec.Scheduler, spec.WasmProfile, spec.WasmProvider,
+		spec.CPU, spec.Features, strings.Join(tags, ","))
+}
+
 // compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
-// CGU keyed on the resolved PackageSet hash, target ABI dimensions, and CPU /
-// feature flags. Callers MUST treat the returned *lir.CGU as shared read-only
-// state and must not mutate it.
+// CGU keyed on the target config fields (avoiding repeated overlay.Resolve
+// hashing on cache hits since the embedded overlay is immutable). Callers MUST
+// treat the returned *lir.CGU as shared read-only state and must not mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
-	ps, err := overlay.Resolve("runtime", overlay.Config{
-		Target:       spec,
-		GoMinor:      27,
-		Freestanding: true,
-	})
-	if err != nil {
-		t.Fatalf("Resolve(runtime): %v", err)
-	}
-	cacheKey := fmt.Sprintf("%x|%s|%d|%d|%q|%q",
-		ps.Hash, spec.EffectiveTriple(), spec.WordSize(), spec.PtrSize(), spec.CPU, spec.Features)
+	cacheKey := runtimeOverlayCacheKey(spec)
 
 	runtimeOverlayCGUMu.Lock()
 	if ent, ok := runtimeOverlayCGUCache[cacheKey]; ok {
@@ -99,7 +100,7 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 		close(ent.done)
 	}()
 
-	cgu, cerr = buildRuntimeOverlayCGU(spec, ps)
+	cgu, cerr = buildRuntimeOverlayCGU(spec)
 	completed = true
 	if cerr != nil {
 		t.Fatalf("%v", cerr)
@@ -107,7 +108,15 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	return cgu
 }
 
-func buildRuntimeOverlayCGU(spec *target.Spec, ps *overlay.PackageSet) (*lir.CGU, error) {
+func buildRuntimeOverlayCGU(spec *target.Spec) (*lir.CGU, error) {
+	ps, err := overlay.Resolve("runtime", overlay.Config{
+		Target:       spec,
+		GoMinor:      27,
+		Freestanding: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("Resolve(runtime): %w", err)
+	}
 	fset := token.NewFileSet()
 	astFiles := make([]*ast.File, 0, len(ps.Sources))
 	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
