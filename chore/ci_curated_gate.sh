@@ -148,7 +148,6 @@ CURATED_PKGS=(
   ./go/reflectmethod
   ./go/coro
   ./go/defersemantics
-  ./go/multicore
   ./go/reflectabi
   ./go/runtimeabi
   ./go/runtimehooks
@@ -164,6 +163,15 @@ echo "==> [gate] Stage 2: curated test/std + test/go + test/escape (${#CURATED_P
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
 )
 echo "==> [gate] Stage 2 passed ($(( $(date +%s) - T0 ))s)"
+
+# TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling and must not share CPU cores with concurrent package compiles.
+T0="$(date +%s)"
+echo "==> [gate] solo curated package: ./go/multicore"
+(
+  cd "$REPO_ROOT/test"
+  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./go/multicore
+)
+echo "==> [gate] ./go/multicore passed ($(( $(date +%s) - T0 ))s)"
 
 T0="$(date +%s)"
 echo "==> [gate] Stage 3: black-box CLI test/e2e/..."
