@@ -66,6 +66,7 @@ func loadRuntimeInitMeta(dc *DiskCache, metaKey [32]byte) (bool, bool) {
 func (d *Driver) buildRuntimeUnitCGU(
 	ps *overlay.PackageSet,
 	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
 	cfg build.Config,
 	gcProf gc.Profile,
 	coroMode coro.Mode,
@@ -112,6 +113,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 		Scope:        directive.ScopeRuntime,
 		GoWordSize:   spec.WordSize(),
 		PhysAddrSize: spec.PtrSize(),
+		TrimPath:     d.buildNodeTrimPath(cfg.TrimPath, nil, goTC),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
 		return nil, fmt.Errorf("dag: goir.BuildPackage pure-Go runtime: %w", err)
@@ -252,7 +254,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	// Coordinate concurrent drivers/processes sharing diskCache so only one
 	// builder runs the pure-Go runtime pipeline and compiles its shards.
 	if diskCache != nil {
-		unlock, lerr := lockFile(diskCache.lockPath(manifestKey))
+		unlock, lerr := diskCache.LockKey(manifestKey)
 		if lerr != nil {
 			return nil, false, fmt.Errorf("dag: lock runtime manifest %x: %w", manifestKey[:8], lerr)
 		}
@@ -264,7 +266,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 		}
 	}
 
-	cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, cfg, gcProf, coroMode)
+	cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, goTC, cfg, gcProf, coroMode)
 	if cerr != nil {
 		return nil, false, cerr
 	}

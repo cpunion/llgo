@@ -430,8 +430,9 @@ func (b *Backend) useLegacyNoCapture() bool {
 	return b != nil && b.clangPath != "" && !b.SupportsIR21Clang()
 }
 
-// CompileCGU validates cgu via cgu.Verify(), emits deterministic LLVM textual
-// IR, and compiles to object code (.o) and/or bitcode (.bc) as requested in opts.
+// CompileCGU validates cgu via cgu.VerifyForRead() (O(1) fast path when
+// cgu.IsFrozen() holds; full CGU.Verify() otherwise), emits deterministic LLVM
+// textual IR, and compiles to object code (.o) and/or bitcode (.bc) as requested.
 func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.CompileOutput, error) {
 	if b == nil {
 		return nil, errors.New("llvm: nil Backend")
@@ -442,11 +443,12 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	if cgu == nil {
 		return nil, errors.New("llvm: nil CGU")
 	}
-	if err := cgu.Verify(); err != nil {
+	fc, err := cgu.VerifyForRead()
+	if err != nil {
 		return nil, fmt.Errorf("llvm: CGU verification failed: %w", err)
 	}
 
-	rt, err := resolveTarget(opts.Target, cgu.AddrSize)
+	rt, err := resolveTarget(opts.Target, fc.AddrSize())
 	if err != nil {
 		return nil, err
 	}

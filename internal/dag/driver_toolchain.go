@@ -26,7 +26,7 @@ func (d *Driver) effectiveDiskCache(overrideDir string) (*DiskCache, error) {
 	if clean == "" || filepath.Clean(clean) == d.diskCache.Dir() {
 		return d.diskCache, nil
 	}
-	return OpenDiskCache(clean, DiskCacheOptions{Verify: d.diskCache.verify})
+	return OpenDiskCache(clean, DiskCacheOptions{Verify: d.diskCache.Verify()})
 }
 
 func (d *Driver) resolveTarget(explicit *target.Spec) (*target.Spec, error) {
@@ -369,6 +369,8 @@ func effectiveBuildDebugInfo(spec *target.Spec, cfg build.Config, ldSpec build.L
 // LineTablesOnly metadata is emitted even when user DWARF is omitted unless
 // pclnMode == build.PCLNNone, so codegen can harvest exact post-optimization
 // PC-to-line and inline-frame mappings and strip DWARF before writing objects.
+// When -trimpath is enabled, GoIR trims recorded source paths before they reach
+// .llgo_pcln and DWARF metadata.
 func makeLowerOptions(
 	spec *target.Spec,
 	goVersion string,

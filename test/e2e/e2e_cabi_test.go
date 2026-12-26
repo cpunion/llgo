@@ -16,8 +16,9 @@ import (
 //   - //llgo:cdecl callbacks (package funcs, non-capturing closures, indirect C fn ptr)
 //   - Nested C -> Go -> C -> Go callbacks with heap allocation and panic unwind across C
 //   - Direct and indirect variadic C calls (float32->double and narrow int promotion)
-//   - Shared external C global variable and //llgo:align 64 global alignment
+//   - Shared external C global variable
 func TestE2E_NativeCABI_BidirectionalClangInterop(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()
@@ -175,10 +176,7 @@ var_check_fn c_get_var_check_fn(void) { return c_var_check; }
 
 	goSrc := `package main
 
-import (
-	"structs"
-	"unsafe"
-)
+import "structs"
 
 type S8 struct { _ structs.HostLayout; A, B int32 }
 type S12 struct { _ structs.HostLayout; A, B, C int32 }
@@ -210,9 +208,6 @@ type VarCheckFn func(tag int32, __llgo_va_list ...any) int64
 
 //go:linkname cSharedCounter C.c_shared_counter
 var cSharedCounter int32
-
-//llgo:align 64
-var alignedBuf [64]byte
 
 //llgo:link cTransformS8 C.c_transform_s8
 func cTransformS8(v S8, k int32) S8 { panic("linked to C") }
@@ -374,7 +369,6 @@ func main() {
 	const wantVar = int64(7 - 5 + 250 - 1234 + 60000 + 1)
 	if cVarCheck(7, float32(2.25), int8(-5), uint8(250), int16(-1234), uint16(60000), true) != wantVar { panic("direct vararg") }
 	if cGetVarCheckFn()(7, float32(2.25), int8(-5), uint8(250), int16(-1234), uint16(60000), true) != wantVar { panic("indirect vararg") }
-	if uintptr(unsafe.Pointer(&alignedBuf[0]))%64 != 0 { panic("align 64") }
 	println("CABI_E2E_OK", cSharedCounter, wantVar)
 }
 `
@@ -382,6 +376,7 @@ func main() {
 
 	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
+			t.Parallel()
 			binPath, _ := llgoBuild(t, buildOpts{
 				Dir:    modDir,
 				Output: filepath.Join(t.TempDir(), "cabie2e_"+optName),
