@@ -33,13 +33,24 @@ type cachedNativeProbe struct {
 	EspClang            string           `json:"esp_clang"`
 	BinDir              string           `json:"bin_dir,omitempty"`
 	AnchorClangMajor    string           `json:"anchor_clang_major,omitempty"`
+	AnchorIsApple       bool             `json:"anchor_is_apple,omitempty"`
 	Stats               []cachedToolStat `json:"stats"`
 	RejectedLLVMConfigs []cachedToolStat `json:"rejected_llvm_configs,omitempty"`
 	RejectedClangXXs    []cachedToolStat `json:"rejected_clangxxs,omitempty"`
 	RejectedLinkers     []cachedToolStat `json:"rejected_linkers,omitempty"`
 }
 
-const nativeProbeCacheVersion = 3
+const nativeProbeCacheVersion = 4
+
+var supportedLLVMMajors = []string{"23", "22", "21", "20", "19"}
+
+func versionedToolNames(name string) []string {
+	out := make([]string, 0, len(supportedLLVMMajors)+1)
+	for _, major := range supportedLLVMMajors {
+		out = append(out, name+"-"+major)
+	}
+	return append(out, name)
+}
 
 func nativeProbeCachePath(opts NativeOptions) string {
 	if strings.TrimSpace(opts.CacheDir) == "" {
@@ -91,28 +102,23 @@ func loadCachedNativeProbe(path string, useClangAnchor bool, spec *target.Spec) 
 	if useClangAnchor {
 		anchorDir := anchorDirForClang(rec.Clang)
 		major := rec.AnchorClangMajor
-		// Revalidate higher-priority llvm-config, clang++, and linker candidate
-		// prefixes ahead of the selected tools (or all candidates when none was
-		// adopted) so newly installed or repaired higher-priority tools
-		// invalidate immediately while unchanged rejected candidates stay warm
-		// hits with zero subprocesses.
-		curCands := anchoredLLVMConfigCandidates(anchorDir, major)
-		if !cachedPrefixMatches(rec.RejectedLLVMConfigs, curCands, rec.LLVMConfig) {
-			return nil, false
-		}
+		isApple := rec.AnchorIsApple
 		binDir := rec.BinDir
 		if binDir == "" {
 			binDir = anchorDir
 		}
-		curCXXCands := anchoredClangXXCandidates(anchorDir, binDir, major)
-		if !cachedPrefixMatches(rec.RejectedClangXXs, curCXXCands, rec.ClangXX) {
+		// Fast-path sibling checks avoid well-known directory scans and PATH
+		// LookPath calls when the cached tool is already the highest-priority
+		// sibling with an empty rejected prefix. Otherwise revalidate the full
+		// ordered prefix against the recorded stat snapshots.
+		if !anchoredLLVMConfigPrefixValid(anchorDir, major, rec.LLVMConfig, rec.RejectedLLVMConfigs) {
 			return nil, false
 		}
-		if !usesNativeDarwinLD64(spec) {
-			curLinkerCands := anchoredLinkerCandidates(anchorDir, binDir, major, spec)
-			if !cachedPrefixMatches(rec.RejectedLinkers, curLinkerCands, rec.Linker) {
-				return nil, false
-			}
+		if !anchoredClangXXPrefixValid(anchorDir, binDir, major, isApple, rec.ClangXX, rec.RejectedClangXXs) {
+			return nil, false
+		}
+		if !usesNativeDarwinLD64(spec) && !anchoredLinkerPrefixValid(anchorDir, binDir, major, isApple, spec, rec.Linker, rec.RejectedLinkers) {
+			return nil, false
 		}
 	}
 	for _, st := range rec.Stats {
@@ -133,7 +139,7 @@ func loadCachedNativeProbe(path string, useClangAnchor bool, spec *target.Spec) 
 	return nt, true
 }
 
-func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClangMajor string, rejectedLLVMConfigs, rejectedClangXXs, rejectedLinkers []string) {
+func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClangMajor string, anchorIsApple bool, rejectedLLVMConfigs, rejectedClangXXs, rejectedLinkers []string) {
 	if path == "" || nt == nil {
 		return
 	}
@@ -171,6 +177,7 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClang
 		EspClang:            nt.EspClang,
 		BinDir:              binDir,
 		AnchorClangMajor:    anchorClangMajor,
+		AnchorIsApple:       anchorIsApple,
 		Stats:               stats,
 		RejectedLLVMConfigs: rejectedStats,
 		RejectedClangXXs:    rejectedCXXStats,
@@ -211,13 +218,18 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClang
 //  1. Explicit opts.LLVMConfig, then LLGO_LLVM_CONFIG / LLVM_CONFIG env vars.
 //  2. When none of those are set and opts.Clang is non-empty, anchor discovery
 //     on the dereferenced clang bin directory (probing clang's upstream LLVM
-//     major, empty for Apple clang): select that clang binary, prefer anchorDir
-//     siblings (plus matched-llvm-config bindir siblings for clang++ and linkers;
-//     siblings, custom Target.Linker, native macOS ld64, and ELF-host system ld
-//     are accepted directly), and major-filter broader well-known/PATH fallbacks
-//     whenever clang reports an upstream LLVM major (with unknown major,
-//     llvm-config fallback is skipped while clang++ and LLD linker fallbacks
-//     remain available; non-ELF hosts never fall back to host ld for ELF targets).
+//     major and Apple-clang identity): select that clang binary, accept
+//     anchorDir siblings directly (including a sibling llvm-config on --version
+//     success without a major check, plus clang++ and linkers in anchorDir or
+//     the adopted llvm-config's bindir), accept non-LLD custom Target.Linker
+//     names, native macOS ld64, and ELF-host system ld directly, and
+//     major-filter broader well-known/PATH fallbacks (llvm-config, clang++, and
+//     LLD-named linkers including ld.lld/lld-link/wasm-ld/ld64.lld even when
+//     named via Target.Linker) whenever clang reports an upstream LLVM major.
+//     Positively detected Apple clang skips llvm-config fallback while allowing
+//     unfiltered clang++/LLD fallbacks; unparseable/failed clang version probes
+//     remain sibling-only, and non-ELF hosts never fall back to host ld for ELF
+//     targets.
 //  3. Well-known LLVM prefixes (/usr/lib/llvm-*, Homebrew, Windows LLVM) and PATH.
 //
 // When opts.CacheDir is set, discovered tool paths and versions are cached on
@@ -242,6 +254,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		llvmVersion         string
 		anchorDir           string
 		anchorClangMajor    string
+		anchorIsApple       bool
 		binDir              string
 		clang               string
 		clangXX             string
@@ -259,8 +272,9 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		clang = resolvedClang
 		anchorDir = anchorDirForClang(resolvedClang)
 		binDir = anchorDir
-		clangVer, clangMajor := probeClangLLVMVersion(resolvedClang)
+		clangVer, clangMajor, isApple := probeClangLLVMVersion(resolvedClang)
 		anchorClangMajor = clangMajor
+		anchorIsApple = isApple
 		siblingCfg, hasSibling := checkExecutable(filepath.Join(anchorDir, withExe("llvm-config")))
 		if hasSibling {
 			if ver, verErr := runTrimmed(siblingCfg, "--version"); verErr == nil && ver != "" {
@@ -296,8 +310,8 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 				rejectedLLVMConfigs = cands
 			}
 		}
-		clangXX, rejectedClangXXs = resolveAnchoredClangXX(anchorDir, binDir, anchorClangMajor)
-		linker, rejectedLinkers = resolveAnchoredLinker(anchorDir, binDir, anchorClangMajor, opts.Target)
+		clangXX, rejectedClangXXs = resolveAnchoredClangXX(anchorDir, binDir, anchorClangMajor, anchorIsApple)
+		linker, rejectedLinkers = resolveAnchoredLinker(anchorDir, binDir, anchorClangMajor, anchorIsApple, opts.Target)
 	} else {
 		llvmConfig, err = findLLVMConfig(opts.LLVMConfig)
 		if err != nil {
@@ -340,7 +354,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		EspClang:    espClang,
 	}
 	nt.fingerprint = fingerprintNativeToolchain(nt, opts.Target)
-	saveCachedNativeProbe(cachePath, nt, binDir, anchorClangMajor, rejectedLLVMConfigs, rejectedClangXXs, rejectedLinkers)
+	saveCachedNativeProbe(cachePath, nt, binDir, anchorClangMajor, anchorIsApple, rejectedLLVMConfigs, rejectedClangXXs, rejectedLinkers)
 	return nt, nil
 }
 
@@ -366,7 +380,7 @@ func findLLVMConfig(explicit string) (string, error) {
 			return p, nil
 		}
 	}
-	for _, name := range []string{"llvm-config-23", "llvm-config-22", "llvm-config-21", "llvm-config-20", "llvm-config-19", "llvm-config"} {
+	for _, name := range versionedToolNames("llvm-config") {
 		if p, err := exec.LookPath(name); err == nil {
 			return p, nil
 		}
@@ -386,7 +400,7 @@ func findNativeTool(binDir, name string) string {
 			return p
 		}
 	}
-	for _, v := range []string{name + "-23", name + "-22", name + "-21", name + "-20", name + "-19", name} {
+	for _, v := range versionedToolNames(name) {
 		if p, err := exec.LookPath(v); err == nil {
 			return p
 		}
@@ -537,7 +551,7 @@ func wellKnownLLVMToolPathsForOS(goos, name string, getenv func(string) string) 
 		}
 
 	case "darwin":
-		for _, ver := range []string{"23", "22", "21", "20", "19"} {
+		for _, ver := range supportedLLVMMajors {
 			addUnique(joinOSPath(goos, "/opt/homebrew/opt/llvm@"+ver, "bin", exe))
 			addUnique(joinOSPath(goos, "/opt/homebrew/opt/lld@"+ver, "bin", exe))
 			addUnique(joinOSPath(goos, "/usr/local/opt/llvm@"+ver, "bin", exe))
@@ -549,7 +563,7 @@ func wellKnownLLVMToolPathsForOS(goos, name string, getenv func(string) string) 
 		addUnique(joinOSPath(goos, "/usr/local/opt/lld", "bin", exe))
 
 	default:
-		for _, ver := range []string{"23", "22", "21", "20", "19"} {
+		for _, ver := range supportedLLVMMajors {
 			addUnique(joinOSPath(goos, "/usr/lib/llvm-"+ver, "bin", exe))
 			addUnique(joinOSPath(goos, "/usr/local/opt/llvm@"+ver, "bin", exe))
 		}

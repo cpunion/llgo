@@ -577,7 +577,7 @@ func TestResolveNativeAppleClangPathFallbacksAndCrossELFGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", appleDir+string(os.PathListSeparator)+ldOnlyDir)
-	if got, _ := resolveAnchoredLinkerForHost("darwin", appleDir, appleDir, "", linuxSpec); got != "" {
+	if got, _ := resolveAnchoredLinkerForHost("darwin", appleDir, appleDir, "", true, linuxSpec); got != "" {
 		t.Fatalf("darwin host cross-ELF unexpectedly selected host ld: %q", got)
 	}
 
@@ -612,5 +612,40 @@ func TestResolveNativeAppleClangPathFallbacksAndCrossELFGuard(t *testing.T) {
 	}
 	if ntMixed.Linker != filepath.Join(anchorHasLD, "wasm-ld") || ntMixed.ClangXX != filepath.Join(llvm23Dir, "clang++") {
 		t.Fatalf("mixed anchor/bindir = (linker=%q clang++=%q), want anchor wasm-ld + bindir clang++", ntMixed.Linker, ntMixed.ClangXX)
+	}
+
+	// 4. Failed/unparseable clang version probe (not Apple clang) stays sibling-only
+	//    and must NOT fall back to unfiltered PATH wasm-ld or clang++.
+	brokenDir := filepath.Join(t.TempDir(), "broken-clang")
+	if err := os.MkdirAll(brokenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brokenClang := filepath.Join(brokenDir, "clang")
+	if err := os.WriteFile(brokenClang, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", brokenDir+string(os.PathListSeparator)+pathDir)
+	if nt, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: brokenClang}); err == nil {
+		t.Fatalf("broken clang probe must stay sibling-only and reject PATH wasm-ld, got %+v", nt)
+	}
+
+	// 5. Warm-cache fast path validates highest-priority siblings directly without
+	//    enumerating well-known or PATH fallbacks, and invalidates when a higher
+	//    priority anchorDir sibling appears.
+	t.Setenv("PATH", "")
+	if !anchoredClangXXPrefixValid(llvm23Dir, llvm23Dir, "", true, filepath.Join(llvm23Dir, "clang++"), nil) {
+		t.Fatal("expected fast-path hit for anchorDir clang++ sibling")
+	}
+	if !anchoredClangXXPrefixValid(anchorHasLD, llvm23Dir, "23", false, filepath.Join(llvm23Dir, "clang++"), nil) {
+		t.Fatal("expected fast-path hit for binDir clang++ sibling when anchorDir has none")
+	}
+	if !anchoredLinkerPrefixValidForHost("darwin", anchorHasLD, llvm23Dir, "", true, wasmSpec, filepath.Join(anchorHasLD, "wasm-ld"), nil) {
+		t.Fatal("expected fast-path hit for anchorDir wasm-ld sibling")
+	}
+	if err := os.WriteFile(filepath.Join(anchorHasLD, "clang++"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if anchoredClangXXPrefixValid(anchorHasLD, llvm23Dir, "23", false, filepath.Join(llvm23Dir, "clang++"), nil) {
+		t.Fatal("expected cache invalidation after anchorDir clang++ appeared ahead of binDir sibling")
 	}
 }

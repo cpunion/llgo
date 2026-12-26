@@ -23,25 +23,25 @@ func anchorDirForClang(clangPath string) string {
 	return dir
 }
 
-func probeClangLLVMVersion(clangPath string) (version, major string) {
+func probeClangLLVMVersion(clangPath string) (version, major string, isApple bool) {
 	if out, err := runTrimmed(clangPath, "--version"); err == nil && out != "" {
 		firstLine := out
 		if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
 			firstLine = firstLine[:i]
 		}
 		if strings.Contains(firstLine, "Apple ") {
-			return "", ""
+			return "", "", true
 		}
 		if v := parseClangVersionToken(firstLine); v != "" {
-			return v, versionMajor(v)
+			return v, versionMajor(v), false
 		}
 	}
 	if out, err := runTrimmed(clangPath, "-dumpversion"); err == nil && out != "" {
 		if m := versionMajor(out); m != "" {
-			return out, m
+			return out, m, false
 		}
 	}
-	return "", ""
+	return "", "", false
 }
 
 func parseClangVersionToken(line string) string {
@@ -143,10 +143,11 @@ func anchoredLLVMConfigCandidates(anchorDir, clangMajor string) []string {
 
 // anchoredClangXXCandidates returns the exact ordered, deduplicated list of
 // existing clang++ executables considered by clang-anchored discovery:
-// anchorDir sibling first, then binDir sibling (from a matched llvm-config),
-// then major-compatible well-known prefixes and PATH entries (or all
-// well-known/PATH fallbacks when clangMajor is unknown, such as Apple clang).
-func anchoredClangXXCandidates(anchorDir, binDir, clangMajor string) []string {
+// anchorDir sibling first, then binDir sibling (from an adopted llvm-config),
+// then major-compatible well-known prefixes and PATH entries when clangMajor is
+// known, or unfiltered well-known/PATH fallbacks only for positively detected
+// Apple clang. Failed/unparseable clang probes stay restricted to siblings.
+func anchoredClangXXCandidates(anchorDir, binDir, clangMajor string, isApple bool) []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(cand string) {
@@ -163,6 +164,9 @@ func anchoredClangXXCandidates(anchorDir, binDir, clangMajor string) []string {
 	if binDir != "" && binDir != anchorDir {
 		add(filepath.Join(binDir, withExe("clang++")))
 	}
+	if clangMajor == "" && !isApple {
+		return out
+	}
 	for _, cand := range wellKnownLLVMToolPaths("clang++") {
 		if clangMajor != "" && !wellKnownPathMatchesMajor(cand, clangMajor) {
 			continue
@@ -173,7 +177,7 @@ func anchoredClangXXCandidates(anchorDir, binDir, clangMajor string) []string {
 	if clangMajor != "" {
 		pathNames = []string{"clang++-" + clangMajor, "clang++"}
 	} else {
-		pathNames = []string{"clang++-23", "clang++-22", "clang++-21", "clang++-20", "clang++-19", "clang++"}
+		pathNames = versionedToolNames("clang++")
 	}
 	for _, name := range pathNames {
 		if p, err := exec.LookPath(name); err == nil {
@@ -184,12 +188,13 @@ func anchoredClangXXCandidates(anchorDir, binDir, clangMajor string) []string {
 }
 
 // resolveAnchoredClangXX selects the highest-priority clang++ matching the
-// anchored clang toolchain (accepting anchorDir and matched-llvm-config binDir
+// anchored clang toolchain (accepting anchorDir and adopted-llvm-config binDir
 // siblings directly, requiring a major match on broader fallbacks when
-// clangMajor is known, and falling back unfiltered when clangMajor is unknown)
-// and returns the prefix of rejected higher-priority candidates.
-func resolveAnchoredClangXX(anchorDir, binDir, clangMajor string) (selected string, rejected []string) {
-	cands := anchoredClangXXCandidates(anchorDir, binDir, clangMajor)
+// clangMajor is known, falling back unfiltered only for positively detected
+// Apple clang, and staying sibling-only when clang probing failed) and returns
+// the prefix of rejected higher-priority candidates.
+func resolveAnchoredClangXX(anchorDir, binDir, clangMajor string, isApple bool) (selected string, rejected []string) {
+	cands := anchoredClangXXCandidates(anchorDir, binDir, clangMajor, isApple)
 	anchorSibling := findToolInDir(anchorDir, "clang++")
 	binSibling := ""
 	if binDir != "" && binDir != anchorDir {
@@ -199,11 +204,13 @@ func resolveAnchoredClangXX(anchorDir, binDir, clangMajor string) (selected stri
 		if (anchorSibling != "" && cand == anchorSibling) || (binSibling != "" && cand == binSibling) {
 			return cand, cands[:i]
 		}
-		if clangMajor == "" {
+		if isApple && clangMajor == "" {
 			return cand, cands[:i]
 		}
-		if _, m := probeClangLLVMVersion(cand); m == clangMajor {
-			return cand, cands[:i]
+		if clangMajor != "" {
+			if _, m, _ := probeClangLLVMVersion(cand); m == clangMajor {
+				return cand, cands[:i]
+			}
 		}
 	}
 	return "", cands
@@ -294,10 +301,6 @@ func hostSupportsSystemELFLD(hostOS string) bool {
 	return hostOS != "darwin" && hostOS != "windows"
 }
 
-func anchoredLinkerToolNames(spec *target.Spec) (lldNames []string, customName string, allowSystemLD bool) {
-	return anchoredLinkerToolNamesForHost(runtime.GOOS, spec)
-}
-
 func anchoredLinkerToolNamesForHost(hostOS string, spec *target.Spec) (lldNames []string, customName string, allowSystemLD bool) {
 	if spec != nil && spec.Linker != "" {
 		if isLLDToolName(spec.Linker) {
@@ -317,18 +320,71 @@ func anchoredLinkerToolNamesForHost(hostOS string, spec *target.Spec) (lldNames 
 	return []string{"ld.lld"}, "", hostSupportsSystemELFLD(hostOS)
 }
 
-// anchoredLinkerCandidates returns the exact ordered, deduplicated list of
-// existing linker executables considered by clang-anchored discovery:
-// anchorDir siblings first, then matched-llvm-config binDir siblings, then
-// major-compatible well-known prefixes and PATH entries (or unfiltered
-// well-known/PATH fallbacks when clangMajor is unknown, such as Apple clang),
-// plus system ld on ELF hosts. Both cold discovery and warm-cache revalidation
-// share this list.
-func anchoredLinkerCandidates(anchorDir, binDir, clangMajor string, spec *target.Spec) []string {
-	return anchoredLinkerCandidatesForHost(runtime.GOOS, anchorDir, binDir, clangMajor, spec)
+func anchoredLLVMConfigPrefixValid(anchorDir, clangMajor, selected string, recorded []cachedToolStat) bool {
+	if len(recorded) == 0 && selected != "" && findToolInDir(anchorDir, "llvm-config") == selected {
+		return true
+	}
+	return cachedPrefixMatches(recorded, anchoredLLVMConfigCandidates(anchorDir, clangMajor), selected)
 }
 
-func anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor string, spec *target.Spec) []string {
+func anchoredClangXXPrefixValid(anchorDir, binDir, clangMajor string, isApple bool, selected string, recorded []cachedToolStat) bool {
+	if len(recorded) == 0 && selected != "" {
+		if anchorSib := findToolInDir(anchorDir, "clang++"); anchorSib == selected {
+			return true
+		} else if anchorSib == "" && binDir != "" && binDir != anchorDir && findToolInDir(binDir, "clang++") == selected {
+			return true
+		}
+	}
+	return cachedPrefixMatches(recorded, anchoredClangXXCandidates(anchorDir, binDir, clangMajor, isApple), selected)
+}
+
+func anchoredLinkerSiblingCandidatesForHost(hostOS, anchorDir, binDir string, spec *target.Spec) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	lldNames, customName, _ := anchoredLinkerToolNamesForHost(hostOS, spec)
+	names := lldNames
+	if customName != "" {
+		names = []string{customName}
+	}
+	for _, name := range names {
+		add(findToolInDir(anchorDir, name))
+	}
+	if binDir != "" && binDir != anchorDir {
+		for _, name := range names {
+			add(findToolInDir(binDir, name))
+		}
+	}
+	return out
+}
+
+func anchoredLinkerPrefixValid(anchorDir, binDir, clangMajor string, isApple bool, spec *target.Spec, selected string, recorded []cachedToolStat) bool {
+	return anchoredLinkerPrefixValidForHost(runtime.GOOS, anchorDir, binDir, clangMajor, isApple, spec, selected, recorded)
+}
+
+func anchoredLinkerPrefixValidForHost(hostOS, anchorDir, binDir, clangMajor string, isApple bool, spec *target.Spec, selected string, recorded []cachedToolStat) bool {
+	if len(recorded) == 0 && selected != "" {
+		if sibs := anchoredLinkerSiblingCandidatesForHost(hostOS, anchorDir, binDir, spec); len(sibs) > 0 && sibs[0] == selected {
+			return true
+		}
+	}
+	return cachedPrefixMatches(recorded, anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor, isApple, spec), selected)
+}
+
+// anchoredLinkerCandidatesForHost returns the exact ordered, deduplicated list
+// of existing linker executables considered by clang-anchored discovery:
+// anchorDir siblings first, then adopted-llvm-config binDir siblings, then
+// major-compatible well-known prefixes and PATH entries (or unfiltered
+// well-known/PATH fallbacks only for positively detected Apple clang), plus
+// system ld on ELF hosts. Both cold discovery and warm-cache revalidation share
+// this list.
+func anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor string, isApple bool, spec *target.Spec) []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(cand string) {
@@ -365,22 +421,24 @@ func anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor strin
 			add(filepath.Join(binDir, withExe(name)))
 		}
 	}
-	for _, name := range lldNames {
-		for _, cand := range wellKnownLLVMToolPaths(name) {
-			if clangMajor != "" && !wellKnownPathMatchesMajor(cand, clangMajor) {
-				continue
+	if clangMajor != "" || isApple {
+		for _, name := range lldNames {
+			for _, cand := range wellKnownLLVMToolPaths(name) {
+				if clangMajor != "" && !wellKnownPathMatchesMajor(cand, clangMajor) {
+					continue
+				}
+				add(cand)
 			}
-			add(cand)
-		}
-		var pathNames []string
-		if clangMajor != "" {
-			pathNames = []string{name + "-" + clangMajor, name}
-		} else {
-			pathNames = []string{name + "-23", name + "-22", name + "-21", name + "-20", name + "-19", name}
-		}
-		for _, pn := range pathNames {
-			if p, err := exec.LookPath(pn); err == nil {
-				add(p)
+			var pathNames []string
+			if clangMajor != "" {
+				pathNames = []string{name + "-" + clangMajor, name}
+			} else {
+				pathNames = versionedToolNames(name)
+			}
+			for _, pn := range pathNames {
+				if p, err := exec.LookPath(pn); err == nil {
+					add(p)
+				}
 			}
 		}
 	}
@@ -394,15 +452,16 @@ func anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor strin
 
 // resolveAnchoredLinker resolves the highest-priority linker matching the
 // anchored clang toolchain (native ld64 on macOS host for Darwin targets;
-// otherwise anchorDir and matched-llvm-config binDir siblings directly,
-// major-verified LLD fallbacks when clangMajor is known or unfiltered LLD
-// fallbacks when unknown, and system ld on ELF hosts) and returns the prefix
-// of rejected higher-priority candidates.
-func resolveAnchoredLinker(anchorDir, binDir, clangMajor string, spec *target.Spec) (selected string, rejected []string) {
-	return resolveAnchoredLinkerForHost(runtime.GOOS, anchorDir, binDir, clangMajor, spec)
+// otherwise anchorDir and adopted-llvm-config binDir siblings directly,
+// major-verified LLD fallbacks when clangMajor is known, unfiltered LLD
+// fallbacks only for positively detected Apple clang, sibling-only when clang
+// probing failed, and system ld on ELF hosts) and returns the prefix of
+// rejected higher-priority candidates.
+func resolveAnchoredLinker(anchorDir, binDir, clangMajor string, isApple bool, spec *target.Spec) (selected string, rejected []string) {
+	return resolveAnchoredLinkerForHost(runtime.GOOS, anchorDir, binDir, clangMajor, isApple, spec)
 }
 
-func resolveAnchoredLinkerForHost(hostOS, anchorDir, binDir, clangMajor string, spec *target.Spec) (selected string, rejected []string) {
+func resolveAnchoredLinkerForHost(hostOS, anchorDir, binDir, clangMajor string, isApple bool, spec *target.Spec) (selected string, rejected []string) {
 	if hostOS == "darwin" && (spec == nil || (spec.Linker == "" && spec.IsDarwin())) {
 		if out, err := runTrimmed("xcrun", "-find", "ld"); err == nil && out != "" {
 			return out, nil
@@ -413,7 +472,7 @@ func resolveAnchoredLinkerForHost(hostOS, anchorDir, binDir, clangMajor string, 
 		return "", nil
 	}
 	lldNames, customName, allowSystemLD := anchoredLinkerToolNamesForHost(hostOS, spec)
-	cands := anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor, spec)
+	cands := anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor, isApple, spec)
 	if customName != "" {
 		if len(cands) > 0 {
 			return cands[0], nil
@@ -446,10 +505,10 @@ func resolveAnchoredLinkerForHost(hostOS, anchorDir, binDir, clangMajor string, 
 		if sysLD != "" && cand == sysLD {
 			return cand, cands[:i]
 		}
-		if clangMajor == "" {
+		if isApple && clangMajor == "" {
 			return cand, cands[:i]
 		}
-		if probeLLDMajorVersion(cand) == clangMajor {
+		if clangMajor != "" && probeLLDMajorVersion(cand) == clangMajor {
 			return cand, cands[:i]
 		}
 	}

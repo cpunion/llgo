@@ -24,14 +24,17 @@ type NativeOptions struct {
 	// Clang optionally anchors discovery on a specific clang executable when
 	// neither LLVMConfig nor LLGO_LLVM_CONFIG/LLVM_CONFIG is set. Symlinks on
 	// the clang binary itself are dereferenced via anchorDirForClang to locate
-	// its bin directory, and clang's upstream LLVM major version is probed
-	// (empty for Apple clang). Resolution selects that clang binary, checks
-	// anchorDir siblings first (plus matched-llvm-config bindir siblings for
-	// clang++ and linkers, without version-gating siblings, custom Target.Linker,
-	// native macOS ld64, or ELF-host system ld), and applies major-version
-	// filtering to broader well-known/PATH fallbacks when clang reports an
-	// upstream LLVM major (when the major is unknown, llvm-config fallback is
-	// skipped while clang++ and LLD linker fallbacks proceed unfiltered).
+	// its bin directory, and clang's upstream LLVM major version (plus Apple
+	// clang identity) is probed. Resolution selects that clang binary, accepts
+	// anchorDir siblings directly (including a sibling llvm-config without a
+	// major comparison, plus clang++ and linkers in anchorDir or the adopted
+	// llvm-config's bindir), accepts non-LLD custom Target.Linker names, native
+	// macOS ld64, and ELF-host system ld directly, and major-filters broader
+	// well-known/PATH fallbacks (llvm-config, clang++, and LLD-named linkers
+	// including ld.lld/lld-link/wasm-ld/ld64.lld even when named by
+	// Target.Linker) whenever clang reports an upstream LLVM major. Positively
+	// detected Apple clang skips llvm-config fallback while allowing unfiltered
+	// clang++/LLD fallbacks; failed/unparseable clang probes stay sibling-only.
 	Clang    string
 	CacheDir string
 }
