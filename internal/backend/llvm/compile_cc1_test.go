@@ -385,14 +385,13 @@ func TestCompileIRToAsm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = b.Close() })
 	if b.ClangPath() == "" {
-		b.Close()
-		t.Skip("skipping clang CompileIRToAsm check (no clang configured)")
+		t.Skip("skipping clang CompileIRToAsm check (no clang found)")
 	}
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := b.CompileIRToAsm(canceledCtx, "define i64 @f() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2}); err == nil {
-		b.Close()
 		t.Fatal("expected error for canceled context")
 	}
 
@@ -400,11 +399,9 @@ func TestCompileIRToAsm(t *testing.T) {
 	defer cancel2()
 	asm, stderr, err := b.CompileIRToAsm(ctx, "define i64 @llgo_test_zero() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2})
 	if err != nil {
-		b.Close()
 		t.Fatalf("CompileIRToAsm failed: %v\n%s", err, stderr)
 	}
 	if !strings.Contains(asm, "llgo_test_zero") {
-		b.Close()
 		t.Fatalf("expected llgo_test_zero symbol in asm output:\n%s", asm)
 	}
 	if err := b.Close(); err != nil {

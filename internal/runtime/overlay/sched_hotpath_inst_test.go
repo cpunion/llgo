@@ -522,6 +522,19 @@ func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 	return tlabInsts, errs
 }
 
+func clangAsmTimeoutContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	const defaultTimeout = 3 * time.Minute
+	const headroom = 15 * time.Second
+	if dl, ok := t.Deadline(); ok {
+		if rem := time.Until(dl) - headroom; rem > 0 {
+			return context.WithTimeout(t.Context(), rem)
+		}
+		return context.WithDeadline(t.Context(), dl)
+	}
+	return context.WithTimeout(t.Context(), defaultTimeout)
+}
+
 // TestSchedHotPathInstructions locks down the LIR, LLVM IR, and real clang
 // -O2 -S machine instructions of LLGo's core scheduler and TLAB allocator hot
 // paths on darwin/arm64 (arm64-apple-macosx) and linux/amd64
@@ -557,7 +570,7 @@ func TestSchedHotPathInstructions(t *testing.T) {
 					tc.triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion())
 			}
 
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			ctx, cancel := clangAsmTimeoutContext(t)
 			defer cancel()
 			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
 			if err != nil {

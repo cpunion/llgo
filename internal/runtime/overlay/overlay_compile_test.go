@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -47,8 +48,9 @@ type runtimeOverlayCGUEntry struct {
 }
 
 var (
-	runtimeOverlayCGUMu    sync.Mutex
-	runtimeOverlayCGUCache = make(map[string]*runtimeOverlayCGUEntry)
+	runtimeOverlayCGUMu       sync.Mutex
+	runtimeOverlayCGUInflight = make(map[string]*runtimeOverlayCGUEntry)
+	runtimeOverlayCGUCache    = make(map[string]weak.Pointer[lir.CGU])
 )
 
 func runtimeOverlayCacheKey(spec *target.Spec) string {
@@ -61,47 +63,56 @@ func runtimeOverlayCacheKey(spec *target.Spec) string {
 		spec.CPU, spec.Features, strings.Join(tags, ","))
 }
 
-// compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
-// CGU keyed on the target config fields (avoiding repeated overlay.Resolve
-// hashing on cache hits since the embedded overlay is immutable). Callers MUST
-// treat the returned *lir.CGU as shared read-only state and must not mutate it.
+// compileRuntimeOverlayCGU compiles and weakly caches the freestanding runtime
+// overlay CGU keyed on the target config fields (avoiding repeated
+// overlay.Resolve hashing on cache hits while letting GC reclaim idle CGUs
+// under memory pressure). Concurrent callers for the same key share one
+// in-flight build. Callers MUST treat the returned *lir.CGU as shared read-only
+// state and must not mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
 	cacheKey := runtimeOverlayCacheKey(spec)
 
 	runtimeOverlayCGUMu.Lock()
-	if ent, ok := runtimeOverlayCGUCache[cacheKey]; ok {
+	if wp, ok := runtimeOverlayCGUCache[cacheKey]; ok {
+		if cgu := wp.Value(); cgu != nil {
+			runtimeOverlayCGUMu.Unlock()
+			return cgu
+		}
+		delete(runtimeOverlayCGUCache, cacheKey)
+	}
+	if ent, ok := runtimeOverlayCGUInflight[cacheKey]; ok {
 		runtimeOverlayCGUMu.Unlock()
 		<-ent.done
 		if ent.err != nil {
 			t.Fatalf("%v", ent.err)
 		}
+		if ent.cgu == nil {
+			t.Fatalf("compileRuntimeOverlayCGU: concurrent build aborted for %s", cacheKey)
+		}
 		return ent.cgu
 	}
 	ent := &runtimeOverlayCGUEntry{done: make(chan struct{})}
-	runtimeOverlayCGUCache[cacheKey] = ent
+	runtimeOverlayCGUInflight[cacheKey] = ent
 	runtimeOverlayCGUMu.Unlock()
 
 	var cgu *lir.CGU
 	var cerr error
-	completed := false
 	defer func() {
-		if !completed {
-			ent.err = fmt.Errorf("compileRuntimeOverlayCGU: build panicked for %s", cacheKey)
-		} else {
-			ent.cgu = cgu
-			ent.err = cerr
+		// Always remove the in-flight entry and close done so waiters never
+		// deadlock if buildRuntimeOverlayCGU returns an error or panics.
+		ent.cgu = cgu
+		ent.err = cerr
+		runtimeOverlayCGUMu.Lock()
+		delete(runtimeOverlayCGUInflight, cacheKey)
+		if cerr == nil && cgu != nil {
+			runtimeOverlayCGUCache[cacheKey] = weak.Make(cgu)
 		}
-		if !completed || cerr != nil {
-			runtimeOverlayCGUMu.Lock()
-			delete(runtimeOverlayCGUCache, cacheKey)
-			runtimeOverlayCGUMu.Unlock()
-		}
+		runtimeOverlayCGUMu.Unlock()
 		close(ent.done)
 	}()
 
 	cgu, cerr = buildRuntimeOverlayCGU(spec)
-	completed = true
 	if cerr != nil {
 		t.Fatalf("%v", cerr)
 	}

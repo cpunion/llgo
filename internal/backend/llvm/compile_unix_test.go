@@ -3,6 +3,8 @@
 package llvm
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"testing"
 )
@@ -15,5 +17,14 @@ func TestConfigureCompileAsmProcUnix(t *testing.T) {
 	}
 	if cmd.Cancel == nil {
 		t.Fatal("expected Unix Cancel hook for process-group termination")
+	}
+	if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("unstarted cmd.Cancel() = %v, want os.ErrProcessDone", err)
+	}
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("cmd.Run(true): %v", err)
+	}
+	if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("reaped cmd.Cancel() = %v, want os.ErrProcessDone", err)
 	}
 }

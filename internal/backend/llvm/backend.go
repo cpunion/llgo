@@ -544,7 +544,7 @@ func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.Compi
 	return out, nil
 }
 
-// Close releases backend resources. Subsequent CompileCGU/CompileIR calls return an error.
+// Close releases backend resources. Subsequent CompileCGU/CompileIR/CompileIRToAsm calls return an error.
 func (b *Backend) Close() error {
 	if b != nil {
 		b.cc1Mu.Lock()

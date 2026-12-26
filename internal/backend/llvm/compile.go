@@ -442,9 +442,14 @@ func (b *Backend) SupportsIR21Clang() bool {
 // ctx using buildClangBaseArgs (matching compileWithClang target flags and
 // ExtraArgs). It returns the emitted assembly from stdout, raw clang stderr
 // (for caller cross-target availability checks and diagnostics), and any
-// execution error. A nil ctx defaults to context.Background(); WaitDelay
-// (compileAsmWaitDelay) and Unix process-group cancellation bound teardown if
-// the clang driver spawns a -cc1 subprocess.
+// execution error; it returns an error immediately if the backend is closed or
+// no clang executable was found. Callers passing IR from
+// CompileCGU(..., EmitIR: true) must ensure the IR matches the configured clang
+// version (for example, LLVM 21+ captures(none) attributes are rejected by
+// Apple clang and LLVM < 21; check SupportsIR21Clang first). A nil ctx defaults
+// to context.Background(); WaitDelay (compileAsmWaitDelay) and Unix
+// process-group cancellation bound teardown if the clang driver spawns a -cc1
+// subprocess.
 func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backend.Options) (string, string, error) {
 	if b == nil || b.clangPath == "" {
 		return "", "", errors.New("llvm: clang toolchain not found")

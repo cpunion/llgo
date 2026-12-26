@@ -37,7 +37,6 @@ type asmInst struct {
 	isTailCall     bool
 	isIndirCall    bool
 	isRegIndirJump bool
-	isJumpTable    bool
 	isTLVThunk     bool
 	isRet          bool
 	isCondBranch   bool
@@ -501,7 +500,7 @@ func (f *asmFunc) markJumpTableBranches() {
 		for k := range f.blocks[i].insts {
 			in := &f.blocks[i].insts[k]
 			if in.isRegIndirJump && (strings.Contains(in.operands, "LJTI") || anyTaintedReg(in.operands, f.arch, cur, "")) {
-				in.isJumpTable, in.isIndirCall = true, false
+				in.isIndirCall = false
 			}
 			stepJTTaint(*in, f.arch, cur)
 		}
