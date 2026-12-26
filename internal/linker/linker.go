@@ -489,9 +489,10 @@ func InputDigests(inputs []Input) ([][32]byte, error) {
 }
 
 // Link plans and executes cfg, writing the artifact (and any temporary @rsp
-// file) inside a private staging directory in filepath.Dir(cfg.Output) and
+// file) inside a private temporary directory in filepath.Dir(cfg.Output) and
 // publishing the artifact via atomic rename so concurrent readers never observe
-// partial binaries or ETXTBSY.
+// partial binaries or writer-in-progress ETXTBSY (in-process multi-goroutine
+// fork/exec races still use bounded ETXTBSY exec retries; see golang/go#22315).
 func Link(ctx context.Context, cfg Config) (*Result, error) {
 	plan, err := PlanLink(cfg)
 	if err != nil {

@@ -10,6 +10,7 @@
 #      - test/goroot compile + errorcheck smoke via `llgo tool compile`
 #   2. Unix platforms (macOS and Linux when clang is installed):
 #      - Curated 12 test/std + 8 test/go + 2 test/escape packages via `llgo test`
+#      - 2b. Solo ./go/multicore - CPU-scaling timing test
 #   3. Windows platform:
 #      - Keeps CI Windows-safe while runtime.Pinner (needed by Go 1.27
 #        internal/poll/fd_windows.go -> os/testing) is tracked separately;
@@ -148,7 +149,6 @@ CURATED_PKGS=(
   ./go/reflectmethod
   ./go/coro
   ./go/defersemantics
-  ./go/multicore
   ./go/reflectabi
   ./go/runtimeabi
   ./go/runtimehooks
@@ -164,6 +164,15 @@ echo "==> [gate] Stage 2: curated test/std + test/go + test/escape (${#CURATED_P
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
 )
 echo "==> [gate] Stage 2 passed ($(( $(date +%s) - T0 ))s)"
+
+# TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
+T0="$(date +%s)"
+echo "==> [gate] solo curated package: ./go/multicore"
+(
+  cd "$REPO_ROOT/test"
+  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./go/multicore
+)
+echo "==> [gate] ./go/multicore passed ($(( $(date +%s) - T0 ))s)"
 
 T0="$(date +%s)"
 echo "==> [gate] Stage 3: black-box CLI test/e2e/..."
