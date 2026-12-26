@@ -206,8 +206,8 @@ func TestResolveNativeClangAnchorMajorMatchedLLVMConfigFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveNative(apple clang): %v", err)
 	}
-	if ntApple.LLVMConfig != "" || ntApple.LLVMVersion != "" {
-		t.Fatalf("Apple clang must not adopt upstream llvm-config; got %+v", ntApple)
+	if ntApple.LLVMConfig != "" || ntApple.LLVMVersion != "apple-clang-23.0.0" {
+		t.Fatalf("Apple clang must not adopt upstream llvm-config and should record apple-clang version; got %+v", ntApple)
 	}
 
 	// If anchorDir has clang + clang++ (without linker), clang++ must stay
@@ -528,8 +528,8 @@ func TestResolveNativeAppleClangPathFallbacksAndCrossELFGuard(t *testing.T) {
 	if ntWasm1.Linker != filepath.Join(pathDir, "wasm-ld") || ntWasm1.ClangXX != filepath.Join(pathDir, "clang++") {
 		t.Fatalf("apple wasm toolchain = %+v, want PATH wasm-ld and clang++", ntWasm1)
 	}
-	if ntWasm1.LLVMConfig != "" || ntWasm1.LLVMVersion != "" {
-		t.Fatalf("apple clang must not adopt llvm-config; got %+v", ntWasm1)
+	if ntWasm1.LLVMConfig != "" || ntWasm1.LLVMVersion != "apple-clang-21.0.0" {
+		t.Fatalf("apple clang must not adopt llvm-config and should record apple-clang-21.0.0; got %+v", ntWasm1)
 	}
 	probesAfterCold, err := os.ReadFile(probeLog)
 	if err != nil || len(probesAfterCold) == 0 {
@@ -548,6 +548,21 @@ func TestResolveNativeAppleClangPathFallbacksAndCrossELFGuard(t *testing.T) {
 	}
 	if string(probesAfterWarm) != string(probesAfterCold) {
 		t.Fatalf("apple warm hit spawned subprocesses: before=%q after=%q", string(probesAfterCold), string(probesAfterWarm))
+	}
+
+	// Upgrading Apple clang in place at the same path must invalidate the cache
+	// and change both LLVMVersion and NativeToolchain.Fingerprint().
+	appleBodyUpgraded := "#!/bin/sh\necho apple-clang >> \"" + probeLog + "\"\ncase \"$1\" in\n  --version) echo \"Apple clang version 21.1.0 (clang-2110.0.1)\" ;;\n  -dumpversion) echo \"21.1.0\" ;;\nesac\n"
+	if err := os.WriteFile(appleClang, []byte(appleBodyUpgraded), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ntWasmUpgraded, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: appleClang, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(apple clang upgraded): %v", err)
+	}
+	if ntWasmUpgraded.LLVMVersion != "apple-clang-21.1.0" || ntWasmUpgraded.Fingerprint() == ntWasm1.Fingerprint() {
+		t.Fatalf("Apple clang upgrade must update LLVMVersion and Fingerprint: before=(%q %x) after=(%q %x)",
+			ntWasm1.LLVMVersion, ntWasm1.Fingerprint(), ntWasmUpgraded.LLVMVersion, ntWasmUpgraded.Fingerprint())
 	}
 
 	// Cross-ELF with ld.lld on PATH succeeds cleanly too.

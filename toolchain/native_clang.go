@@ -30,7 +30,10 @@ func probeClangLLVMVersion(clangPath string) (version, major string, isApple boo
 			firstLine = firstLine[:i]
 		}
 		if strings.Contains(firstLine, "Apple ") {
-			return "", "", true
+			if v := parseClangVersionToken(firstLine); v != "" {
+				return "apple-clang-" + v, "", true
+			}
+			return firstLine, "", true
 		}
 		if v := parseClangVersionToken(firstLine); v != "" {
 			return v, versionMajor(v), false
@@ -396,13 +399,10 @@ func anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor strin
 		out = append(out, p)
 	}
 	lldNames, customName, allowSystemLD := anchoredLinkerToolNamesForHost(hostOS, spec)
+	for _, sib := range anchoredLinkerSiblingCandidatesForHost(hostOS, anchorDir, binDir, spec) {
+		add(sib)
+	}
 	if customName != "" {
-		if anchorDir != "" {
-			add(filepath.Join(anchorDir, withExe(customName)))
-		}
-		if binDir != "" && binDir != anchorDir {
-			add(filepath.Join(binDir, withExe(customName)))
-		}
 		for _, cand := range wellKnownLLVMToolPaths(customName) {
 			add(cand)
 		}
@@ -410,16 +410,6 @@ func anchoredLinkerCandidatesForHost(hostOS, anchorDir, binDir, clangMajor strin
 			add(p)
 		}
 		return out
-	}
-	for _, name := range lldNames {
-		if anchorDir != "" {
-			add(filepath.Join(anchorDir, withExe(name)))
-		}
-	}
-	if binDir != "" && binDir != anchorDir {
-		for _, name := range lldNames {
-			add(filepath.Join(binDir, withExe(name)))
-		}
 	}
 	if clangMajor != "" || isApple {
 		for _, name := range lldNames {

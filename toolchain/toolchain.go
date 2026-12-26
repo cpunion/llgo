@@ -34,7 +34,11 @@ type NativeOptions struct {
 	// including ld.lld/lld-link/wasm-ld/ld64.lld even when named by
 	// Target.Linker) whenever clang reports an upstream LLVM major. Positively
 	// detected Apple clang skips llvm-config fallback while allowing unfiltered
-	// clang++/LLD fallbacks; failed/unparseable clang probes stay sibling-only.
+	// clang++/LLD fallbacks (recording "apple-clang-<ver>" in LLVMVersion for
+	// cache fingerprinting); failed/unparseable clang probes stay sibling-only
+	// for auto-discovered llvm-config/clang++/LLD fallbacks, while explicit
+	// non-LLD Target.Linker, native macOS ld64, and ELF-host system ld still
+	// apply.
 	Clang    string
 	CacheDir string
 }
@@ -74,7 +78,7 @@ type NativeToolchain struct {
 	LLVMVersion string
 	Clang       string
 	ClangXX     string
-	Linker      string // ld64 | ld.lld | lld-link | wasm-ld
+	Linker      string // ld64 | ld.lld | lld-link | wasm-ld | ld | custom Target.Linker
 	SDKPath     string // Cached macOS SDK / Linux sysroot / Windows SDK
 	EspClang    string // Optional Layer-2 Xtensa handoff compiler
 	fingerprint [32]byte
