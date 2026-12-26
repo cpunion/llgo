@@ -205,7 +205,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					src := v.Arg(0)
 					switch src.Op() {
 					case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
-						goir.OpForeignCall, goir.OpPyCall, goir.OpChanRecv:
+						goir.OpForeignCall, goir.OpChanRecv:
 						// Call return-slot flow is handled by applyCallEscapeSummary.
 					case goir.OpLoad, goir.OpMapLookup:
 						// Reading through a pointer does not make the pointer itself escape,
@@ -432,8 +432,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 				}
 
-			case goir.OpCallIndirect, goir.OpPyCall,
-				goir.OpLLVMIntrinsic:
+			case goir.OpCallIndirect, goir.OpLLVMIntrinsic:
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
@@ -524,10 +523,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	// Pass 2.5: Cross-suspend allocation promotion.
-	// Any allocation whose address (or forward-reachable derived value) crosses
-	// a coroutine suspend point, is passed to a suspending call, or lives in a
-	// loop containing a suspend site cannot safely reside on the native OS stack.
-	noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
+	// Any allocation whose address (or forward-reachable derived value) is live
+	// across a coroutine suspend site or passed into a suspending call cannot
+	// safely reside on the native OS stack.
+	noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
 
 	// Pass 3: Backward fixed-point propagation for escapes and mutated.
 	propagateBackward(escapes, flowsFrom)

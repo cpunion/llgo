@@ -39,10 +39,6 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			// Provably dead unreachable function: skip Stage 5 splitting completely.
 			continue
 		}
-		if fn.Interrupt() != "" {
-			// Hardware interrupt handlers execute on an exception frame and must never be coroutine-split.
-			continue
-		}
 		if work.PkgPath() == "runtime" && fn.IsNoSplit() {
 			// Low-level //go:nosplit runtime scheduler and leaf-suspend
 			// primitives must never be coroutine-split themselves.
@@ -171,7 +167,7 @@ func computeDeadMethodMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liv
 				case goir.OpCoroSuspend:
 					mark(sym)
 				case goir.OpPreemptCheck:
-					if !fn.SuppressLoopPreempt() {
+					if !fn.SuppressLoopPreempt() && !v.HasFlag(goir.FlagNonBlock) {
 						mark(sym)
 					}
 				case goir.OpIfaceCall:

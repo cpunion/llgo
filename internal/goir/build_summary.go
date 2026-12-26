@@ -149,9 +149,6 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		}
 		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, boxedMethods, &ifaceMethodSets)
 		fs.BoxedImpls = b.collectFuncBoxedImpls(f.Sym(), directImplCache, compImplCache)
-		if b.sectionRelocRoots[f.Sym()] {
-			fs.IsRoot = true
-		}
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
@@ -187,7 +184,7 @@ func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSumm
 		case *ast.Ident:
 			switch obj := b.info.Uses[x].(type) {
 			case *gotypes.Var:
-				if isPackageVar(obj) {
+				if isPackageVar(obj) && b.varBuiltin(obj) == 0 {
 					refs = append(refs, b.globalSym(obj))
 					if obj.Pkg() != nil && obj.Pkg().Path() == "os" && obj.Name() == "Args" {
 						stmt.RuntimeInit |= UsesArgs
@@ -344,7 +341,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	fs := FuncSummary{
 		Sym:    sym,
-		IsRoot: isMain || f.IsExported() || f.Section() != "" || f.Interrupt() != "" || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
+		IsRoot: isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
 	}
 	if !f.IsDecl() {
 		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
@@ -430,6 +427,15 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					recordReflectTypeCapRef(sym, name, &fs)
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
+					}
+					// Exclude package runtime (always seeded via SeedAllFuncsInReach) so internal
+					// runtime helpers never trigger UsesGoSpawn for single-goroutine programs.
+					// time.AfterFunc, runtime.SetFinalizer, and runtime.AddCleanup can schedule
+					// asynchronous runtime goroutines without a syntactic `go` statement.
+					if pkgPath != "runtime" && (name == "runtime.newproc" || name == "runtime.newprocFunc" ||
+						name == "time.AfterFunc" || name == "runtime.SetFinalizer" ||
+						name == "runtime.gcAddCleanup" || strings.HasPrefix(name, "runtime.AddCleanup[")) {
+						fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 					}
 					if !isReflectImpl && isReflectMethodLookupSym(name) {
 						fs.UsesReflect = true
@@ -580,7 +586,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpChanClose:
 				fs.RuntimeInit |= UsesConcurrency
 			case OpGoSpawn:
-				fs.RuntimeInit |= UsesConcurrency
+				fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
@@ -634,6 +640,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 						}
 					}
 				}
+			case OpPreemptCheck:
+				if !f.SuppressLoopPreempt() && !v.HasFlag(FlagNonBlock) {
+					fs.LocalSuspend = true
+				}
 			case OpCoroSuspend:
 				fs.LocalSuspend = true
 			case OpForeignCall:
@@ -645,6 +655,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	}
 
 	fs.HasLoop = f.HasLoops()
+	fs.SuppressLoopPreempt = f.SuppressLoopPreempt() || f.IsNoSplit() || p.Policy().SuppressLoopPreempt()
 	if fs.HasLoop {
 		inlineCost += 20
 	}
@@ -658,12 +669,15 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
 	fs.Escape = analyzeLocalEscape(p, f, nil)
+	if fs.HasLoop && !fs.SuppressLoopPreempt {
+		fs.LoopsNoSuspend = FuncLoopsNoSuspend(f, fs.Escape, nil)
+	}
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost
 
 	if !isInit && !isMain && !unimportableMain && !disallowInline &&
 		!f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
-		f.Section() == "" && f.Interrupt() == "" && !f.IsWeak() &&
+		!f.IsWeak() &&
 		inlineCost <= maxInlineCost {
 		fs.InlineCandidate = true
 		fs.InlineBodyHash = FuncBodyHash(f)

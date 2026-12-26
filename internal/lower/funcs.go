@@ -275,8 +275,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if pl.facts != nil {
 		esc = pl.facts.Func(fn.Sym()).Escape()
 	}
-	noWrapNative := fn.Interrupt() != "" ||
-		(fn.IsWeak() && (targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"))
+	noWrapNative := fn.IsWeak() && (targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime")
 	if fn.IsDefined() && fn.Sig().IsNativeFunc() && !noWrapNative {
 		return pl.lowerNativeDefinedFunc(fn, esc)
 	}
@@ -299,9 +298,6 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		Platform: lir.PlatformAttr{
 			TargetFeatures: fn.TargetFeatures(),
 		},
-	}
-	if fn.Section() != "" {
-		spec.Section = lir.SectionAttr{Kind: 3, Name: fn.Section()}
 	}
 	if fn.IsDecl() {
 		if attr, ok := runtimeDeclAttrs(fn.Sym(), pl.opts.Target); ok {
@@ -665,6 +661,10 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 
 	case goir.BlockIf:
 		cond := fl.getVal(gb.Control(0))
+		if fl.goFn.Value(gb.Control(0)).HasFlag(goir.FlagUnlikely) {
+			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+			cond = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", cond, cFalse)
+		}
 		succs := fl.recordOutgoingEdges(gb)
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, succs)
 

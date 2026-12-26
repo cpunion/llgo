@@ -145,7 +145,7 @@ func hasSpecialLink(obj *types.Object) bool {
 		return false
 	}
 	ls, ok := obj.LinkSpec()
-	return ok && (ls.IsForeign() || ls.IsPython() || ls.IsLLVMIntrinsic() || ls.Builtin != 0)
+	return ok && (ls.IsForeign() || ls.IsLLVMIntrinsic() || ls.Builtin != 0)
 }
 
 func (fl *funcLowerer) lowerAsyncBuiltinArgs(name string, call *ast.CallExpr) []int {
@@ -322,7 +322,7 @@ func (fl *funcLowerer) initDeferChain() {
 	if !fl.b.thunkEmitted[drainSym] {
 		fl.b.thunkEmitted[drainSym] = true
 		drainSigID := fl.b.pkg.AddFuncType([]TypeID{headPtrTID}, nil, 0, false)
-		sub := newFuncLowerer(fl.b, drainSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), drainSigID, fl.b.basePkgPolicy()|PolicyLinkOnce, nil, nil)
+		sub := newFuncLowerer(fl.b, drainSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), drainSigID, fl.b.basePkgPolicy()|PolicyLinkOnce|PolicyNoLoopPreempt, nil, nil)
 		headParam := sub.emitInBlock(0, irVal{op: OpParam, typeID: headPtrTID, auxInt: 0, slotID: -1})
 		boolTID := fl.b.types.basic(TypeBool)
 		nodePtrTID := fl.b.types.ptrTo(nodeTID)

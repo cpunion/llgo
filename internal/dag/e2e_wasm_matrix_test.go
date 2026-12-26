@@ -25,6 +25,7 @@ import (
 // and stdlib fmt+encoding/json) to freestanding .wasm binaries and executes
 // them inside wasmtime asserting exact output.
 func TestE2E_EmbeddedWasmMatrix_WASIExecute(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 	spec, err := target.Resolve("wasip1", "wasm", "")
 	if err != nil {
@@ -147,6 +148,7 @@ func main() {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			modDir := t.TempDir()
 			writeTestFile(t, modDir, "go.mod", "module example.com/wasitest\n\ngo 1.24\n")
 			writeTestFile(t, modDir, "main.go", tc.src)
@@ -204,6 +206,7 @@ func main() {
 // table/memory limits inspection (whenever wasm-ld exists), and real Node.js
 // WebAssembly execution of exported functions when Node is also available.
 func TestE2E_EmbeddedWasmMatrix_JSWasmAndMemory64(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 	targetsDir := filepath.Join("..", "..", "targets")
 
@@ -252,6 +255,7 @@ func main() {}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			spec, err := target.ResolveWithTargetsDir("", "", tc.board, targetsDir)
 			if err != nil {
 				t.Fatalf("Resolve(%s): %v", tc.board, err)
@@ -389,6 +393,7 @@ WebAssembly.instantiate(bytes).then(({instance}) => {
 // sync/atomic IR emission, target-features propagation, TLS lowering, and
 // optional clang object compilation.
 func TestE2E_EmbeddedWasmMatrix_WASIThreads(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 	spec, err := target.Resolve("wasip1", "wasm", "")
 	if err != nil {

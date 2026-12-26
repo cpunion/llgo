@@ -16,7 +16,8 @@ const (
 	UsesConcurrency
 	UsesArgs
 	UsesPanic
-	AllRuntimeInit = UsesAlloc | UsesConcurrency | UsesArgs | UsesPanic
+	UsesGoSpawn
+	AllRuntimeInit = UsesAlloc | UsesConcurrency | UsesArgs | UsesPanic | UsesGoSpawn
 )
 
 // ReachUses is recorded on functions and init statements so the fixed point
@@ -168,7 +169,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v8\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v9\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -268,6 +269,8 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.LocalSafepoint)
 		writeBool(f.LocalMayPanic)
 		writeBool(f.HasLoop)
+		writeBool(f.LoopsNoSuspend)
+		writeBool(f.SuppressLoopPreempt)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)
 		writeU64(f.Escape.NoEscapeParamMask)
@@ -577,8 +580,6 @@ func FuncBodyHash(f Func) [32]byte {
 	writeStr(f.rec.wasmImportMod)
 	writeStr(f.rec.wasmImportName)
 	writeStr(f.rec.wasmExportName)
-	writeStr(f.rec.section)
-	writeStr(f.rec.interrupt)
 	writeU64(uint64(len(f.rec.retSlots)))
 	for _, slot := range f.rec.retSlots {
 		writeU32(uint32(slot))

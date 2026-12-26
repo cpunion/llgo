@@ -190,7 +190,7 @@ func isNoUnwindRuntimeCall(sym string) bool {
 		"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
 		"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
 		"runtime.newproc", "runtime.newprocFunc",
-		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck",
+		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
 		"runtime.printbool", "runtime.printcomplex64", "runtime.printcomplex128",
 		"runtime.printeface", "runtime.printfloat", "runtime.printfloat32", "runtime.printfloat64",
 		"runtime.printint", "runtime.printnl", "runtime.printpointer", "runtime.printslice",
@@ -361,7 +361,7 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	}
 	origSym := sym
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
-		if callee.IsDefined() && !callee.IsWeak() && callee.Interrupt() == "" {
+		if callee.IsDefined() && !callee.IsWeak() {
 			sym = sym + "$go"
 		} else {
 			return fl.lowerCCall(v, sym, callee.Sig().CallConv())
@@ -537,7 +537,11 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 	case goir.OpChanSelect:
 		sym = "runtime.selectgo"
 	case goir.OpPreemptCheck:
-		sym = "runtime.preemptCheck"
+		if v.HasFlag(goir.FlagNonBlock) {
+			sym = "runtime.preemptPoll"
+		} else {
+			sym = "runtime.preemptCheck"
+		}
 	default:
 		return fmt.Errorf("unexpected runtime helper op %s", v.Op())
 	}
