@@ -227,8 +227,8 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClang
 //     LLD-named linkers including ld.lld/lld-link/wasm-ld/ld64.lld even when
 //     named via Target.Linker) whenever clang reports an upstream LLVM major.
 //     Positively detected Apple clang skips llvm-config fallback while allowing
-//     unfiltered clang++/LLD fallbacks (recording "apple-clang-<ver>" in
-//     LLVMVersion for fingerprinting). Failed/unparseable clang probes stay
+//     unfiltered clang++/LLD fallbacks (recording "apple-clang-<ver> (<build>)"
+//     in LLVMVersion for fingerprinting). Failed/unparseable clang probes stay
 //     sibling-only for auto-discovered llvm-config/clang++/LLD fallbacks;
 //     explicit non-LLD Target.Linker, native macOS ld64, and ELF-host system
 //     ld still apply, and non-ELF hosts never fall back to host ld for ELF

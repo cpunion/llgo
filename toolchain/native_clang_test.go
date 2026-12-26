@@ -566,9 +566,13 @@ func TestResolveNativeAppleClangPathFallbacksAndCrossELFGuard(t *testing.T) {
 			ntWasm1.LLVMVersion, ntWasm1.Fingerprint(), ntWasmUpgraded.LLVMVersion, ntWasmUpgraded.Fingerprint())
 	}
 
-	// Legacy "Apple LLVM version ..." banners normalize cleanly to "apple-clang-<ver>".
+	// Legacy "Apple LLVM version ..." banners normalize cleanly to "apple-clang-<ver> (<build>)",
+	// while unrecognized Apple banners return the trimmed line without duplicating a prefix.
 	if got := parseAppleClangVersion("Apple LLVM version 10.0.1 (clang-1001.0.46.4)"); got != "apple-clang-10.0.1 (clang-1001.0.46.4)" {
 		t.Fatalf("parseAppleClangVersion(legacy) = %q", got)
+	}
+	if got := parseAppleClangVersion("  Apple clang 16.0.0  "); got != "Apple clang 16.0.0" {
+		t.Fatalf("parseAppleClangVersion(unrecognized) = %q", got)
 	}
 	for _, tc := range []struct {
 		name string
@@ -578,7 +582,12 @@ func TestResolveNativeAppleClangPathFallbacksAndCrossELFGuard(t *testing.T) {
 		{"LLD-LINK.EXE", true},
 		{"WASM-LD.EXE", true},
 		{"LD64.LLD.EXE", true},
+		{"ld.lld-23", true},
+		{"wasm-ld-23.EXE", true},
+		{"lld-link-19", true},
+		{"ld64.lld-22", true},
 		{"arm-none-eabi-ld.EXE", false},
+		{"arm-none-eabi-ld-14", false},
 	} {
 		if got := isLLDToolName(tc.name); got != tc.want {
 			t.Fatalf("isLLDToolName(%q) = %v, want %v", tc.name, got, tc.want)

@@ -52,7 +52,7 @@ func parseAppleClangVersion(line string) string {
 			}
 		}
 	}
-	return "apple-clang-" + strings.TrimSpace(line)
+	return strings.TrimSpace(line)
 }
 
 func parseClangVersionToken(line string) string {
@@ -305,6 +305,11 @@ func usesNativeDarwinLD64(spec *target.Spec) bool {
 
 func isLLDToolName(name string) bool {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	if idx := strings.LastIndexByte(base, '-'); idx > 0 {
+		if suffix := base[idx+1:]; suffix != "" && versionMajor(suffix) == suffix {
+			base = base[:idx]
+		}
+	}
 	return base == "wasm-ld" || base == "ld.lld" || base == "lld-link" || base == "ld64.lld"
 }
 
