@@ -69,23 +69,12 @@ func rtAllocG() *g {
 	return gp
 }
 
+// gcScanGAuxRoots shades auxiliary pointer fields and inline waiter structs on
+// gp. Shared by gcScanOneG and cgo_ext_thread.go:gcScanExtGAuxRoots so regular
+// and external-thread goroutines never drift.
+//
 //go:nosplit
-func gcScanOneG(gp *g) {
-	if gp == nil {
-		return
-	}
-	if !gp.isMain {
-		gcShade(unsafe.Pointer(gp))
-	}
-	if gp.status == gDead || gp.status == gIdle {
-		return
-	}
-	if gp.gcFrame != nil {
-		gcScanShadowStack(gp.gcFrame)
-	}
-	if gp.rootFrame != nil {
-		gcScanCoroFrameChain(gp.rootFrame)
-	}
+func gcScanGAuxRoots(gp *g) {
 	if gp.fn != nil {
 		gcShade(gp.fn)
 	}
@@ -125,6 +114,26 @@ func gcScanOneG(gp *g) {
 	}
 }
 
+//go:nosplit
+func gcScanOneG(gp *g) {
+	if gp == nil {
+		return
+	}
+	if !gp.isMain {
+		gcShade(unsafe.Pointer(gp))
+	}
+	if gp.status == gDead || gp.status == gIdle {
+		return
+	}
+	if gp.gcFrame != nil {
+		gcScanShadowStack(gp.gcFrame)
+	}
+	if gp.rootFrame != nil {
+		gcScanCoroFrameChain(gp.rootFrame)
+	}
+	gcScanGAuxRoots(gp)
+}
+
 // gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
 // mainG, and pooled) and their exact shadow stacks / coroutine frame chains.
 //
@@ -138,13 +147,12 @@ func gcScanSchedRoots() {
 	}
 }
 
+// rtResetGInlineFields clears heap-pointer fields and inline waiter state on
+// gp before pooling or recycling. Shared by rtFreeG, rtFinishMainG, and
+// cgo_ext_thread.go:rtExtThreadDestructor.
+//
 //go:nosplit
-func rtFreeG(gp *g) {
-	if gp == nil || gp.isMain {
-		return
-	}
-	gp.status = gDead
-	gp.parkState = gParkNone
+func rtResetGInlineFields(gp *g) {
 	gp.rootFrame = nil
 	gp.activeFrame = nil
 	gp.fn = nil
@@ -171,8 +179,19 @@ func rtFreeG(gp *g) {
 		gp.inlineSema.addr = nil
 		gp.inlineSema.g = nil
 		gp.inlineSema.next = nil
+		gp.inlineSema.woken = 0
 		gp.inlineSemaInUse = false
 	}
+}
+
+//go:nosplit
+func rtFreeG(gp *g) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	gp.status = gDead
+	gp.parkState = gParkNone
+	rtResetGInlineFields(gp)
 	mp := rtCurrentM()
 	if mp != nil {
 		gp.schedNext = (*g)(mp.gFreeCache)
@@ -357,6 +376,23 @@ func rtDecNumG() {
 	} else {
 		rtAtomicXadd64(&rtNumG, -1)
 	}
+}
+
+// rtHasMultipleGoroutines reports whether more than one goroutine is live
+// without scanning remote per-P coroDelta lines on active multi-M hot paths.
+//
+//go:nosplit
+func rtHasMultipleGoroutines() bool {
+	if rtMultiM == 0 {
+		return int64(rtAtomicLoadRelaxed64(&rtNumG))+int64(rtAtomicLoadRelaxed64(&rtAllP[0].coroDelta)) > 1
+	}
+	if rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
+		rtAtomicLoadRelaxed32(&rtDetachedMs) > 0 ||
+		rtAtomicLoadRelaxed32(&rtLockedMs) > 0 ||
+		rtPopcount64(rtAtomicLoadRelaxed64(&rtRunningPMask)) > 1 {
+		return true
+	}
+	return rtLiveGoroutines() > 1
 }
 
 // rtLiveGoroutines sums baseline rtNumG with per-P coroDelta entries so

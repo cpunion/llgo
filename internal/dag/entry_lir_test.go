@@ -677,24 +677,33 @@ func TestPlanExeEntryMain_RunMainCoro(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	makePrep := func(sp *target.Spec, sum *goir.RawSummary) *preparedBuild {
-		facts := ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "main"})
-		return &preparedBuild{
+	makePrep := func(sp *target.Spec, sum *goir.RawSummary, withOverlay bool) *preparedBuild {
+		prep := &preparedBuild{
 			spec:           sp,
 			entryPkgPath:   "main",
 			reachableOrder: []string{"main"},
 			l2ByPkg:        map[string]*l2Entry{"main": {pkgPath: "main", rawSummary: sum}},
-			facts:          facts,
+			facts:          ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "main"}),
 		}
+		if withOverlay {
+			prep.reachableOrder = []string{"runtime", "main"}
+			prep.l2ByPkg["runtime"] = &l2Entry{pkgPath: "runtime", hasPkgInit: true}
+			prep.goTC = &toolchain.GoToolchain{GOROOT: "/fake-goroot"}
+			prep.effectiveOverlay = map[string][]byte{
+				filepath.Join("/fake-goroot", "src", "runtime", "llgo_overlay_stdlib_hooks.go"): {},
+				filepath.Join("/fake-goroot", "src", "runtime", "llgo_overlay_sched_main.go"):   {},
+			}
+		}
+		return prep
 	}
 
-	// Concurrent stackless OS executable routes main.main through runtime.rtRunMain.
+	// Concurrent stackless OS executable with runtime overlay routes main.main via runtime.rtRunMain.
 	concSum := &goir.RawSummary{
 		PkgPath: "main",
 		Reach:   &goir.ReachSummary{InitPure: true},
 		Funcs:   []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{RuntimeInit: goir.UsesConcurrency}}},
 	}
-	inits, opts := planExeEntryMain(makePrep(spec, concSum), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false)
+	inits, opts := planExeEntryMain(makePrep(spec, concSum, true), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, false, false)
 	if opts.runMainSym != "runtime.rtRunMain" {
 		t.Fatalf("concurrent stackless plan runMainSym = %q, want runtime.rtRunMain", opts.runMainSym)
 	}
@@ -706,29 +715,23 @@ func TestPlanExeEntryMain_RunMainCoro(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ir, `call void @"runtime.rtRunMain"(ptr @"main.main")`) {
-		t.Fatalf("expected runtime.rtRunMain dispatch in IR:\n%s", ir)
-	}
-	if strings.Contains(ir, `call void @"main.main"()`) {
-		t.Fatalf("unexpected direct call to main.main when runMainSym is set:\n%s", ir)
+	if !strings.Contains(ir, `call void @"runtime.rtRunMain"(ptr @"main.main")`) || strings.Contains(ir, `call void @"main.main"()`) {
+		t.Fatalf("expected runtime.rtRunMain dispatch without direct main.main call:\n%s", ir)
 	}
 
-	// Minimal direct-main, non-concurrent, and Wasm builds keep runMainSym empty.
-	minSum := &goir.RawSummary{
-		PkgPath: "main",
-		Reach:   &goir.ReachSummary{InitPure: true},
-		Funcs:   []goir.FuncSummary{{Sym: "main.main"}},
+	// No runtime overlay, minimal direct-main, and Wasm builds keep runMainSym empty.
+	if _, o := planExeEntryMain(makePrep(spec, concSum, false), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, false, false); o.runMainSym != "" {
+		t.Fatalf("no-runtime-overlay plan runMainSym = %q, want empty", o.runMainSym)
 	}
-	_, minOpts := planExeEntryMain(makePrep(spec, minSum), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false)
-	if minOpts.runMainSym != "" {
-		t.Fatalf("minimal direct-main runMainSym = %q, want empty", minOpts.runMainSym)
+	minSum := &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main"}}}
+	if _, o := planExeEntryMain(makePrep(spec, minSum, false), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false); o.runMainSym != "" {
+		t.Fatalf("minimal direct-main runMainSym = %q, want empty", o.runMainSym)
 	}
 	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, wasmOpts := planExeEntryMain(makePrep(wasmSpec, concSum), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false)
-	if wasmOpts.runMainSym != "" {
-		t.Fatalf("wasm plan runMainSym = %q, want empty", wasmOpts.runMainSym)
+	if _, o := planExeEntryMain(makePrep(wasmSpec, concSum, true), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false); o.runMainSym != "" {
+		t.Fatalf("wasm plan runMainSym = %q, want empty", o.runMainSym)
 	}
 }

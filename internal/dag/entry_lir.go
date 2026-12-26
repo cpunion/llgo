@@ -370,12 +370,16 @@ func planExeEntryMain(
 	}
 
 	var opts entryMainOpts
+	hasRtSchedMain := synthRuntimeHasInit
 	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRuntimePkg && prepared.goTC != nil {
 		if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
 			opts.initArgsEnvSym = "runtime.initArgsEnv"
 		}
+		if _, hasSchedMain := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_sched_main.go")]; hasSchedMain {
+			hasRtSchedMain = true
+		}
 	}
-	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && prepared.facts != nil {
+	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRtSchedMain && prepared.facts != nil {
 		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == coro.ModeStackless {
 			mainSym := prepared.entryPkgPath + ".main"
 			caps := prepared.facts.ProgramCaps()

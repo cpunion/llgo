@@ -92,34 +92,7 @@ func rtFinishMainG(gp *g) {
 	isGoexit := gp.goexitPending || gp.goexitForceKill
 	gp.status = gDead
 	gp.parkState = gParkNone
-	gp.rootFrame = nil
-	gp.activeFrame = nil
-	gp.fn = nil
-	gp.arg = nil
-	gp.param = nil
-	gp.coroArg = nil
-	gp.profLabels = nil
-	gp.inlineSudogInUse = false
-	gp.inlineSudog.g = nil
-	gp.inlineSudog.elem = nil
-	gp.inlineSudog.ch = nil
-	gp.inlineSudog.next = nil
-	gp.inlineSudog.prev = nil
-	if gp.inlineLeafInUse {
-		gp.inlineLeaf.cframeRaw[1] = 0
-		gp.inlineLeaf.frame.hdr.child = nil
-		gp.inlineLeaf.frame.sg = nil
-		memclrNoHeapPointers(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
-		gp.inlineLeafInUse = false
-	} else {
-		gp.inlineLeaf.frame.sg = nil
-	}
-	if gp.inlineSemaInUse {
-		gp.inlineSema.addr = nil
-		gp.inlineSema.g = nil
-		gp.inlineSema.next = nil
-		gp.inlineSemaInUse = false
-	}
+	rtResetGInlineFields(gp)
 	if isGoexit {
 		rtDecNumG()
 		rtAtomicStoreSeq32(&rtMainGoexited, 1)
@@ -130,15 +103,25 @@ func rtFinishMainG(gp *g) {
 	mp := rtCurrentM()
 	if mp != nil && !mp.isMain {
 		rtWakeMainM()
-		// Allow gMainM to wake and return cleanly from C main (atexit/ASan).
-		// If gMainM is blocked in a detached child's C/syscall, exit directly.
+		// Release P and wait via bounded futex on rtMainExited so gMainM can
+		// return cleanly from C main (atexit/ASan) without pegging a core or
+		// stalling STW. If gMainM is blocked in a detached child's C/syscall,
+		// exit directly once the 5ms deadline elapses.
+		rtReleasePIdle(mp)
 		deadline := osNanotime() + 5_000_000
 		for rtAtomicLoadSeq32(&rtMainExited) == 0 {
-			gcSTWCheck()
-			if osNanotime() >= deadline {
+			rem := deadline - osNanotime()
+			if rem <= 0 {
 				osExit(0)
 			}
-			osYield()
+			savedInStep := rtPreemptPauseDispatch(mp)
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+			rtAtomicFence()
+			if rtAtomicLoadSeq32(&rtMainExited) == 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+				osFutexWait(&rtMainExited, 0, rem)
+			}
+			rtExitIdleM(mp)
+			rtPreemptResumeDispatch(mp, savedInStep)
 		}
 	}
 }
@@ -209,6 +192,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	gp.isMainCoro = false
 	t.curG = unsafe.Pointer(gp)
 	rtAtomicStoreSeq32(&rtMainExited, 1)
+	osFutexWake(&rtMainExited, 0x7fffffff)
 	rtEnsurePForGo(mp)
 }
 
@@ -223,7 +207,7 @@ func rtScheduleLoop() {
 	mp.activeLoop = true
 	dispTracked := rtPreemptEnterDispatch(mp)
 	for !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 ||
-		(rtMultiM != 0 && (rtLiveGoroutines() > 1 || rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers))) {
+		(rtMultiM != 0 && (rtHasMultipleGoroutines() || rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers))) {
 		if !rtScheduleStep(true) {
 			break
 		}

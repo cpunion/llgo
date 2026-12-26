@@ -167,6 +167,8 @@ func rtStepG(gp *g) {
 		// any GC cycle triggered while gp runs still scans prevG's full stack.
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
+	} else {
+		_, _ = ehSaveAndClear()
 	}
 	t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 	mp.activeLoop = true

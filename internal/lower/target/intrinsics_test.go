@@ -204,7 +204,7 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 		if v.Op == lir.OpAtomicStore && v.AuxInt == lir.AtomicMonotonic {
 			sawRelaxedStore = true
 		}
-		if v.Op == lir.OpInlineAsm && strings.HasPrefix(v.AuxSym, "isb\x00") {
+		if v.Op == lir.OpInlineAsm && strings.HasPrefix(v.AuxSym, "yield\x00") {
 			sawYield = true
 		}
 	}

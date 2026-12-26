@@ -225,19 +225,23 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 	if maxWorkers > rtMaxM-1 {
 		maxWorkers = rtMaxM - 1
 	}
-	if int32(rtAtomicLoadRelaxed32(&rtActiveWorkers)) >= maxWorkers {
+	activeWorkers := int32(rtAtomicLoadRelaxed32(&rtActiveWorkers))
+	if activeWorkers >= maxWorkers {
 		return
 	}
 	if detached == 0 && locked == 0 && needWorker == 0 {
-		numG := rtLiveGoroutines()
-		if numG <= 1 && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()) {
-			numG = 2
-		}
-		if numG >= 1 && numG-1 < uint64(maxWorkers) {
-			maxWorkers = int32(numG - 1)
-		}
-		if maxWorkers <= 0 || int32(rtAtomicLoadRelaxed32(&rtActiveWorkers)) >= maxWorkers {
-			return
+		globLen := int32(rtAtomicLoadRelaxed32(&rtSched.globLen))
+		if globLen <= activeWorkers {
+			numG := rtLiveGoroutines()
+			if numG <= 1 && (globLen > 0 || rtAnyPNonEmpty()) {
+				numG = 2
+			}
+			if numG >= 1 && numG-1 < uint64(maxWorkers) {
+				maxWorkers = int32(numG - 1)
+			}
+			if maxWorkers <= 0 || activeWorkers >= maxWorkers {
+				return
+			}
 		}
 	}
 	for {

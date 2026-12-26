@@ -5,8 +5,8 @@ package runtime
 import "unsafe"
 
 // Pure-Go hardware atomic primitives and futex-backed runtime mutex.
-// On non-Wasm targets, Stage 6 (internal/lower/lower_intrinsics.go) lowers
-// every rtAtomic* and rtProcPause call directly to inline LLVM hardware atomic
+// On non-Wasm targets, internal/lower/target/intrinsics.go lowers every
+// rtAtomic* and rtProcPause call directly to inline LLVM hardware atomic
 // instructions (load/store atomic, cmpxchg, atomicrmw, fence, pause/yield).
 // On single-threaded Wasm/freestanding targets, the pure-Go bodies execute directly.
 
@@ -187,11 +187,7 @@ func (mu *rtMutex) lock() {
 //go:noinline
 //go:nosplit
 func (mu *rtMutex) lockSlow() {
-	spinMax := 40
-	if GOARCH == "arm64" {
-		spinMax = 8
-	}
-	for spin := 0; spin < spinMax; spin++ {
+	for spin := 0; spin < 40; spin++ {
 		if rtAtomicLoadRelaxed32(&mu.state) == 0 && rtAtomicCas32(&mu.state, 0, 1) {
 			return
 		}

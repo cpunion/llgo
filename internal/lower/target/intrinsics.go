@@ -521,7 +521,7 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 			var tmpl string
 			switch e.Target.GOARCH {
 			case "arm64":
-				tmpl = "isb"
+				tmpl = "yield"
 			case "amd64", "386":
 				tmpl = "pause"
 			}

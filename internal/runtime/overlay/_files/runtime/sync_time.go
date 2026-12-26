@@ -4,8 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go thread-safe parked semaphores (64-bucket striped locks + atomic CAS),
-// notifyList (sync.Cond), binary min-heap timers, and goroutine-aware time.Sleep.
+// Pure-Go thread-safe parked semaphores (64-bucket striped locks, atomic nwait
+// fast path, inline waiter/leaf frames), notifyList (sync.Cond), and the binary
+// min-heap timer core (public timer APIs and rtSleepNs live in timer_api.go).
 
 const syncTableBuckets = 64
 
@@ -56,11 +57,7 @@ func rtSyncCanSpin(i int) bool {
 
 //go:nosplit
 func rtSyncDoSpin() {
-	if GOARCH == "arm64" {
-		rtSpinPause(4)
-	} else {
-		rtSpinPause(30)
-	}
+	rtSpinPause(30)
 }
 
 //go:nosplit
@@ -126,11 +123,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	b := semaBucket(uintptr(unsafe.Pointer(s)))
 	lst := &rtSemaTable[b]
 	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&lst.nwait) == 0 && rtSyncCanSpin(0) {
-		spinMax := 6
-		if GOARCH != "arm64" {
-			spinMax = 20
-		}
-		for spin := 0; spin < spinMax; spin++ {
+		for spin := 0; spin < 24; spin++ {
 			rtProcPause()
 			if rtAtomicLoadRelaxed32(s) != 0 && rtCanSemaAcquire(s) {
 				return

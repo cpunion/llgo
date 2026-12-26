@@ -207,7 +207,7 @@ func rtPreemptOnStepStartWakeOrClear(mp *mState) {
 //
 //go:nosplit
 func rtPreemptAfterGC() {
-	if rtLiveGoroutines() <= 1 {
+	if !rtHasMultipleGoroutines() {
 		return
 	}
 	mp := gTLS.m
