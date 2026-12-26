@@ -78,7 +78,7 @@ type Host interface {
 	ValidateConfig(cfg build.Config) error
 	ResolveTarget(explicit *target.Spec) (*target.Spec, error)
 	ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error)
-	EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, error)
+	EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, cfg build.Config) (map[string][]byte, error)
 	BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error)
 }
 
@@ -109,7 +109,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, err := host.EffectiveOverlayMap(spec, goTC, cfg.Overlay)
+	effectiveOverlay, err := host.EffectiveOverlayMap(spec, goTC, cfg)
 	if err != nil {
 		return nil, err
 	}
