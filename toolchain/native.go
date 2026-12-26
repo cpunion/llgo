@@ -40,7 +40,7 @@ type cachedNativeProbe struct {
 	RejectedLinkers     []cachedToolStat `json:"rejected_linkers,omitempty"`
 }
 
-const nativeProbeCacheVersion = 4
+const nativeProbeCacheVersion = 5
 
 var supportedLLVMMajors = []string{"23", "22", "21", "20", "19"}
 

@@ -30,10 +30,7 @@ func probeClangLLVMVersion(clangPath string) (version, major string, isApple boo
 			firstLine = firstLine[:i]
 		}
 		if strings.Contains(firstLine, "Apple ") {
-			if v := parseClangVersionToken(firstLine); v != "" {
-				return "apple-clang-" + v, "", true
-			}
-			return firstLine, "", true
+			return parseAppleClangVersion(firstLine), "", true
 		}
 		if v := parseClangVersionToken(firstLine); v != "" {
 			return v, versionMajor(v), false
@@ -45,6 +42,17 @@ func probeClangLLVMVersion(clangPath string) (version, major string, isApple boo
 		}
 	}
 	return "", "", false
+}
+
+func parseAppleClangVersion(line string) string {
+	for _, marker := range []string{"Apple clang version ", "Apple LLVM version "} {
+		if idx := strings.Index(line, marker); idx >= 0 {
+			if rest := strings.TrimSpace(line[idx+len(marker):]); rest != "" {
+				return "apple-clang-" + rest
+			}
+		}
+	}
+	return "apple-clang-" + strings.TrimSpace(line)
 }
 
 func parseClangVersionToken(line string) string {
@@ -296,7 +304,7 @@ func usesNativeDarwinLD64(spec *target.Spec) bool {
 }
 
 func isLLDToolName(name string) bool {
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(name), ".exe"))
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
 	return base == "wasm-ld" || base == "ld.lld" || base == "lld-link" || base == "ld64.lld"
 }
 
